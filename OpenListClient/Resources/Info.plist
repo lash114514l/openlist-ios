@@ -36,6 +36,8 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSFaceIDUsageDescription</key>
+	<string>用于通过面容 ID 解锁 OpenList 客户端。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于将 OpenList 中的图片或视频保存到系统相册。</string>
 	<key>UIBackgroundModes</key>

@@ -2,41 +2,82 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject private var appState: AppState
+    @ObservedObject private var audioManager = AudioPlayerManager.shared
+    @ObservedObject private var lockManager = AppLockManager.shared
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab: Int = 0
 
     var body: some View {
-        Group {
-            if let server = appState.activeServer {
-                TabView(selection: $selectedTab) {
+        ZStack {
+            Group {
+                if let server = appState.activeServer {
+                    mainTabView(server: server)
+                } else {
                     NavigationStack {
-                        BrowserView(server: server, path: PathUtils.normalizePath(server.rootPath))
+                        ServerSetupView(editingServer: nil, isInitialSetup: true)
                     }
-                    .id(server.id)
-                    .tabItem {
-                        Label("浏览", systemImage: "folder.fill")
-                    }
-                    .tag(0)
-
-                    NavigationStack {
-                        RecentView()
-                    }
-                    .tabItem {
-                        Label("最近", systemImage: "clock.fill")
-                    }
-                    .tag(1)
-
-                    NavigationStack {
-                        SettingsView()
-                    }
-                    .tabItem {
-                        Label("设置", systemImage: "gearshape.fill")
-                    }
-                    .tag(2)
                 }
-                .adaptiveTabBarMinimize()
-            } else {
-                NavigationStack {
-                    ServerSetupView(editingServer: nil, isInitialSetup: true)
+            }
+
+            if lockManager.isLocked {
+                AppLockOverlayView(lockManager: lockManager)
+                    .transition(.opacity)
+                    .zIndex(999)
+            }
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .background {
+                lockManager.lockIfNeeded()
+            }
+        }
+        .sheet(isPresented: $audioManager.showExpandedSheet) {
+            ExpandedAudioPlayerSheet()
+                .presentationDetents([.large])
+        }
+    }
+
+    @ViewBuilder
+    private func mainTabView(server: ServerConfig) -> some View {
+        let baseTabs = TabView(selection: $selectedTab) {
+            NavigationStack {
+                BrowserView(server: server, path: PathUtils.normalizePath(server.rootPath))
+            }
+            .id(server.id)
+            .tabItem {
+                Label("浏览", systemImage: "folder.fill")
+            }
+            .tag(0)
+
+            NavigationStack {
+                RecentView()
+            }
+            .tabItem {
+                Label("最近", systemImage: "clock.fill")
+            }
+            .tag(1)
+
+            NavigationStack {
+                SettingsView()
+            }
+            .tabItem {
+                Label("设置", systemImage: "gearshape.fill")
+            }
+            .tag(2)
+        }
+        .adaptiveTabBarMinimize()
+
+        if #available(iOS 26.0, *), audioManager.currentTrack != nil {
+            baseTabs.tabViewBottomAccessory {
+                MiniAudioPlayerBar()
+            }
+        } else {
+            ZStack(alignment: .bottom) {
+                baseTabs
+                if audioManager.currentTrack != nil {
+                    MiniAudioPlayerBar()
+                        .adaptiveGlassCapsule(interactive: true)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 58)
                 }
             }
         }

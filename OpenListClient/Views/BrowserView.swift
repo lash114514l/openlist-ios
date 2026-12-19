@@ -957,9 +957,40 @@ struct BrowserView: View {
             } else {
                 Task { await openInExternalPlayer(item: item, itemPath: itemPath, app: appState.preferredPlayer) }
             }
+        } else if item.isAudio {
+            Task { await openAudioInMiniPlayer(item) }
         } else {
             Task { await copyDirectLink(item: item, itemPath: itemPath) }
         }
+    }
+
+    private func openAudioInMiniPlayer(_ target: OpenListObject) async {
+        guard let baseURL = server.baseURL else { return }
+        let audios = filteredItems.filter(\.isAudio)
+        guard let startIdx = audios.firstIndex(where: { $0.id == target.id }) else { return }
+        let token = appState.token(for: server)
+        var tracks: [AudioTrackItem] = []
+        for obj in audios {
+            let p = PathUtils.join(directory: path, name: obj.name)
+            if let url = await resolveDirectURLQuietly(item: obj, itemPath: p) {
+                let authToken = PathUtils.isSameOrigin(url, baseURL) ? token : nil
+                tracks.append(AudioTrackItem(
+                    serverID: server.id,
+                    serverName: server.displayName,
+                    path: p,
+                    title: obj.name,
+                    url: url,
+                    sameOriginToken: authToken
+                ))
+            }
+        }
+        guard !tracks.isEmpty else {
+            actionAlertMessage = "无法解析音频播放地址。"
+            return
+        }
+        let adjustedStart = min(startIdx, tracks.count - 1)
+        AudioPlayerManager.shared.play(queue: tracks, startIndex: adjustedStart)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func openImageInGallery(_ item: OpenListObject) {

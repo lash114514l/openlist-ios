@@ -2,10 +2,14 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
+    @ObservedObject private var lockManager = AppLockManager.shared
 
     @State private var showAddServer: Bool = false
     @State private var editingServer: ServerConfig?
     @State private var cacheSizeBytes: Int64 = 0
+    @State private var offlineSizeBytes: Int64 = 0
+    @State private var serverLatencies: [UUID: Int?] = [:]
+    @State private var isProbingServers: Bool = false
     @State private var showCacheClearedAlert: Bool = false
     @State private var showHistoryClearedAlert: Bool = false
 
@@ -42,6 +46,15 @@ struct SettingsView: View {
                                         if let ver = server.serverVersion, !ver.isEmpty {
                                             Text("· \(ver)")
                                         }
+                                        if let entry = serverLatencies[server.id] {
+                                            if let ms = entry {
+                                                Text("· \(ms) ms")
+                                                    .foregroundColor(ms < 200 ? .green : (ms < 600 ? .orange : .red))
+                                            } else {
+                                                Text("· 离线")
+                                                    .foregroundColor(.red)
+                                            }
+                                        }
                                     }
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
@@ -71,6 +84,21 @@ struct SettingsView: View {
                     showAddServer = true
                 } label: {
                     Label("添加服务器", systemImage: "plus.circle.fill")
+                }
+
+                if !appState.servers.isEmpty {
+                    Button {
+                        Task { await probeAllServers() }
+                    } label: {
+                        HStack {
+                            Label("检测服务器连通性与延迟", systemImage: "waveform.path.ecg")
+                            Spacer()
+                            if isProbingServers {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(isProbingServers)
                 }
             } header: {
                 Text("OpenList 服务器")
@@ -138,6 +166,18 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("面容 ID / 密码应用锁", isOn: $lockManager.isEnabled)
+                HStack {
+                    Text("离线媒体缓存")
+                    Spacer()
+                    Text(Formatters.byteCount(offlineSizeBytes))
+                        .foregroundColor(.secondary)
+                }
+                Button("清空全部离线文件", role: .destructive) {
+                    OfflineManager.shared.clearAll()
+                    offlineSizeBytes = 0
+                }
+                .disabled(offlineSizeBytes == 0)
                 Button("清空最近观看记录", role: .destructive) {
                     appState.clearHistory()
                     showHistoryClearedAlert = true
@@ -148,7 +188,7 @@ struct SettingsView: View {
                 }
                 .disabled(appState.favorites.isEmpty)
             } header: {
-                Text("历史与收藏")
+                Text("隐私、离线与数据")
             }
 
             Section {
@@ -180,6 +220,7 @@ struct SettingsView: View {
         .navigationTitle("设置")
         .onAppear {
             cacheSizeBytes = DiskImageCache.shared.diskUsageBytes()
+            offlineSizeBytes = OfflineManager.shared.totalDiskBytes()
         }
         .sheet(isPresented: $showAddServer) {
             NavigationStack {
@@ -196,6 +237,29 @@ struct SettingsView: View {
         }
         .alert("已清空最近记录", isPresented: $showHistoryClearedAlert) {
             Button("确定", role: .cancel) {}
+        }
+    }
+
+    private func probeAllServers() async {
+        isProbingServers = true
+        defer { isProbingServers = false }
+        for server in appState.servers {
+            guard let base = server.baseURL,
+                  let pingURL = PathUtils.apiURL(base: base, endpoint: "/ping") else {
+                serverLatencies[server.id] = .some(nil)
+                continue
+            }
+            let start = Date()
+            var req = URLRequest(url: pingURL)
+            req.timeoutInterval = 8
+            if let (_, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode) {
+                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                serverLatencies[server.id] = .some(ms)
+            } else {
+                serverLatencies[server.id] = .some(nil)
+            }
         }
     }
 }
