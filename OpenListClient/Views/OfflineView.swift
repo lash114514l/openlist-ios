@@ -1,0 +1,252 @@
+import SwiftUI
+import AVKit
+import Photos
+
+struct OfflineLocalVideoSheet: View, Identifiable {
+    let id = UUID()
+    let url: URL
+    let title: String
+
+    var body: some View {
+        OfflinePlayerWrapper(url: url, title: title)
+    }
+}
+
+private struct OfflinePlayerWrapper: View {
+    @Environment(\.dismiss) private var dismiss
+    let url: URL
+    let title: String
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if let player {
+                    VideoPlayer(player: player)
+                        .ignoresSafeArea(edges: .bottom)
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        player?.pause()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                let p = AVPlayer(url: url)
+                player = p
+                p.play()
+            }
+            .onDisappear {
+                player?.pause()
+                player = nil
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct OfflineLocalImageSheet: Identifiable {
+    let id = UUID()
+    let url: URL
+    let title: String
+}
+
+struct OfflineSectionView: View {
+    @ObservedObject private var offline = OfflineManager.shared
+    @State private var playingVideo: OfflineLocalVideoSheet?
+    @State private var viewingImage: OfflineLocalImageSheet?
+    @State private var shareURL: URL?
+    @State private var showShare: Bool = false
+    @State private var alertMessage: String?
+
+    var body: some View {
+        Group {
+            if offline.activeDownloads.isEmpty && offline.files.isEmpty {
+                EmptyStateView(
+                    systemImage: "arrow.down.circle",
+                    title: "暂无离线缓存",
+                    description: "长按视频或图片选择「下载离线缓存」，弱网或无网络时也能直接流畅观看。"
+                )
+            } else {
+                List {
+                    if !offline.activeDownloads.isEmpty {
+                        Section("正在下载") {
+                            ForEach(offline.activeDownloads) { task in
+                                HStack(spacing: 12) {
+                                    Image(systemName: task.isVideo ? "film" : "photo")
+                                        .foregroundColor(.cyan)
+                                        .frame(width: 28)
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(task.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                        ProgressView(value: task.progress)
+                                            .tint(.cyan)
+                                        HStack {
+                                            Text(Formatters.byteCount(task.bytesWritten))
+                                            if task.totalBytes > 0 {
+                                                Text("/ \(Formatters.byteCount(task.totalBytes))")
+                                            }
+                                            Spacer()
+                                            Text("\(Int(task.progress * 100))%")
+                                        }
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                    }
+                                    Button {
+                                        offline.cancelDownload(id: task.id)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+
+                    if !offline.files.isEmpty {
+                        Section {
+                            ForEach(offline.files) { record in
+                                Button {
+                                    let url = offline.localURL(for: record)
+                                    if record.isVideo {
+                                        playingVideo = OfflineLocalVideoSheet(url: url, title: record.name)
+                                    } else if record.isImage {
+                                        viewingImage = OfflineLocalImageSheet(url: url, title: record.name)
+                                    } else {
+                                        shareURL = url
+                                        showShare = true
+                                    }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: record.isVideo ? "play.rectangle.fill" : (record.isImage ? "photo.fill" : "doc.fill"))
+                                            .font(.title3)
+                                            .foregroundColor(.cyan)
+                                            .frame(width: 36, height: 36)
+                                            .background(Color.cyan.opacity(0.14))
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(record.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundColor(.primary)
+                                                .lineLimit(1)
+                                            HStack(spacing: 6) {
+                                                Text(record.serverName)
+                                                Text("·")
+                                                Text(Formatters.byteCount(record.sizeBytes))
+                                                Text("·")
+                                                Text(Formatters.date(record.downloadedAt))
+                                            }
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundColor(.secondary)
+                                        }
+                                        Spacer()
+                                        Menu {
+                                            Button {
+                                                saveToPhotos(record)
+                                            } label: {
+                                                Label("保存到系统相册", systemImage: "square.and.arrow.down")
+                                            }
+                                            Button {
+                                                shareURL = offline.localURL(for: record)
+                                                showShare = true
+                                            } label: {
+                                                Label("系统分享", systemImage: "square.and.arrow.up")
+                                            }
+                                            Divider()
+                                            Button(role: .destructive) {
+                                                offline.delete(record)
+                                            } label: {
+                                                Label("删除离线文件", systemImage: "trash")
+                                            }
+                                        } label: {
+                                            Image(systemName: "ellipsis.circle")
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .onDelete { offsets in
+                                for idx in offsets {
+                                    offline.delete(offline.files[idx])
+                                }
+                            }
+                        } header: {
+                            Text("已缓存（共 \(Formatters.byteCount(offline.totalDiskBytes()))）")
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .scrollContentBackground(.hidden)
+                .adaptiveSoftScrollEdge()
+            }
+        }
+        .fullScreenCover(item: $playingVideo) { sheet in
+            sheet
+        }
+        .fullScreenCover(item: $viewingImage) { sheet in
+            NavigationStack {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    if let uiImage = UIImage(contentsOfFile: sheet.url.path) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                    }
+                }
+                .navigationTitle(sheet.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { viewingImage = nil }
+                    }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showShare) {
+            if let shareURL {
+                ActivityShareSheet(items: [shareURL])
+            }
+        }
+        .alert("提示", isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) { alertMessage = nil }
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    private func saveToPhotos(_ record: OfflineFileRecord) {
+        let url = offline.localURL(for: record)
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async { alertMessage = "请在系统设置中允许相册写入权限。" }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                if record.isVideo {
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                } else if record.isImage {
+                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
+                }
+            }) { ok, err in
+                DispatchQueue.main.async {
+                    alertMessage = ok ? "已保存到系统相册。" : "保存失败：\(err?.localizedDescription ?? "格式不支持")"
+                }
+            }
+        }
+    }
+}

@@ -726,14 +726,26 @@ struct BrowserView: View {
                         .font(.title3)
                         .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.85), Color.accentColor)
                         .padding(6)
-                } else if isFav {
-                    Image(systemName: "star.fill")
-                        .font(.caption2)
-                        .foregroundColor(.yellow)
-                        .padding(5)
-                        .background(.black.opacity(0.45))
-                        .clipShape(Circle())
-                        .padding(6)
+                } else {
+                    HStack(spacing: 4) {
+                        if OfflineManager.shared.isDownloaded(serverID: server.id, path: itemPath) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.caption2)
+                                .foregroundColor(.cyan)
+                                .padding(4)
+                                .background(.black.opacity(0.5))
+                                .clipShape(Circle())
+                        }
+                        if isFav {
+                            Image(systemName: "star.fill")
+                                .font(.caption2)
+                                .foregroundColor(.yellow)
+                                .padding(5)
+                                .background(.black.opacity(0.45))
+                                .clipShape(Circle())
+                        }
+                    }
+                    .padding(6)
                 }
             }
 
@@ -891,6 +903,13 @@ struct BrowserView: View {
             Label(fav ? "取消收藏" : "加入收藏", systemImage: fav ? "star.slash" : "star")
         }
         if item.isVideo || item.isImage {
+            let alreadyOffline = OfflineManager.shared.isDownloaded(serverID: server.id, path: itemPath)
+            Button {
+                Task { await enqueueOfflineDownload(item: item, itemPath: itemPath) }
+            } label: {
+                Label(alreadyOffline ? "已离线缓存" : "下载离线缓存", systemImage: alreadyOffline ? "checkmark.circle.fill" : "arrow.down.circle")
+            }
+            .disabled(alreadyOffline)
             Button {
                 Task {
                     await ThumbnailLoader.shared.evict(serverID: server.id, path: itemPath, object: item)
@@ -961,6 +980,22 @@ struct BrowserView: View {
             startIndex: idx,
             directoryPath: path
         )
+    }
+
+    private func enqueueOfflineDownload(item: OpenListObject, itemPath: String) async {
+        guard let url = await resolveDirectURL(item: item, itemPath: itemPath) else {
+            actionAlertMessage = "无法获取下载地址。"
+            return
+        }
+        OfflineManager.shared.enqueue(
+            server: server,
+            path: itemPath,
+            object: item,
+            remoteURL: url,
+            token: appState.token(for: server)
+        )
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        actionAlertMessage = "已加入离线下载队列，可在「最近与收藏 → 离线」查看进度。"
     }
 
     private func openInExternalPlayer(item: OpenListObject, itemPath: String, app: ExternalPlayerApp) async {

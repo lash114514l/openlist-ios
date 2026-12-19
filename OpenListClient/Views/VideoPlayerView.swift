@@ -212,6 +212,14 @@ private final class VideoPlayerController: ObservableObject {
             return
         }
 
+        // Prefer offline cached copy when available for instant zero-data playback
+        if let localFileURL = OfflineManager.shared.localURL(serverID: server.id, path: itemPath) {
+            provider = "离线缓存"
+            streamURL = localFileURL
+            startPlayback(url: localFileURL, server: server, itemPath: itemPath, object: object, forceRestart: forceRestart, isTranscode: false)
+            return
+        }
+
         let folderPassword = appState?.folderPassword(serverID: server.id, path: directoryPath) ?? ""
 
         var resolvedURL: URL?
@@ -748,13 +756,27 @@ struct VideoPlayerView: View {
                             } label: {
                                 Label("分享链接", systemImage: "square.and.arrow.up")
                             }
-                            if !controller.isUsingTranscode {
-                                Button {
-                                    saveVideoToPhotos(url: url)
-                                } label: {
-                                    Label("保存视频到相册", systemImage: "square.and.arrow.down")
+                            if !controller.isUsingTranscode, let obj = currentObject {
+                                if let url = controller.streamURL, !url.isFileURL {
+                                    Button {
+                                        OfflineManager.shared.enqueue(
+                                            server: server,
+                                            path: currentPath,
+                                            object: obj,
+                                            remoteURL: url,
+                                            token: appState.token(for: server)
+                                        )
+                                        showToast("已加入离线下载队列")
+                                    } label: {
+                                        Label("下载离线缓存", systemImage: "arrow.down.circle.fill")
+                                    }
+                                    Button {
+                                        saveVideoToPhotos(url: url)
+                                    } label: {
+                                        Label("保存视频到相册", systemImage: "square.and.arrow.down")
+                                    }
+                                    .disabled(downloader.isDownloading)
                                 }
-                                .disabled(downloader.isDownloading)
                             }
                         }
                         Divider()

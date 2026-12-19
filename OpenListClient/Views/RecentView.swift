@@ -3,10 +3,15 @@ import SwiftUI
 private enum RecentTabSegment: String, CaseIterable, Identifiable {
     case history
     case favorites
+    case offline
 
     var id: String { rawValue }
     var label: String {
-        self == .history ? "观看历史" : "我的收藏"
+        switch self {
+        case .history: return "历史"
+        case .favorites: return "收藏"
+        case .offline: return "离线"
+        }
     }
 }
 
@@ -37,8 +42,10 @@ struct RecentView: View {
 
                 if segment == .history {
                     historySection
-                } else {
+                } else if segment == .favorites {
                     favoritesSection
+                } else {
+                    OfflineSectionView()
                 }
             }
         }
@@ -56,18 +63,26 @@ struct RecentView: View {
                         showClearConfirm = true
                     }
                 }
+            } else if segment == .offline && !OfflineManager.shared.files.isEmpty {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("清空") {
+                        showClearConfirm = true
+                    }
+                }
             }
         }
         .confirmationDialog(
-            segment == .history ? "确定清空全部最近观看记录？" : "确定清空全部收藏？",
+            segment == .history ? "确定清空全部最近观看记录？" : (segment == .favorites ? "确定清空全部收藏？" : "确定清空全部离线缓存文件？"),
             isPresented: $showClearConfirm,
             titleVisibility: .visible
         ) {
-            Button(segment == .history ? "清空记录" : "清空收藏", role: .destructive) {
+            Button(segment == .history ? "清空记录" : (segment == .favorites ? "清空收藏" : "清空离线文件"), role: .destructive) {
                 if segment == .history {
                     appState.clearHistory()
-                } else {
+                } else if segment == .favorites {
                     appState.clearFavorites()
+                } else {
+                    OfflineManager.shared.clearAll()
                 }
             }
             Button("取消", role: .cancel) {}
