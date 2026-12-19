@@ -82,25 +82,65 @@ struct OpenListObject: Decodable, Identifiable, Hashable {
         PathUtils.fileExtension(of: name)
     }
 
+    var category: FilePreviewCategory {
+        PathUtils.detectCategory(name: name, isDir: isDir, typeHint: type)
+    }
+
     var isFolder: Bool {
-        isDir || type == OpenListFileKind.folder.rawValue
+        category == .folder
     }
 
     var isVideo: Bool {
-        guard !isFolder else { return false }
-        if type == OpenListFileKind.video.rawValue { return true }
-        return PathUtils.videoExtensions.contains(fileExtension)
+        category == .video
     }
 
     var isImage: Bool {
-        guard !isFolder else { return false }
-        if type == OpenListFileKind.image.rawValue { return true }
-        return PathUtils.imageExtensions.contains(fileExtension)
+        category == .image
     }
 
     var isAudio: Bool {
-        guard !isFolder else { return false }
-        return type == OpenListFileKind.audio.rawValue
+        category == .audio
+    }
+
+    var isPDF: Bool {
+        category == .pdf
+    }
+
+    var isOffice: Bool {
+        category == .office
+    }
+
+    var isTextLike: Bool {
+        category == .text || category == .code
+    }
+
+    var isCode: Bool {
+        category == .code
+    }
+
+    var isWeb: Bool {
+        category == .web
+    }
+
+    var isArchive: Bool {
+        category == .archive
+    }
+
+    var isMarkdown: Bool {
+        let ext = fileExtension
+        return ext == "md" || ext == "markdown"
+    }
+
+    var isJSON: Bool {
+        fileExtension == "json"
+    }
+
+    var isPlist: Bool {
+        fileExtension == "plist"
+    }
+
+    var isDocumentLike: Bool {
+        isPDF || isOffice || isTextLike || isWeb
     }
 
     var isSubtitle: Bool {
@@ -385,5 +425,59 @@ struct MediaStreamURLResponse: Decodable {
         path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         proxied = try c.decodeIfPresent(String.self, forKey: .proxied) ?? ""
+    }
+}
+
+struct ArchiveContentNode: Decodable, Identifiable, Hashable {
+    let object: OpenListObject
+    let children: [ArchiveContentNode]
+
+    var id: String { object.id }
+
+    enum CodingKeys: String, CodingKey {
+        case children
+    }
+
+    init(from decoder: Decoder) throws {
+        object = try OpenListObject(from: decoder)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        children = try c.decodeIfPresent([ArchiveContentNode].self, forKey: .children) ?? []
+    }
+}
+
+struct ArchiveMetaResponse: Decodable {
+    let comment: String
+    let encrypted: Bool
+    let content: [ArchiveContentNode]
+    let rawURL: String
+    let sign: String
+
+    enum CodingKeys: String, CodingKey {
+        case comment, encrypted, content, sign
+        case rawURL = "raw_url"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        comment = try c.decodeIfPresent(String.self, forKey: .comment) ?? ""
+        encrypted = try c.decodeIfPresent(Bool.self, forKey: .encrypted) ?? false
+        content = try c.decodeIfPresent([ArchiveContentNode].self, forKey: .content) ?? []
+        rawURL = try c.decodeIfPresent(String.self, forKey: .rawURL) ?? ""
+        sign = try c.decodeIfPresent(String.self, forKey: .sign) ?? ""
+    }
+}
+
+struct ArchiveListResponse: Decodable {
+    let content: [OpenListObject]
+    let total: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case content, total
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        content = try c.decodeIfPresent([OpenListObject].self, forKey: .content) ?? []
+        total = try c.decodeIfPresent(Int64.self, forKey: .total) ?? Int64(content.count)
     }
 }

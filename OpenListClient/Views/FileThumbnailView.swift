@@ -1,4 +1,57 @@
 import SwiftUI
+import PDFKit
+
+struct FileFormatIconBadge: View {
+    let object: OpenListObject
+    var size: CGFloat = 36
+
+    private var style: (icon: String, color: Color) {
+        if object.isFolder { return ("folder.fill", .accentColor) }
+        if object.isVideo { return ("play.rectangle.fill", .blue) }
+        if object.isImage { return ("photo.fill", .teal) }
+        if object.isAudio { return ("music.note", .purple) }
+        if object.isSubtitle { return ("captions.bubble.fill", .orange) }
+        let ext = object.fileExtension
+        switch object.category {
+        case .pdf:
+            return ("doc.richtext.fill", .red)
+        case .office:
+            if ["xls", "xlsx", "ods", "csv", "tsv", "numbers"].contains(ext) {
+                return ("tablecells.fill", .green)
+            }
+            if ["ppt", "pptx", "odp", "key"].contains(ext) {
+                return ("play.rectangle.on.rectangle.fill", .orange)
+            }
+            if ["usdz", "reality"].contains(ext) {
+                return ("cube.fill", .purple)
+            }
+            return ("doc.text.fill", .blue)
+        case .code:
+            return ("chevron.left.forwardslash.chevron.right", .indigo)
+        case .text:
+            return (object.isMarkdown ? "text.book.closed.fill" : "doc.plaintext.fill", .teal)
+        case .web:
+            return ("globe", .cyan)
+        case .archive:
+            return ("archivebox.fill", .orange)
+        default:
+            if ext == "epub" || ext == "mobi" {
+                return ("book.fill", .brown)
+            }
+            return ("doc.fill", .secondary)
+        }
+    }
+
+    var body: some View {
+        let info = style
+        Image(systemName: info.icon)
+            .font(.system(size: size * 0.44, weight: .semibold))
+            .foregroundColor(info.color)
+            .frame(width: size, height: size)
+            .background(info.color.opacity(0.16))
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+    }
+}
 
 struct FileThumbnailView: View {
     @EnvironmentObject private var appState: AppState
@@ -31,6 +84,8 @@ struct FileThumbnailView: View {
 
             if showBadges && object.isVideo {
                 videoOverlay
+            } else if showBadges && !object.isFolder && !object.isImage && image == nil {
+                formatCornerPill
             }
         }
         .clipped()
@@ -42,6 +97,66 @@ struct FileThumbnailView: View {
         }
         .task(id: taskKey) {
             await loadIfNeeded()
+        }
+    }
+
+    private var formatCornerPill: some View {
+        let ext = object.fileExtension.uppercased()
+        return VStack {
+            Spacer()
+            if !ext.isEmpty {
+                HStack {
+                    Spacer()
+                    Text(ext)
+                        .font(.caption2.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(accentColorForFormat.opacity(0.82))
+                        .clipShape(Capsule())
+                        .padding(7)
+                }
+            }
+        }
+    }
+
+    private var accentColorForFormat: Color {
+        let ext = object.fileExtension
+        switch object.category {
+        case .pdf: return .red
+        case .office:
+            if ["xls", "xlsx", "ods", "csv", "tsv", "numbers"].contains(ext) { return .green }
+            if ["ppt", "pptx", "odp", "key"].contains(ext) { return .orange }
+            if ["usdz", "reality"].contains(ext) { return .purple }
+            return .blue
+        case .code: return .indigo
+        case .text: return object.isSubtitle ? .orange : .teal
+        case .web: return .cyan
+        case .archive: return .orange
+        case .audio: return .purple
+        default: return .gray
+        }
+    }
+
+    private var symbolForFormat: String {
+        let ext = object.fileExtension
+        switch object.category {
+        case .pdf: return "doc.richtext.fill"
+        case .office:
+            if ["xls", "xlsx", "ods", "csv", "tsv", "numbers"].contains(ext) { return "tablecells.fill" }
+            if ["ppt", "pptx", "odp", "key"].contains(ext) { return "play.rectangle.on.rectangle.fill" }
+            if ["usdz", "reality"].contains(ext) { return "cube.fill" }
+            return "doc.text.fill"
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        case .text:
+            if object.isSubtitle { return "captions.bubble.fill" }
+            return object.isMarkdown ? "text.book.closed.fill" : "doc.plaintext.fill"
+        case .web: return "globe"
+        case .archive: return "archivebox.fill"
+        case .audio: return "music.note"
+        default:
+            if ext == "epub" || ext == "mobi" { return "book.fill" }
+            return "doc.fill"
         }
     }
 
@@ -57,18 +172,16 @@ struct FileThumbnailView: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                ZStack {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: 38, weight: .medium))
-                        .foregroundStyle(
-                            LinearGradient(
-                                colors: [Color(red: 0.22, green: 0.58, blue: 1.0), Color(red: 0.12, green: 0.76, blue: 0.85)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 38, weight: .medium))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [Color(red: 0.22, green: 0.58, blue: 1.0), Color(red: 0.12, green: 0.76, blue: 0.85)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
                         )
-                        .shadow(color: Color.accentColor.opacity(0.28), radius: 8, x: 0, y: 4)
-                }
+                    )
+                    .shadow(color: Color.accentColor.opacity(0.28), radius: 8, x: 0, y: 4)
             }
         } else if object.isVideo {
             ZStack {
@@ -110,34 +223,17 @@ struct FileThumbnailView: View {
                         .foregroundColor(.secondary.opacity(0.55))
                 }
             }
-        } else if object.isAudio {
-            ZStack {
-                LinearGradient(
-                    colors: [Color.purple.opacity(0.20), Color.indigo.opacity(0.10)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                Image(systemName: "music.note")
-                    .font(.system(size: 28, weight: .medium))
-                    .foregroundColor(.purple)
-            }
-        } else if object.isSubtitle {
-            ZStack {
-                LinearGradient(
-                    colors: [Color.orange.opacity(0.20), Color.yellow.opacity(0.10)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                Image(systemName: "captions.bubble")
-                    .font(.system(size: 28, weight: .medium))
-                    .foregroundColor(.orange)
-            }
         } else {
+            let color = accentColorForFormat
             ZStack {
-                Color(.secondarySystemBackground)
-                Image(systemName: "doc")
-                    .font(.system(size: 28, weight: .light))
-                    .foregroundColor(.secondary)
+                LinearGradient(
+                    colors: [color.opacity(0.20), color.opacity(0.08)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                Image(systemName: symbolForFormat)
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundColor(color)
             }
         }
     }
@@ -154,7 +250,6 @@ struct FileThumbnailView: View {
                 .frame(height: 44)
             }
 
-            // Luminous clear Liquid Glass play orb floating over video cover
             Image(systemName: "play.fill")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(.white)
@@ -163,7 +258,6 @@ struct FileThumbnailView: View {
                 .adaptiveGlassCircle(tint: .black.opacity(0.22), interactive: false, clear: true)
                 .shadow(color: .black.opacity(0.28), radius: 8, x: 0, y: 3)
 
-            // Bottom glass pills for progress & format badge
             VStack {
                 Spacer()
                 HStack(spacing: 6) {
@@ -197,7 +291,6 @@ struct FileThumbnailView: View {
                 .padding(.bottom, progressRatio > 0.01 ? 9 : 7)
             }
 
-            // Sleek bottom watch progress track
             if progressRatio > 0.01 {
                 VStack {
                     Spacer()
@@ -225,7 +318,19 @@ struct FileThumbnailView: View {
     }
 
     private func loadIfNeeded() async {
-        guard object.isImage || object.isVideo else { return }
+        // Render cached PDF page 1 preview instantly if available locally
+        if object.isPDF {
+            let cacheKey = "\(server.id.uuidString)|\(path)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
+            if let local = OfflineManager.shared.localURL(serverID: server.id, path: path)
+                ?? PreviewFileCache.shared.cachedFileURL(key: cacheKey, originalFilename: object.name) {
+                if let doc = PDFDocument(url: local), let page = doc.page(at: 0) {
+                    image = page.thumbnail(of: CGSize(width: 320, height: 220), for: .mediaBox)
+                    return
+                }
+            }
+        }
+
+        guard object.isImage || object.isVideo || !object.thumb.isEmpty else { return }
         if let cached = ThumbnailLoader.shared.cachedImage(serverID: server.id, path: path, object: object) {
             image = cached
             return

@@ -9,6 +9,7 @@ enum OpenListAPIError: LocalizedError {
     case unauthorized(String)
     case twoFactorRequired(String)
     case passwordRequired(String)
+    case archivePasswordRequired(String)
     case decoding(Error)
 
     var errorDescription: String? {
@@ -27,6 +28,8 @@ enum OpenListAPIError: LocalizedError {
             return msg.isEmpty ? "需要二步验证码 (2FA)。" : msg
         case .passwordRequired:
             return "该目录受密码保护，请输入访问密码。"
+        case .archivePasswordRequired:
+            return "该压缩包已加密，请输入解压密码。"
         case .decoding(let err):
             return "响应解析失败：\(err.localizedDescription)"
         }
@@ -458,6 +461,105 @@ final class OpenListAPI {
         request.httpMethod = "GET"
         let env: OpenListEnvelope<UserData> = try await send(request, includeAuth: true)
         return env.data?.isFavorite ?? false
+    }
+
+    func fetchRangeBytes(from url: URL, maxBytes: Int, attachTokenIfSameOrigin: Bool = true) async throws -> (data: Data, isTruncated: Bool) {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.setValue("bytes=0-\(max(0, maxBytes - 1))", forHTTPHeaderField: "Range")
+        if attachTokenIfSameOrigin, let token, PathUtils.isSameOrigin(url, baseURL) {
+            request.setValue(token, forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw OpenListAPIError.httpStatus(http.statusCode, "下载失败")
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 200
+        let truncated = (status == 206) || (data.count > maxBytes)
+        return (data.count > maxBytes ? Data(data.prefix(maxBytes)) : data, truncated)
+    }
+
+    func fetchArchiveExtensions() async throws -> [String] {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/public/archive_extensions") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let env: OpenListEnvelope<[String]> = try await send(request, includeAuth: false)
+        return env.data ?? []
+    }
+
+    func fetchArchiveMeta(path: String, folderPassword: String = "", archivePassword: String = "", refresh: Bool = false) async throws -> ArchiveMetaResponse {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/archive/meta") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct Body: Encodable {
+            let path: String
+            let password: String
+            let refresh: Bool
+            let archive_pass: String
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(
+            path: PathUtils.normalizePath(path),
+            password: folderPassword,
+            refresh: refresh,
+            archive_pass: archivePassword
+        ))
+        do {
+            let env: OpenListEnvelope<ArchiveMetaResponse> = try await send(request, includeAuth: true)
+            guard let data = env.data else {
+                throw OpenListAPIError.serverError(env.code, "压缩包信息为空")
+            }
+            return data
+        } catch OpenListAPIError.serverError(let code, let msg) where code == 202 {
+            throw OpenListAPIError.archivePasswordRequired(msg)
+        } catch OpenListAPIError.serverError(let code, let msg)
+            where code == 403 && msg.lowercased().contains("password") {
+            throw OpenListAPIError.passwordRequired(path)
+        }
+    }
+
+    func fetchArchiveList(
+        path: String,
+        innerPath: String,
+        folderPassword: String = "",
+        archivePassword: String = "",
+        refresh: Bool = false
+    ) async throws -> ArchiveListResponse {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/archive/list") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct Body: Encodable {
+            let path: String
+            let password: String
+            let refresh: Bool
+            let archive_pass: String
+            let inner_path: String
+            let page: Int
+            let per_page: Int
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(
+            path: PathUtils.normalizePath(path),
+            password: folderPassword,
+            refresh: refresh,
+            archive_pass: archivePassword,
+            inner_path: PathUtils.normalizePath(innerPath),
+            page: 1,
+            per_page: 0
+        ))
+        do {
+            let env: OpenListEnvelope<ArchiveListResponse> = try await send(request, includeAuth: true)
+            if let data = env.data { return data }
+            return try JSONDecoder().decode(ArchiveListResponse.self, from: Data("{}".utf8))
+        } catch OpenListAPIError.serverError(let code, let msg) where code == 202 {
+            throw OpenListAPIError.archivePasswordRequired(msg)
+        }
     }
 
     private func send<T: Decodable>(_ original: URLRequest, includeAuth: Bool) async throws -> OpenListEnvelope<T> {

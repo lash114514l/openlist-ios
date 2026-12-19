@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var showAddServer: Bool = false
     @State private var editingServer: ServerConfig?
     @State private var cacheSizeBytes: Int64 = 0
+    @State private var previewCacheSizeBytes: Int64 = 0
     @State private var offlineSizeBytes: Int64 = 0
     @State private var serverLatencies: [UUID: Int?] = [:]
     @State private var isProbingServers: Bool = false
@@ -166,6 +167,35 @@ struct SettingsView: View {
             }
 
             Section {
+                Picker("文本/代码默认字号", selection: $appState.textPreviewFontSize) {
+                    Text("11 pt").tag(11.0)
+                    Text("13 pt（标准）").tag(13.0)
+                    Text("15 pt").tag(15.0)
+                    Text("17 pt").tag(17.0)
+                }
+                Toggle("文本默认自动换行", isOn: $appState.textPreviewWrapLines)
+                Toggle("HTML/SVG 预览默认启用 JS", isOn: $appState.allowWebPreviewJS)
+
+                HStack {
+                    Text("文档与预览缓存")
+                    Spacer()
+                    Text(Formatters.byteCount(previewCacheSizeBytes))
+                        .foregroundColor(.secondary)
+                }
+
+                Button("清除文档预览缓存", role: .destructive) {
+                    PreviewFileCache.shared.clearAll()
+                    previewCacheSizeBytes = 0
+                    showCacheClearedAlert = true
+                }
+                .disabled(previewCacheSizeBytes == 0)
+            } header: {
+                Text("文件预览")
+            } footer: {
+                Text("支持 PDF（PDFKit）、Office/iWork/3D USDZ（QuickLook）、TXT/代码/JSON/Plist/Markdown（含 GB18030 与大文件分片）、HTML/SVG（默认禁用 JS 沙箱）及压缩包在线浏览与漫画模式。")
+            }
+
+            Section {
                 Toggle("面容 ID / 密码应用锁", isOn: $lockManager.isEnabled)
                 HStack {
                     Text("离线媒体缓存")
@@ -220,6 +250,7 @@ struct SettingsView: View {
         .navigationTitle("设置")
         .onAppear {
             cacheSizeBytes = DiskImageCache.shared.diskUsageBytes()
+            previewCacheSizeBytes = PreviewFileCache.shared.diskUsageBytes()
             offlineSizeBytes = OfflineManager.shared.totalDiskBytes()
         }
         .sheet(isPresented: $showAddServer) {

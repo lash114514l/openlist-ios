@@ -82,15 +82,7 @@ enum SubtitleParser {
     }
 
     private static func decodeText(_ data: Data) -> String? {
-        if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
-        if let utf16 = String(data: data, encoding: .utf16) { return utf16 }
-        let gb18030 = String.Encoding(
-            rawValue: CFStringConvertEncodingToNSStringEncoding(
-                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-            )
-        )
-        if let gb = String(data: data, encoding: gb18030) { return gb }
-        return String(data: data, encoding: .isoLatin1)
+        TextEncodingDetector.decode(data)?.text
     }
 
     private static func parseTimestamp(_ raw: String) -> Double? {

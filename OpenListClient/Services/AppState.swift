@@ -52,6 +52,15 @@ final class AppState: ObservableObject {
     @Published var compactMediaWall: Bool {
         didSet { UserDefaults.standard.set(compactMediaWall, forKey: Keys.compactMediaWall) }
     }
+    @Published var textPreviewFontSize: Double {
+        didSet { UserDefaults.standard.set(textPreviewFontSize, forKey: Keys.textPreviewFontSize) }
+    }
+    @Published var textPreviewWrapLines: Bool {
+        didSet { UserDefaults.standard.set(textPreviewWrapLines, forKey: Keys.textPreviewWrapLines) }
+    }
+    @Published var allowWebPreviewJS: Bool {
+        didSet { UserDefaults.standard.set(allowWebPreviewJS, forKey: Keys.allowWebPreviewJS) }
+    }
 
     // Session-scoped folder passwords: serverID|path -> password
     private var folderPasswords: [String: String] = [:]
@@ -75,6 +84,9 @@ final class AppState: ObservableObject {
         static let subtitleFontScale = "openlist.subtitleFontScale"
         static let gridColumnCount = "openlist.gridColumnCount"
         static let compactMediaWall = "openlist.compactMediaWall"
+        static let textPreviewFontSize = "openlist.textPreviewFontSize"
+        static let textPreviewWrapLines = "openlist.textPreviewWrapLines"
+        static let allowWebPreviewJS = "openlist.allowWebPreviewJS"
     }
 
     init() {
@@ -97,6 +109,10 @@ final class AppState: ObservableObject {
         let savedCols = ud.integer(forKey: Keys.gridColumnCount)
         gridColumnCount = (2...4).contains(savedCols) ? savedCols : 2
         compactMediaWall = ud.object(forKey: Keys.compactMediaWall) as? Bool ?? false
+        let savedTextSize = ud.double(forKey: Keys.textPreviewFontSize)
+        textPreviewFontSize = savedTextSize >= 10 ? savedTextSize : 13.0
+        textPreviewWrapLines = ud.object(forKey: Keys.textPreviewWrapLines) as? Bool ?? true
+        allowWebPreviewJS = ud.object(forKey: Keys.allowWebPreviewJS) as? Bool ?? false
 
         if let data = ud.data(forKey: Keys.servers),
            let decoded = try? JSONDecoder().decode([ServerConfig].self, from: data) {

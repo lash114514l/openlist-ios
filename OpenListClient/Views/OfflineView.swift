@@ -64,6 +64,7 @@ struct OfflineSectionView: View {
     @State private var theaterVideo: VideoPresentation?
     @State private var theaterServer: ServerConfig?
     @State private var viewingImage: OfflineLocalImageSheet?
+    @State private var genericPreviewPresentation: GenericFilePreviewPresentation?
     @State private var shareURL: URL?
     @State private var showShare: Bool = false
     @State private var alertMessage: String?
@@ -139,6 +140,19 @@ struct OfflineSectionView: View {
                                         }
                                     } else if record.isImage {
                                         viewingImage = OfflineLocalImageSheet(url: url, title: record.name)
+                                    } else if let server = appState.servers.first(where: { $0.id == record.serverID }) {
+                                        let obj = OpenListObject(
+                                            name: record.name,
+                                            size: record.sizeBytes,
+                                            isDir: false,
+                                            modified: record.downloadedAt
+                                        )
+                                        genericPreviewPresentation = GenericFilePreviewPresentation(
+                                            server: server,
+                                            filePath: record.path,
+                                            object: obj,
+                                            localFileURL: url
+                                        )
                                     } else {
                                         shareURL = url
                                         showShare = true
@@ -222,6 +236,9 @@ struct OfflineSectionView: View {
                     startIndex: pres.startIndex
                 )
             }
+        }
+        .fullScreenCover(item: $genericPreviewPresentation) { pres in
+            GenericFilePreviewDispatcher(presentation: pres)
         }
         .fullScreenCover(item: $viewingImage) { sheet in
             NavigationStack {

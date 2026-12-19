@@ -19,6 +19,7 @@ struct GlobalSearchView: View {
 
     @State private var galleryPresentation: GalleryPresentation?
     @State private var videoPresentation: VideoPresentation?
+    @State private var genericPreviewPresentation: GenericFilePreviewPresentation?
     @State private var toastMessage: String?
 
     private let pageSize: Int = 60
@@ -30,6 +31,9 @@ struct GlobalSearchView: View {
             case .all: return true
             case .video: return obj.isVideo
             case .image: return obj.isImage
+            case .audio: return obj.isAudio
+            case .document: return obj.isDocumentLike
+            case .archive: return obj.isArchive
             case .folder: return obj.isFolder
             }
         }
@@ -142,6 +146,9 @@ struct GlobalSearchView: View {
                     startIndex: pres.startIndex
                 )
             }
+            .fullScreenCover(item: $genericPreviewPresentation) { pres in
+                GenericFilePreviewDispatcher(presentation: pres)
+            }
             .alert("提示", isPresented: Binding(
                 get: { toastMessage != nil },
                 set: { if !$0 { toastMessage = nil } }
@@ -253,6 +260,28 @@ struct GlobalSearchView: View {
                     videoPresentation = VideoPresentation(playlist: [obj], startIndex: 0, directoryPath: node.parent)
                 } else if obj.isImage {
                     galleryPresentation = GalleryPresentation(items: [obj], startIndex: 0, directoryPath: node.parent)
+                } else if obj.isAudio {
+                    Task {
+                        if let url = await resolveURL(for: node), let base = server.baseURL {
+                            let tok = PathUtils.isSameOrigin(url, base) ? appState.token(for: server) : nil
+                            AudioPlayerManager.shared.play(queue: [
+                                AudioTrackItem(
+                                    serverID: server.id,
+                                    serverName: server.displayName,
+                                    path: fullPath,
+                                    title: obj.name,
+                                    url: url,
+                                    sameOriginToken: tok
+                                )
+                            ], startIndex: 0)
+                        }
+                    }
+                } else {
+                    genericPreviewPresentation = GenericFilePreviewPresentation(
+                        server: server,
+                        filePath: fullPath,
+                        object: obj
+                    )
                 }
             } label: {
                 rowContent(node: node, object: obj)
@@ -350,7 +379,7 @@ struct GlobalSearchView: View {
         let apiScope: Int = {
             switch scopeFilter {
             case .folder: return 1
-            case .video, .image: return 2
+            case .video, .image, .audio, .document, .archive: return 2
             case .all: return 0
             }
         }()

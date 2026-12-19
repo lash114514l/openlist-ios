@@ -1,5 +1,19 @@
 import Foundation
 
+enum FilePreviewCategory: String {
+    case folder
+    case video
+    case image
+    case audio
+    case pdf
+    case office
+    case text
+    case code
+    case web
+    case archive
+    case other
+}
+
 enum PathUtils {
     static let videoExtensions: Set<String> = [
         "mp4", "mov", "m4v", "mkv", "avi", "flv", "wmv", "webm", "ts", "m2ts", "mts", "rmvb", "mpg", "mpeg", "3gp", "ogv", "m3u8"
@@ -9,9 +23,69 @@ enum PathUtils {
         "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tiff", "tif", "avif", "ico"
     ]
 
+    static let audioExtensions: Set<String> = [
+        "mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "wma", "aiff", "aif", "alac", "ape", "mka"
+    ]
+
     static let subtitleExtensions: Set<String> = [
         "srt", "ass", "ssa", "vtt", "sub", "lrc"
     ]
+
+    static let pdfExtensions: Set<String> = ["pdf"]
+
+    static let officeExtensions: Set<String> = [
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "pages", "numbers", "key",
+        "rtf", "rtfd", "odt", "ods", "odp",
+        "csv", "tsv", "ics", "vcf",
+        "usdz", "reality"
+    ]
+
+    static let textExtensions: Set<String> = [
+        "txt", "md", "markdown", "rst", "log", "nfo", "env", "gitignore",
+        "srt", "ass", "ssa", "vtt", "sub", "lrc",
+        "ini", "conf", "cfg", "properties"
+    ]
+
+    static let codeExtensions: Set<String> = [
+        "json", "jsonl", "xml", "yaml", "yml", "toml", "plist", "sql",
+        "swift", "m", "mm", "h", "hpp", "c", "cc", "cpp",
+        "py", "rb", "php", "go", "rs", "java", "kt", "kts", "scala",
+        "js", "mjs", "cjs", "jsx", "ts", "tsx", "vue", "svelte",
+        "css", "scss", "sass", "less",
+        "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd",
+        "dockerfile", "makefile", "gradle", "cmake", "lua", "r", "dart"
+    ]
+
+    static let webExtensions: Set<String> = [
+        "html", "htm", "xhtml", "svg", "mht", "mhtml"
+    ]
+
+    static let archiveExtensions: Set<String> = [
+        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "iso", "cbz", "cbr"
+    ]
+
+    static let comicArchiveExtensions: Set<String> = ["cbz", "cbr"]
+
+    static func detectCategory(name: String, isDir: Bool, typeHint: Int = 0) -> FilePreviewCategory {
+        if isDir || typeHint == OpenListFileKind.folder.rawValue { return .folder }
+        let ext = fileExtension(of: name)
+        if typeHint == OpenListFileKind.video.rawValue || videoExtensions.contains(ext) { return .video }
+        if typeHint == OpenListFileKind.image.rawValue || imageExtensions.contains(ext) { return .image }
+        if typeHint == OpenListFileKind.audio.rawValue || audioExtensions.contains(ext) { return .audio }
+        if pdfExtensions.contains(ext) { return .pdf }
+        if officeExtensions.contains(ext) { return .office }
+        if webExtensions.contains(ext) { return .web }
+        if archiveExtensions.contains(ext) { return .archive }
+        if codeExtensions.contains(ext) { return .code }
+        if textExtensions.contains(ext) { return .text }
+        if typeHint == OpenListFileKind.text.rawValue { return .text }
+        let lowerName = name.lowercased()
+        if lowerName == "dockerfile" || lowerName == "makefile" || lowerName == "readme" || lowerName == "license" {
+            return .text
+        }
+        return .other
+    }
 
     static func normalizePath(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -39,6 +39,7 @@ struct BrowserView: View {
     @State private var filter: BrowserFilter = .all
     @State private var galleryPresentation: GalleryPresentation?
     @State private var videoPresentation: VideoPresentation?
+    @State private var genericPreviewPresentation: GenericFilePreviewPresentation?
     @State private var actionAlertMessage: String?
     @State private var isResolvingExternal: Bool = false
     @State private var showAddServer: Bool = false
@@ -86,6 +87,12 @@ struct BrowserView: View {
             result = result.filter { $0.isVideo }
         case .image:
             result = result.filter { $0.isImage }
+        case .audio:
+            result = result.filter { $0.isAudio }
+        case .document:
+            result = result.filter { $0.isDocumentLike }
+        case .archive:
+            result = result.filter { $0.isArchive }
         case .folder:
             result = result.filter { $0.isFolder }
         }
@@ -117,6 +124,9 @@ struct BrowserView: View {
 
     private var videoCount: Int { items.filter(\.isVideo).count }
     private var imageCount: Int { items.filter(\.isImage).count }
+    private var audioCount: Int { items.filter(\.isAudio).count }
+    private var documentCount: Int { items.filter(\.isDocumentLike).count }
+    private var archiveCount: Int { items.filter(\.isArchive).count }
     private var folderCount: Int { items.filter(\.isFolder).count }
 
     private var gridColumns: [GridItem] {
@@ -462,6 +472,9 @@ struct BrowserView: View {
                 startIndex: presentation.startIndex
             )
         }
+        .fullScreenCover(item: $genericPreviewPresentation) { presentation in
+            GenericFilePreviewDispatcher(presentation: presentation)
+        }
         .alert("提示", isPresented: Binding(
             get: { actionAlertMessage != nil },
             set: { if !$0 { actionAlertMessage = nil } }
@@ -633,6 +646,15 @@ struct BrowserView: View {
                     }
                     if imageCount > 0 {
                         chipButton(.image, icon: "photo.fill", count: imageCount)
+                    }
+                    if audioCount > 0 {
+                        chipButton(.audio, icon: "music.note", count: audioCount)
+                    }
+                    if documentCount > 0 {
+                        chipButton(.document, icon: "doc.text.fill", count: documentCount)
+                    }
+                    if archiveCount > 0 {
+                        chipButton(.archive, icon: "archivebox.fill", count: archiveCount)
                     }
                     if folderCount > 0 {
                         chipButton(.folder, icon: "folder.fill", count: folderCount)
@@ -921,6 +943,16 @@ struct BrowserView: View {
             } label: {
                 Label("查看大图", systemImage: "photo")
             }
+        } else if !item.isFolder && !item.isAudio {
+            Button {
+                genericPreviewPresentation = GenericFilePreviewPresentation(
+                    server: server,
+                    filePath: itemPath,
+                    object: item
+                )
+            } label: {
+                Label(item.isArchive ? "在线浏览压缩包" : "预览文件", systemImage: item.isArchive ? "archivebox" : "eye")
+            }
         }
         Button {
             _ = appState.toggleFavorite(server: server, path: itemPath, object: item)
@@ -928,7 +960,7 @@ struct BrowserView: View {
             let fav = appState.isFavorite(serverID: server.id, path: itemPath, isFolder: item.isFolder)
             Label(fav ? "取消收藏" : "加入收藏", systemImage: fav ? "star.slash" : "star")
         }
-        if item.isVideo || item.isImage {
+        if !item.isFolder {
             let alreadyOffline = offlineManager.isDownloaded(serverID: server.id, path: itemPath)
             let isQueued = offlineManager.isDownloading(serverID: server.id, path: itemPath)
             Button {
@@ -940,6 +972,8 @@ struct BrowserView: View {
                 )
             }
             .disabled(alreadyOffline || isQueued)
+        }
+        if item.isVideo || item.isImage {
             Button {
                 Task {
                     await ThumbnailLoader.shared.evict(serverID: server.id, path: itemPath, object: item)
@@ -990,7 +1024,11 @@ struct BrowserView: View {
         } else if item.isAudio {
             Task { await openAudioInMiniPlayer(item) }
         } else {
-            Task { await copyDirectLink(item: item, itemPath: itemPath) }
+            genericPreviewPresentation = GenericFilePreviewPresentation(
+                server: server,
+                filePath: itemPath,
+                object: item
+            )
         }
     }
 

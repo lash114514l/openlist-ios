@@ -13,6 +13,9 @@ enum BrowserFilter: String, CaseIterable, Identifiable {
     case all
     case video
     case image
+    case audio
+    case document
+    case archive
     case folder
 
     var id: String { rawValue }
@@ -21,6 +24,9 @@ enum BrowserFilter: String, CaseIterable, Identifiable {
         case .all: return "全部"
         case .video: return "视频"
         case .image: return "图片"
+        case .audio: return "音频"
+        case .document: return "文档"
+        case .archive: return "压缩包"
         case .folder: return "文件夹"
         }
     }
