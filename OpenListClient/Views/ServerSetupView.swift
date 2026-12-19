@@ -29,22 +29,23 @@ struct ServerSetupView: View {
                 if isInitialSetup {
                     Section {
                         HStack(spacing: 16) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [Color(red: 0.08, green: 0.25, blue: 0.72), Color(red: 0.13, green: 0.78, blue: 0.80)],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
+                            Image("BrandIcon")
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 62, height: 62)
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .strokeBorder(
+                                            LinearGradient(
+                                                colors: [.white.opacity(0.35), .white.opacity(0.08)],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            ),
+                                            lineWidth: 0.75
                                         )
-                                    )
-                                    .shadow(color: Color.accentColor.opacity(0.35), radius: 12, x: 0, y: 6)
-                                Image(systemName: "play.fill")
-                                    .font(.title2.bold())
-                                    .foregroundColor(.white)
-                                    .offset(x: 2)
-                            }
-                            .frame(width: 60, height: 60)
+                                )
+                                .shadow(color: Color.cyan.opacity(0.28), radius: 12, x: 0, y: 6)
 
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("连接 OpenList")
