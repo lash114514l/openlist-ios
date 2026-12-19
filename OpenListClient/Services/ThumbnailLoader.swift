@@ -158,6 +158,22 @@ final class ThumbnailLoader {
         folderPassword: String,
         sign: String
     ) async -> UIImage? {
+        await fetchFullImagePayload(
+            serverBase: serverBase,
+            token: token,
+            path: path,
+            folderPassword: folderPassword,
+            sign: sign
+        )?.image
+    }
+
+    func fetchFullImagePayload(
+        serverBase: URL,
+        token: String?,
+        path: String,
+        folderPassword: String,
+        sign: String
+    ) async -> (image: UIImage, exif: PhotoEXIFInfo)? {
         guard let url = await resolveStreamURL(
             serverBase: serverBase,
             token: token,
@@ -177,10 +193,14 @@ final class ThumbnailLoader {
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 return nil
             }
+            let exif = ImageMetadataParser.parse(data: data)
             if Self.isAnimatedGIF(data: data), let animated = Self.decodeAnimatedGIF(data: data) {
-                return animated
+                return (animated, exif)
             }
-            return Self.downsample(data: data, maxPixelSize: 3200) ?? UIImage(data: data)
+            guard let img = Self.downsample(data: data, maxPixelSize: 3200) ?? UIImage(data: data) else {
+                return nil
+            }
+            return (img, exif)
         } catch {
             return nil
         }

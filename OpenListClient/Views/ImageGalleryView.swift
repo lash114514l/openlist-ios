@@ -1,5 +1,11 @@
 import SwiftUI
 import UIKit
+import MapKit
+
+private struct MapPinItem: Identifiable {
+    let id = UUID()
+    let coordinate: CLLocationCoordinate2D
+}
 
 struct ImageGalleryView: View {
     @EnvironmentObject private var appState: AppState
@@ -12,15 +18,18 @@ struct ImageGalleryView: View {
 
     @State private var currentIndex: Int = 0
     @State private var showHUD: Bool = true
+    @State private var showFilmstrip: Bool = true
     @State private var showInfoSheet: Bool = false
     @State private var shareImage: UIImage?
     @State private var shareURL: URL?
     @State private var showShareSheet: Bool = false
     @State private var toastMessage: String?
     @State private var currentImageCache: [String: UIImage] = [:]
+    @State private var exifCache: [String: PhotoEXIFInfo] = [:]
     @State private var photoSaver = PhotoSaver()
     @State private var isSlideshowPlaying: Bool = false
     @State private var slideshowTask: Task<Void, Never>?
+    @State private var dragOffsetY: CGFloat = 0
 
     init(server: ServerConfig, directoryPath: String, images: [OpenListObject], startIndex: Int) {
         self.server = server
@@ -40,9 +49,15 @@ struct ImageGalleryView: View {
         return PathUtils.join(directory: directoryPath, name: obj.name)
     }
 
+    private var dismissProgress: CGFloat {
+        min(1.0, max(0.0, abs(dragOffsetY) / 260.0))
+    }
+
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.black
+                .opacity(Double(1.0 - dismissProgress * 0.65))
+                .ignoresSafeArea()
 
             TabView(selection: $currentIndex) {
                 ForEach(Array(images.enumerated()), id: \.offset) { index, item in
@@ -57,21 +72,51 @@ struct ImageGalleryView: View {
                                 showHUD.toggle()
                             }
                         },
-                        onImageLoaded: { img in
+                        onImageLoaded: { img, exif in
                             currentImageCache[itemPath] = img
+                            if let exif {
+                                exifCache[itemPath] = exif
+                            }
                         }
                     )
                     .tag(index)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
+            .offset(y: dragOffsetY)
+            .scaleEffect(1.0 - dismissProgress * 0.14)
             .ignoresSafeArea()
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24)
+                    .onChanged { value in
+                        let dy = value.translation.height
+                        let dx = abs(value.translation.width)
+                        if dy > 16 && dy > dx * 1.4 {
+                            dragOffsetY = dy
+                        }
+                    }
+                    .onEnded { value in
+                        if dragOffsetY > 120 || value.predictedEndTranslation.height > 260 {
+                            stopSlideshow()
+                            dismiss()
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                dragOffsetY = 0
+                            }
+                        }
+                    }
+            )
 
-            if showHUD {
-                VStack {
+            if showHUD && dragOffsetY < 10 {
+                VStack(spacing: 0) {
                     topBar
                     Spacer()
-                    bottomBar
+                    VStack(spacing: 10) {
+                        if showFilmstrip && images.count > 1 {
+                            filmstripBar
+                        }
+                        bottomBar
+                    }
                 }
                 .transition(.opacity)
             }
@@ -85,7 +130,7 @@ struct ImageGalleryView: View {
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
                         .adaptiveGlassCapsule(tint: .black.opacity(0.35), clear: true)
-                        .padding(.bottom, 96)
+                        .padding(.bottom, showFilmstrip && images.count > 1 ? 156 : 96)
                 }
                 .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
@@ -105,8 +150,13 @@ struct ImageGalleryView: View {
         }
         .sheet(isPresented: $showInfoSheet) {
             if let obj = currentObject {
-                imageInfoSheet(object: obj, path: currentPath, loadedImage: currentImageCache[currentPath])
-                    .presentationDetents([.medium])
+                imageInfoSheet(
+                    object: obj,
+                    path: currentPath,
+                    loadedImage: currentImageCache[currentPath],
+                    exif: exifCache[currentPath]
+                )
+                .presentationDetents([.medium, .large])
             }
         }
         .sheet(isPresented: $showShareSheet) {
@@ -123,6 +173,7 @@ struct ImageGalleryView: View {
         AdaptiveGlassContainer(spacing: 10) {
             HStack(spacing: 10) {
                 Button {
+                    stopSlideshow()
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
@@ -152,6 +203,7 @@ struct ImageGalleryView: View {
                     Button {
                         guard let obj = currentObject else { return }
                         let added = appState.toggleFavorite(server: server, path: currentPath, object: obj)
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         showToast(added ? "已加入收藏" : "已取消收藏")
                     } label: {
                         let fav = currentObject.map { appState.isFavorite(serverID: server.id, path: currentPath, isFolder: $0.isFolder) } ?? false
@@ -196,6 +248,54 @@ struct ImageGalleryView: View {
         }
     }
 
+    private var filmstripBar: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(images.enumerated()), id: \.offset) { idx, item in
+                        let p = PathUtils.join(directory: directoryPath, name: item.name)
+                        let active = (idx == currentIndex)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                currentIndex = idx
+                            }
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        } label: {
+                            FileThumbnailView(
+                                server: server,
+                                path: p,
+                                object: item,
+                                cornerRadius: 6,
+                                contentMode: .fill,
+                                showBadges: false
+                            )
+                            .frame(width: active ? 46 : 36, height: 42)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(active ? Color.cyan : Color.white.opacity(0.22), lineWidth: active ? 2 : 0.5)
+                            )
+                            .opacity(active ? 1.0 : 0.65)
+                        }
+                        .buttonStyle(.plain)
+                        .id(idx)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+            }
+            .adaptiveGlassRect(cornerRadius: 16, tint: .black.opacity(0.24), clear: true)
+            .padding(.horizontal, 14)
+            .onAppear {
+                proxy.scrollTo(currentIndex, anchor: .center)
+            }
+            .onChange(of: currentIndex) { newIdx in
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    proxy.scrollTo(newIdx, anchor: .center)
+                }
+            }
+        }
+    }
+
     private var bottomBar: some View {
         AdaptiveGlassContainer(spacing: 12) {
             HStack(spacing: 12) {
@@ -226,13 +326,27 @@ struct ImageGalleryView: View {
                                     .foregroundColor(isSlideshowPlaying ? .cyan : .white)
                                     .frame(width: 28, height: 28)
                             }
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showFilmstrip.toggle()
+                                }
+                            } label: {
+                                Image(systemName: "rectangle.grid.1x2")
+                                    .font(.caption.bold())
+                                    .foregroundColor(showFilmstrip ? .cyan : .white.opacity(0.8))
+                                    .frame(width: 28, height: 28)
+                            }
                         }
 
                         VStack(spacing: 2) {
                             Text(Formatters.byteCount(obj.size))
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundColor(.white)
-                            if let img = currentImageCache[currentPath] {
+                            if let exif = exifCache[currentPath], let w = exif.pixelWidth, let h = exif.pixelHeight {
+                                Text("\(w) × \(h)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(.white.opacity(0.8))
+                            } else if let img = currentImageCache[currentPath] {
                                 let w = Int(img.size.width * img.scale)
                                 let h = Int(img.size.height * img.scale)
                                 Text("\(w) × \(h)")
@@ -263,22 +377,62 @@ struct ImageGalleryView: View {
                 .disabled(currentIndex >= images.count - 1)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.bottom, 12)
         }
     }
 
-    private func imageInfoSheet(object: OpenListObject, path: String, loadedImage: UIImage?) -> some View {
+    private func imageInfoSheet(
+        object: OpenListObject,
+        path: String,
+        loadedImage: UIImage?,
+        exif: PhotoEXIFInfo?
+    ) -> some View {
         NavigationStack {
             List {
-                infoRow("文件名", object.name)
-                infoRow("路径", path)
-                infoRow("大小", Formatters.byteCount(object.size))
-                if let loadedImage {
-                    let w = Int(loadedImage.size.width * loadedImage.scale)
-                    let h = Int(loadedImage.size.height * loadedImage.scale)
-                    infoRow("尺寸", "\(w) × \(h) px")
+                Section("文件信息") {
+                    infoRow("文件名", object.name)
+                    infoRow("路径", path)
+                    infoRow("大小", Formatters.byteCount(object.size))
+                    if let w = exif?.pixelWidth, let h = exif?.pixelHeight {
+                        infoRow("分辨率", "\(w) × \(h) px")
+                    } else if let loadedImage {
+                        let w = Int(loadedImage.size.width * loadedImage.scale)
+                        let h = Int(loadedImage.size.height * loadedImage.scale)
+                        infoRow("分辨率", "\(w) × \(h) px")
+                    }
+                    if let cm = exif?.colorModel {
+                        infoRow("色彩空间", cm)
+                    }
+                    infoRow("修改时间", Formatters.date(object.modified))
                 }
-                infoRow("修改时间", Formatters.date(object.modified))
+
+                if let exif, exif.hasCameraDetails || exif.dateTimeOriginal != nil {
+                    Section("拍摄参数（EXIF）") {
+                        if let cam = exif.cameraModel { infoRow("相机", cam) }
+                        if let lens = exif.lensModel { infoRow("镜头", lens) }
+                        let params = [exif.focalLength, exif.aperture, exif.shutterSpeed, exif.iso].compactMap { $0 }
+                        if !params.isEmpty {
+                            infoRow("参数", params.joined(separator: " · "))
+                        }
+                        if let dt = exif.dateTimeOriginal { infoRow("拍摄时间", dt) }
+                    }
+                }
+
+                if let coord = exif?.coordinate {
+                    Section("拍摄位置") {
+                        let region = MKCoordinateRegion(
+                            center: coord,
+                            span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
+                        )
+                        Map(coordinateRegion: .constant(region), annotationItems: [MapPinItem(coordinate: coord)]) { pin in
+                            MapMarker(coordinate: pin.coordinate, tint: .cyan)
+                        }
+                        .frame(height: 170)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        infoRow("经纬度", String(format: "%.5f, %.5f", coord.latitude, coord.longitude))
+                    }
+                }
+
                 Section {
                     Button {
                         Task {
@@ -342,7 +496,7 @@ struct ImageGalleryView: View {
             let p = PathUtils.join(directory: directoryPath, name: item.name)
             guard currentImageCache[p] == nil else { continue }
             Task.detached(priority: .utility) {
-                if let img = await ThumbnailLoader.shared.fetchFullImage(
+                if let payload = await ThumbnailLoader.shared.fetchFullImagePayload(
                     serverBase: base,
                     token: token,
                     path: p,
@@ -350,7 +504,8 @@ struct ImageGalleryView: View {
                     sign: item.sign
                 ) {
                     await MainActor.run {
-                        currentImageCache[p] = img
+                        currentImageCache[p] = payload.image
+                        exifCache[p] = payload.exif
                     }
                 }
             }
@@ -395,8 +550,10 @@ struct ImageGalleryView: View {
         }
         photoSaver.save(image) { error in
             if let error {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
                 showToast("保存失败：\(error.localizedDescription)")
             } else {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 showToast("已保存到相册")
             }
         }
@@ -440,7 +597,7 @@ private struct GalleryImagePage: View {
     let object: OpenListObject
     let prefetchedImage: UIImage?
     let onSingleTap: () -> Void
-    let onImageLoaded: (UIImage) -> Void
+    let onImageLoaded: (UIImage, PhotoEXIFInfo?) -> Void
 
     @State private var fullImage: UIImage?
     @State private var previewImage: UIImage?
@@ -462,8 +619,7 @@ private struct GalleryImagePage: View {
                     Button("重试") {
                         Task { await loadFull() }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
+                    .adaptiveGlassButton(prominent: false)
                 }
             } else {
                 ProgressView()
@@ -476,9 +632,8 @@ private struct GalleryImagePage: View {
                     ProgressView()
                         .tint(.white)
                         .padding(10)
-                        .background(.black.opacity(0.45))
-                        .clipShape(Circle())
-                        .padding(.bottom, 76)
+                        .adaptiveGlassCircle(tint: .black.opacity(0.3), clear: true)
+                        .padding(.bottom, 120)
                 }
             }
         }
@@ -508,7 +663,7 @@ private struct GalleryImagePage: View {
         }
         isLoading = true
         failed = false
-        let loaded = await ThumbnailLoader.shared.fetchFullImage(
+        let payload = await ThumbnailLoader.shared.fetchFullImagePayload(
             serverBase: base,
             token: appState.token(for: server),
             path: path,
@@ -517,9 +672,9 @@ private struct GalleryImagePage: View {
         )
         guard !Task.isCancelled else { return }
         isLoading = false
-        if let loaded {
-            fullImage = loaded
-            onImageLoaded(loaded)
+        if let payload {
+            fullImage = payload.image
+            onImageLoaded(payload.image, payload.exif)
         } else if previewImage == nil {
             failed = true
         }
