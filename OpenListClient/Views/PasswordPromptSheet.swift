@@ -10,20 +10,26 @@ struct PasswordPromptSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Text(path)
-                        .font(.footnote.monospaced())
-                        .foregroundColor(.secondary)
-                    SecureField("请输入目录访问密码", text: $password)
-                        .focused($isFocused)
-                        .submitLabel(.done)
-                        .onSubmit(submit)
-                } header: {
-                    Text("受保护目录")
-                } footer: {
-                    Text("密码仅在当前会话内缓存于内存。")
+            ZStack {
+                AmbientGlassBackground()
+
+                Form {
+                    Section {
+                        Text(path)
+                            .font(.footnote.monospaced())
+                            .foregroundColor(.secondary)
+                        SecureField("请输入目录访问密码", text: $password)
+                            .focused($isFocused)
+                            .submitLabel(.done)
+                            .onSubmit(submit)
+                    } header: {
+                        Text("受保护目录")
+                    } footer: {
+                        Text("密码仅在当前会话内缓存于内存。")
+                    }
                 }
+                .scrollContentBackground(.hidden)
+                .adaptiveSoftScrollEdge()
             }
             .navigationTitle("目录密码")
             .navigationBarTitleDisplayMode(.inline)

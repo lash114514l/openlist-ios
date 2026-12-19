@@ -17,6 +17,7 @@ struct VideoPresentation: Identifiable {
 
 struct BrowserView: View {
     @EnvironmentObject private var appState: AppState
+    @Namespace private var filterNamespace
 
     let server: ServerConfig
     let path: String
@@ -35,12 +36,16 @@ struct BrowserView: View {
     @State private var isResolvingExternal: Bool = false
     @State private var showAddServer: Bool = false
 
+    private var normalizedPath: String { PathUtils.normalizePath(path) }
+    private var isRootDirectory: Bool {
+        normalizedPath == PathUtils.normalizePath(server.rootPath) || normalizedPath == "/"
+    }
+
     private var displayTitle: String {
-        let normalized = PathUtils.normalizePath(path)
-        if normalized == PathUtils.normalizePath(server.rootPath) || normalized == "/" {
+        if isRootDirectory {
             return server.displayName
         }
-        return (normalized as NSString).lastPathComponent
+        return (normalizedPath as NSString).lastPathComponent
     }
 
     private var filteredItems: [OpenListObject] {
@@ -60,7 +65,6 @@ struct BrowserView: View {
             result = result.filter { $0.isFolder }
         }
         result.sort { lhs, rhs in
-            // Always keep folders grouped before files
             if lhs.isFolder != rhs.isFolder {
                 return lhs.isFolder
             }
@@ -91,33 +95,37 @@ struct BrowserView: View {
     private var folderCount: Int { items.filter(\.isFolder).count }
 
     private var gridColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: 158, maximum: 260), spacing: 12)]
+        [GridItem(.adaptive(minimum: 158, maximum: 260), spacing: 14)]
     }
 
     var body: some View {
         ZStack {
+            AmbientGlassBackground()
+
             contentView
 
             if isResolvingExternal {
-                Color.black.opacity(0.28)
+                Color.black.opacity(0.22)
                     .ignoresSafeArea()
                 VStack(spacing: 12) {
                     ProgressView()
                     Text("正在获取直链...")
-                        .font(.subheadline)
+                        .font(.subheadline.weight(.medium))
                 }
-                .padding(20)
-                .background(.ultraThinMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, 26)
+                .padding(.vertical, 22)
+                .adaptiveGlassRect(cornerRadius: 22)
             }
         }
         .navigationTitle(displayTitle)
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarTitleDisplayMode(isRootDirectory ? .large : .inline)
         .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "筛选当前目录")
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
-                    appState.layoutMode = (appState.layoutMode == .grid) ? .list : .grid
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                        appState.layoutMode = (appState.layoutMode == .grid) ? .list : .grid
+                    }
                 } label: {
                     Image(systemName: appState.layoutMode == .grid ? "list.bullet" : "square.grid.2x2")
                 }
@@ -146,7 +154,7 @@ struct BrowserView: View {
                     } label: {
                         Label("刷新目录与封面", systemImage: "arrow.clockwise")
                     }
-                    if appState.servers.count > 1 || path == PathUtils.normalizePath(server.rootPath) {
+                    if appState.servers.count > 1 || isRootDirectory {
                         Divider()
                         Menu("切换服务器") {
                             ForEach(appState.servers) { s in
@@ -230,13 +238,15 @@ struct BrowserView: View {
     @ViewBuilder
     private var contentView: some View {
         if isLoading && items.isEmpty {
-            VStack(spacing: 12) {
+            VStack(spacing: 14) {
                 ProgressView()
                 Text("正在加载目录...")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 24)
+            .adaptiveGlassRect(cornerRadius: 22)
         } else if let errorMessage, items.isEmpty {
             EmptyStateView(
                 systemImage: "exclamationmark.triangle",
@@ -259,7 +269,11 @@ struct BrowserView: View {
             )
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !isRootDirectory {
+                        pathBreadcrumbBar
+                    }
+
                     filterChipsBar
 
                     if filteredItems.isEmpty {
@@ -269,7 +283,7 @@ struct BrowserView: View {
                             description: "请尝试调整筛选条件或搜索关键词。"
                         )
                     } else if appState.layoutMode == .grid {
-                        LazyVGrid(columns: gridColumns, spacing: 14) {
+                        LazyVGrid(columns: gridColumns, spacing: 16) {
                             ForEach(filteredItems) { item in
                                 gridCell(for: item)
                             }
@@ -277,60 +291,100 @@ struct BrowserView: View {
                         .padding(.horizontal, 14)
                     } else {
                         LazyVStack(spacing: 0) {
-                            ForEach(filteredItems) { item in
+                            ForEach(Array(filteredItems.enumerated()), id: \.element.id) { index, item in
                                 listRow(for: item)
-                                Divider().padding(.leading, 76)
+                                if index < filteredItems.count - 1 {
+                                    Divider().padding(.leading, 80)
+                                }
                             }
                         }
-                        .background(Color(.systemBackground))
+                        .specularCard(cornerRadius: 20)
+                        .padding(.horizontal, 14)
                     }
 
                     if !provider.isEmpty {
-                        Text("存储驱动：\(provider) · 共 \(items.count) 项")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.top, 8)
-                            .padding(.bottom, 16)
+                        HStack(spacing: 6) {
+                            Image(systemName: "externaldrive.connected.to.line.below")
+                            Text("\(provider) · 共 \(items.count) 项")
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .adaptiveGlassCapsule()
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 10)
+                        .padding(.bottom, 22)
                     }
                 }
-                .padding(.top, 8)
+                .padding(.top, 6)
             }
+            .adaptiveSoftScrollEdge()
+        }
+    }
+
+    private var pathBreadcrumbBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Image(systemName: "folder")
+                    .font(.caption2)
+                    .foregroundColor(.accentColor)
+                Text(normalizedPath)
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .adaptiveGlassCapsule()
+            .padding(.horizontal, 14)
         }
     }
 
     private var filterChipsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                chipButton(.all, count: items.count)
-                if videoCount > 0 {
-                    chipButton(.video, count: videoCount)
+            AdaptiveGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    chipButton(.all, icon: "square.grid.2x2", count: items.count)
+                    if videoCount > 0 {
+                        chipButton(.video, icon: "play.rectangle.fill", count: videoCount)
+                    }
+                    if imageCount > 0 {
+                        chipButton(.image, icon: "photo.fill", count: imageCount)
+                    }
+                    if folderCount > 0 {
+                        chipButton(.folder, icon: "folder.fill", count: folderCount)
+                    }
                 }
-                if imageCount > 0 {
-                    chipButton(.image, count: imageCount)
-                }
-                if folderCount > 0 {
-                    chipButton(.folder, count: folderCount)
-                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 2)
             }
-            .padding(.horizontal, 14)
         }
     }
 
-    private func chipButton(_ target: BrowserFilter, count: Int) -> some View {
+    private func chipButton(_ target: BrowserFilter, icon: String, count: Int) -> some View {
         let selected = (filter == target)
         return Button {
-            withAnimation(.easeInOut(duration: 0.15)) {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
                 filter = target
             }
         } label: {
-            Text("\(target.label) \(count)")
-                .font(.caption.weight(selected ? .semibold : .medium))
-                .foregroundColor(selected ? .white : .primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(selected ? Color.accentColor : Color(.secondarySystemBackground))
-                .clipShape(Capsule())
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption2)
+                Text(target.label)
+                    .font(.caption.weight(selected ? .semibold : .medium))
+                Text("\(count)")
+                    .font(.caption2.monospacedDigit())
+                    .opacity(selected ? 0.88 : 0.6)
+            }
+            .foregroundColor(selected ? .white : .primary)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .adaptiveGlassCapsule(
+                tint: selected ? .accentColor : nil,
+                interactive: true
+            )
+            .adaptiveGlassEffectID(target.rawValue, in: filterNamespace)
         }
         .buttonStyle(.plain)
     }
@@ -361,7 +415,7 @@ struct BrowserView: View {
     }
 
     private func gridCardBody(item: OpenListObject, itemPath: String, progress: Double) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Color.clear
                 .aspectRatio(16.0 / 10.0, contentMode: .fit)
                 .overlay(
@@ -369,39 +423,48 @@ struct BrowserView: View {
                         server: server,
                         path: itemPath,
                         object: item,
-                        cornerRadius: 12,
+                        cornerRadius: 14,
                         contentMode: .fill,
                         showBadges: true,
                         progressRatio: progress
                     )
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(0.32), .white.opacity(0.05)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.75
+                        )
                 )
 
-            Text(item.name)
-                .font(.caption.weight(.medium))
-                .foregroundColor(.primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.name)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
 
-            HStack(spacing: 4) {
-                if !item.isFolder {
-                    Text(Formatters.byteCount(item.size))
-                } else {
-                    Text("文件夹")
+                HStack(spacing: 4) {
+                    Text(item.isFolder ? "文件夹" : Formatters.byteCount(item.size))
+                    Spacer(minLength: 2)
+                    if item.modified > Date.distantPast {
+                        Text(shortDate(item.modified))
+                    }
                 }
-                Spacer(minLength: 2)
-                if item.modified > Date.distantPast {
-                    Text(shortDate(item.modified))
-                }
+                .font(.caption2.monospacedDigit())
+                .foregroundColor(.secondary)
+                .lineLimit(1)
             }
-            .font(.caption2)
-            .foregroundColor(.secondary)
-            .lineLimit(1)
+            .padding(.horizontal, 4)
+            .padding(.bottom, 4)
         }
+        .padding(6)
+        .specularCard(cornerRadius: 18)
     }
 
     @ViewBuilder
@@ -435,12 +498,16 @@ struct BrowserView: View {
                 server: server,
                 path: itemPath,
                 object: item,
-                cornerRadius: 8,
+                cornerRadius: 10,
                 contentMode: .fill,
                 showBadges: false,
                 progressRatio: progress
             )
-            .frame(width: 54, height: 54)
+            .frame(width: 58, height: 52)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(.white.opacity(0.20), lineWidth: 0.5)
+            )
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.name)
@@ -449,16 +516,12 @@ struct BrowserView: View {
                     .lineLimit(2)
 
                 HStack(spacing: 8) {
-                    if item.isFolder {
-                        Text("文件夹")
-                    } else {
-                        Text(Formatters.byteCount(item.size))
-                    }
+                    Text(item.isFolder ? "文件夹" : Formatters.byteCount(item.size))
                     if item.modified > Date.distantPast {
                         Text(Formatters.date(item.modified))
                     }
                 }
-                .font(.caption)
+                .font(.caption.monospacedDigit())
                 .foregroundColor(.secondary)
 
                 if progress > 0.01 {
@@ -474,13 +537,16 @@ struct BrowserView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.secondary.opacity(0.6))
             } else if item.isVideo {
-                Image(systemName: "play.circle.fill")
-                    .font(.title3)
+                Image(systemName: "play.fill")
+                    .font(.caption.bold())
                     .foregroundColor(.accentColor)
+                    .offset(x: 1)
+                    .frame(width: 30, height: 30)
+                    .adaptiveGlassCircle(tint: .accentColor.opacity(0.14))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
         .contentShape(Rectangle())
     }
 
@@ -604,7 +670,6 @@ struct BrowserView: View {
             showPasswordSheet = true
             errorMessage = "该目录受密码保护。"
         } catch OpenListAPIError.unauthorized(let msg) {
-            // Attempt silent re-login if password mode is saved in Keychain.
             if server.authMode == .password,
                let baseURL = server.baseURL,
                let savedPwd = appState.savedPassword(for: server.id) {

@@ -231,30 +231,32 @@ struct VideoPlayerView: View {
                         VStack {
                             Spacer()
                             HStack(spacing: 10) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.caption)
+                                    .foregroundColor(.white.opacity(0.85))
                                 Text("已续播至 \(Formatters.duration(resumed))")
-                                    .font(.caption.weight(.medium))
+                                    .font(.caption.weight(.medium).monospacedDigit())
                                     .foregroundColor(.white)
                                 Button("从头播放") {
                                     showResumePill = false
                                     controller.restartFromBeginning()
                                 }
                                 .font(.caption.bold())
-                                .foregroundColor(.accentColor)
+                                .foregroundColor(.cyan)
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(.black.opacity(0.75))
-                            .clipShape(Capsule())
+                            .adaptiveGlassCapsule(tint: .black.opacity(0.35), interactive: true, clear: true)
                             .padding(.bottom, 54)
                         }
-                        .transition(.opacity)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     }
                 }
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .frame(maxWidth: .infinity)
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 14) {
                         titleAndMetaSection
 
                         if playlist.count > 1 {
@@ -269,7 +271,8 @@ struct VideoPlayerView: View {
                     }
                     .padding(16)
                 }
-                .background(Color(.systemGroupedBackground))
+                .background(AmbientGlassBackground())
+                .adaptiveSoftScrollEdge()
             }
             .navigationTitle("视频播放")
             .navigationBarTitleDisplayMode(.inline)
@@ -311,15 +314,15 @@ struct VideoPlayerView: View {
                     Text(toastMessage)
                         .font(.subheadline.weight(.medium))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(.black.opacity(0.78))
-                        .clipShape(Capsule())
-                        .padding(.bottom, 24)
-                        .transition(.opacity)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .adaptiveGlassCapsule(tint: .black.opacity(0.35), clear: true)
+                        .padding(.bottom, 26)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
             }
         }
+        .preferredColorScheme(.dark)
         .onAppear {
             controller.configure(appState: appState)
             Task { await loadCurrentVideo() }
@@ -343,7 +346,7 @@ struct VideoPlayerView: View {
     }
 
     private var titleAndMetaSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Text(currentObject?.name ?? "")
                 .font(.headline)
                 .textSelection(.enabled)
@@ -357,38 +360,44 @@ struct VideoPlayerView: View {
                 }
                 if playlist.count > 1 {
                     Text("\(currentIndex + 1) / \(playlist.count)")
+                        .monospacedDigit()
                 }
             }
             .font(.caption)
             .foregroundColor(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(16)
+        .specularCard(cornerRadius: 20)
     }
 
     private var episodeNavigationSection: some View {
-        HStack(spacing: 12) {
-            Button {
-                currentIndex = max(0, currentIndex - 1)
-                Task { await loadCurrentVideo() }
-            } label: {
-                Label("上一个", systemImage: "backward.fill")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .disabled(currentIndex <= 0)
+        AdaptiveGlassContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                Button {
+                    currentIndex = max(0, currentIndex - 1)
+                    Task { await loadCurrentVideo() }
+                } label: {
+                    Label("上一个", systemImage: "backward.fill")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .adaptiveGlassButton(prominent: false)
+                .disabled(currentIndex <= 0)
 
-            Button {
-                currentIndex = min(playlist.count - 1, currentIndex + 1)
-                Task { await loadCurrentVideo() }
-            } label: {
-                Label("下一个", systemImage: "forward.fill")
-                    .frame(maxWidth: .infinity)
+                Button {
+                    currentIndex = min(playlist.count - 1, currentIndex + 1)
+                    Task { await loadCurrentVideo() }
+                } label: {
+                    Label("下一个", systemImage: "forward.fill")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
+                .adaptiveGlassButton(prominent: false)
+                .disabled(currentIndex >= playlist.count - 1)
             }
-            .buttonStyle(.bordered)
-            .disabled(currentIndex >= playlist.count - 1)
         }
     }
 
@@ -401,25 +410,33 @@ struct VideoPlayerView: View {
                 .foregroundColor(.secondary)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(ExternalPlayerApp.allCases.filter { $0 != .system }) { playerApp in
-                        Button(playerApp.displayName) {
-                            guard let url = controller.streamURL else {
-                                showToast("直链尚未就绪")
-                                return
+                AdaptiveGlassContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ForEach(ExternalPlayerApp.allCases.filter { $0 != .system }) { playerApp in
+                            Button {
+                                guard let url = controller.streamURL else {
+                                    showToast("直链尚未就绪")
+                                    return
+                                }
+                                _ = ExternalPlayerLauncher.open(playerApp, streamURL: url)
+                            } label: {
+                                Label(playerApp.displayName, systemImage: "play.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .adaptiveGlassCapsule(tint: .accentColor.opacity(0.45), interactive: true)
                             }
-                            _ = ExternalPlayerLauncher.open(playerApp, streamURL: url)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
                     }
+                    .padding(.vertical, 2)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(16)
+        .specularCard(cornerRadius: 20)
     }
 
     private var relatedFilesSection: some View {
@@ -451,18 +468,17 @@ struct VideoPlayerView: View {
                         }
                     }
                     .font(.caption)
-                    .buttonStyle(.bordered)
+                    .adaptiveGlassButton(prominent: false)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(16)
+        .specularCard(cornerRadius: 20)
     }
 
     private func playbackErrorOverlay(message: String) -> some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.title)
                 .foregroundColor(.yellow)
@@ -472,29 +488,31 @@ struct VideoPlayerView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 20)
             if let url = controller.streamURL {
-                HStack(spacing: 10) {
-                    Button("Infuse") {
-                        _ = ExternalPlayerLauncher.open(.infuse, streamURL: url)
+                AdaptiveGlassContainer(spacing: 8) {
+                    HStack(spacing: 10) {
+                        Button("Infuse") {
+                            _ = ExternalPlayerLauncher.open(.infuse, streamURL: url)
+                        }
+                        .adaptiveGlassButton(prominent: true)
+                        .controlSize(.small)
+                        Button("VLC") {
+                            _ = ExternalPlayerLauncher.open(.vlc, streamURL: url)
+                        }
+                        .adaptiveGlassButton(prominent: true)
+                        .controlSize(.small)
+                        Button("复制直链") {
+                            UIPasteboard.general.string = url.absoluteString
+                            showToast("已复制直链")
+                        }
+                        .adaptiveGlassButton(prominent: false)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    Button("VLC") {
-                        _ = ExternalPlayerLauncher.open(.vlc, streamURL: url)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    Button("复制直链") {
-                        UIPasteboard.general.string = url.absoluteString
-                        showToast("已复制直链")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
-                    .controlSize(.small)
                 }
             }
         }
+        .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.black.opacity(0.82))
+        .background(.black.opacity(0.84))
     }
 
     private func loadCurrentVideo() async {

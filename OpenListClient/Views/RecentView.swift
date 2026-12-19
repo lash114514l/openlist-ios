@@ -10,7 +10,9 @@ struct RecentView: View {
     @State private var showClearConfirm: Bool = false
 
     var body: some View {
-        Group {
+        ZStack {
+            AmbientGlassBackground()
+
             if appState.history.isEmpty {
                 EmptyStateView(
                     systemImage: "clock",
@@ -29,6 +31,8 @@ struct RecentView: View {
                     }
                 }
                 .listStyle(.insetGrouped)
+                .scrollContentBackground(.hidden)
+                .adaptiveSoftScrollEdge()
             }
         }
         .navigationTitle("最近")

@@ -18,10 +18,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Select Xcode 26 (Liquid Glass SDK)
         run: |
           echo "Available Xcode installations:"
           ls -d /Applications/Xcode*.app || true
+          XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "${XCODE_26}" ]; then
+            echo "Selecting ${XCODE_26}"
+            sudo xcode-select -s "${XCODE_26}/Contents/Developer"
+          else
+            echo "::error::Xcode 26 not found on runner"
+            exit 1
+          fi
           xcodebuild -version
 
       - name: Install XcodeGen

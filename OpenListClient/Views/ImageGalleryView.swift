@@ -79,16 +79,15 @@ struct ImageGalleryView: View {
                     Text(toastMessage)
                         .font(.subheadline.weight(.medium))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 18)
                         .padding(.vertical, 10)
-                        .background(.ultraThinMaterial.opacity(0.95))
-                        .background(Color.black.opacity(0.6))
-                        .clipShape(Capsule())
-                        .padding(.bottom, 92)
+                        .adaptiveGlassCapsule(tint: .black.opacity(0.35), clear: true)
+                        .padding(.bottom, 96)
                 }
-                .transition(.opacity)
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
         }
+        .preferredColorScheme(.dark)
         .statusBarHidden(!showHUD)
         .onAppear {
             recordCurrentImage()
@@ -113,121 +112,126 @@ struct ImageGalleryView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.headline)
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .background(.black.opacity(0.45))
-                    .clipShape(Circle())
-            }
+        AdaptiveGlassContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .frame(width: 40, height: 40)
+                        .adaptiveGlassCircle(tint: .black.opacity(0.24), interactive: true, clear: true)
+                }
+                .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(currentObject?.name ?? "")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                Text("\(currentIndex + 1) / \(images.count)")
-                    .font(.caption2)
-                    .foregroundColor(.white.opacity(0.78))
-            }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(currentObject?.name ?? "")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text("\(currentIndex + 1) / \(images.count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.white.opacity(0.82))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .adaptiveGlassCapsule(tint: .black.opacity(0.24), clear: true)
 
-            Spacer()
+                Spacer(minLength: 4)
 
-            Button {
-                showInfoSheet = true
-            } label: {
-                Image(systemName: "info.circle")
-                    .font(.title3)
-                    .foregroundColor(.white)
-            }
+                HStack(spacing: 2) {
+                    Button {
+                        showInfoSheet = true
+                    } label: {
+                        Image(systemName: "info.circle")
+                            .font(.body.weight(.medium))
+                            .foregroundColor(.white)
+                            .frame(width: 38, height: 38)
+                    }
 
-            Button {
-                saveCurrentImageToPhotos()
-            } label: {
-                Image(systemName: "square.and.arrow.down")
-                    .font(.title3)
-                    .foregroundColor(.white)
-            }
+                    Button {
+                        saveCurrentImageToPhotos()
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.body.weight(.medium))
+                            .foregroundColor(.white)
+                            .frame(width: 38, height: 38)
+                    }
 
-            Button {
-                shareCurrentImage()
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.title3)
-                    .foregroundColor(.white)
+                    Button {
+                        shareCurrentImage()
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.body.weight(.medium))
+                            .foregroundColor(.white)
+                            .frame(width: 38, height: 38)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .adaptiveGlassCapsule(tint: .black.opacity(0.24), interactive: true, clear: true)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(
-            LinearGradient(
-                colors: [.black.opacity(0.72), .clear],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(edges: .top)
-        )
     }
 
     private var bottomBar: some View {
-        HStack {
-            Button {
-                withAnimation {
-                    currentIndex = max(0, currentIndex - 1)
-                }
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.headline)
-                    .foregroundColor(.white.opacity(currentIndex > 0 ? 1 : 0.35))
-                    .frame(width: 40, height: 40)
-            }
-            .disabled(currentIndex <= 0)
-
-            Spacer()
-
-            if let obj = currentObject {
-                VStack(spacing: 2) {
-                    Text(Formatters.byteCount(obj.size))
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(.white)
-                    if let img = currentImageCache[currentPath] {
-                        let w = Int(img.size.width * img.scale)
-                        let h = Int(img.size.height * img.scale)
-                        Text("\(w) × \(h)")
-                            .font(.caption2)
-                            .foregroundColor(.white.opacity(0.75))
+        AdaptiveGlassContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                Button {
+                    withAnimation {
+                        currentIndex = max(0, currentIndex - 1)
                     }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.headline)
+                        .foregroundColor(.white.opacity(currentIndex > 0 ? 1 : 0.35))
+                        .frame(width: 44, height: 44)
+                        .adaptiveGlassCircle(tint: .black.opacity(0.24), interactive: true, clear: true)
                 }
-            }
+                .buttonStyle(.plain)
+                .disabled(currentIndex <= 0)
 
-            Spacer()
+                Spacer()
 
-            Button {
-                withAnimation {
-                    currentIndex = min(images.count - 1, currentIndex + 1)
+                if let obj = currentObject {
+                    VStack(spacing: 2) {
+                        Text(Formatters.byteCount(obj.size))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundColor(.white)
+                        if let img = currentImageCache[currentPath] {
+                            let w = Int(img.size.width * img.scale)
+                            let h = Int(img.size.height * img.scale)
+                            Text("\(w) × \(h)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.white.opacity(0.8))
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                    .adaptiveGlassCapsule(tint: .black.opacity(0.24), clear: true)
                 }
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.headline)
-                    .foregroundColor(.white.opacity(currentIndex < images.count - 1 ? 1 : 0.35))
-                    .frame(width: 40, height: 40)
+
+                Spacer()
+
+                Button {
+                    withAnimation {
+                        currentIndex = min(images.count - 1, currentIndex + 1)
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.headline)
+                        .foregroundColor(.white.opacity(currentIndex < images.count - 1 ? 1 : 0.35))
+                        .frame(width: 44, height: 44)
+                        .adaptiveGlassCircle(tint: .black.opacity(0.24), interactive: true, clear: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(currentIndex >= images.count - 1)
             }
-            .disabled(currentIndex >= images.count - 1)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(
-            LinearGradient(
-                colors: [.clear, .black.opacity(0.72)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(edges: .bottom)
-        )
     }
 
     private func imageInfoSheet(object: OpenListObject, path: String, loadedImage: UIImage?) -> some View {

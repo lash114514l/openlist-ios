@@ -16,7 +16,10 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        Form {
+        ZStack {
+            AmbientGlassBackground()
+
+            Form {
             Section {
                 ForEach(appState.servers) { server in
                     HStack {
@@ -123,6 +126,12 @@ struct SettingsView: View {
 
             Section {
                 HStack {
+                    Text("界面风格")
+                    Spacer()
+                    Text("Liquid Glass (iOS 26+)")
+                        .foregroundColor(.secondary)
+                }
+                HStack {
                     Text("版本")
                     Spacer()
                     Text(appVersion)
@@ -131,12 +140,15 @@ struct SettingsView: View {
                 HStack {
                     Text("最低系统要求")
                     Spacer()
-                    Text("iOS 16.0")
+                    Text("iOS 16.0（iOS 26 启用液态玻璃）")
                         .foregroundColor(.secondary)
                 }
             } header: {
                 Text("关于")
             }
+        }
+        .scrollContentBackground(.hidden)
+        .adaptiveSoftScrollEdge()
         }
         .navigationTitle("设置")
         .onAppear {

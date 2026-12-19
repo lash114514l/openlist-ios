@@ -22,37 +22,43 @@ struct ServerSetupView: View {
     @State private var statusMessage: String?
 
     var body: some View {
-        Form {
-            if isInitialSetup {
-                Section {
-                    HStack(spacing: 14) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color(red: 0.08, green: 0.25, blue: 0.72), Color(red: 0.13, green: 0.75, blue: 0.78)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
-                                )
-                            Image(systemName: "play.fill")
-                                .font(.title2.bold())
-                                .foregroundColor(.white)
-                                .offset(x: 2)
-                        }
-                        .frame(width: 56, height: 56)
+        ZStack {
+            AmbientGlassBackground()
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("连接 OpenList")
-                                .font(.title3.bold())
-                            Text("支持视频播放、封面预览、图片画廊与目录密码")
-                                .font(.footnote)
-                                .foregroundColor(.secondary)
+            Form {
+                if isInitialSetup {
+                    Section {
+                        HStack(spacing: 16) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [Color(red: 0.08, green: 0.25, blue: 0.72), Color(red: 0.13, green: 0.78, blue: 0.80)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                    )
+                                    .shadow(color: Color.accentColor.opacity(0.35), radius: 12, x: 0, y: 6)
+                                Image(systemName: "play.fill")
+                                    .font(.title2.bold())
+                                    .foregroundColor(.white)
+                                    .offset(x: 2)
+                            }
+                            .frame(width: 60, height: 60)
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("连接 OpenList")
+                                    .font(.title3.bold())
+                                Text("液态玻璃界面 · 视频封面预览 · 图片画廊")
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                            }
                         }
+                        .padding(.vertical, 8)
                     }
-                    .padding(.vertical, 6)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 6, bottom: 4, trailing: 6))
                 }
-            }
 
             Section {
                 TextField("例如 https://pan.example.com 或 192.168.1.10:5244", text: $baseURLString)
@@ -130,17 +136,25 @@ struct ServerSetupView: View {
                         Spacer()
                         if isTesting {
                             ProgressView()
+                                .tint(.white)
                                 .padding(.trailing, 8)
                             Text("正在连接...")
                         } else {
-                            Text(editingServer == nil ? "测试连接并保存" : "验证并更新")
+                            Label(editingServer == nil ? "测试连接并保存" : "验证并更新", systemImage: "checkmark.shield.fill")
                                 .fontWeight(.semibold)
                         }
                         Spacer()
                     }
+                    .padding(.vertical, 6)
                 }
+                .adaptiveGlassButton(prominent: true)
                 .disabled(isTesting || baseURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+        }
+        .scrollContentBackground(.hidden)
+        .adaptiveSoftScrollEdge()
         }
         .navigationTitle(editingServer == nil ? "添加服务器" : "编辑服务器")
         .navigationBarTitleDisplayMode(isInitialSetup ? .inline : .inline)

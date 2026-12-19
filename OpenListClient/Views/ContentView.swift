@@ -33,6 +33,7 @@ struct ContentView: View {
                     }
                     .tag(2)
                 }
+                .adaptiveTabBarMinimize()
             } else {
                 NavigationStack {
                     ServerSetupView(editingServer: nil, isInitialSetup: true)
@@ -50,25 +51,42 @@ struct EmptyStateView: View {
     var action: (() -> Void)? = nil
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: systemImage)
-                .font(.system(size: 46, weight: .light))
-                .foregroundColor(.secondary)
-            Text(title)
-                .font(.headline)
-                .foregroundColor(.primary)
-            Text(description)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
+        VStack(spacing: 16) {
+            ZStack {
+                Image(systemName: systemImage)
+                    .font(.system(size: 36, weight: .light))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [.accentColor, Color(red: 0.12, green: 0.76, blue: 0.80)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+            .frame(width: 78, height: 78)
+            .adaptiveGlassCircle(interactive: false)
+
+            VStack(spacing: 6) {
+                Text(title)
+                    .font(.headline)
+                    .foregroundColor(.primary)
+                Text(description)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+            }
+
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
-                    .buttonStyle(.borderedProminent)
+                    .adaptiveGlassButton(prominent: true)
                     .padding(.top, 4)
             }
         }
+        .padding(.vertical, 34)
+        .padding(.horizontal, 24)
+        .specularCard(cornerRadius: 24)
+        .padding(.horizontal, 28)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 48)
     }
 }
