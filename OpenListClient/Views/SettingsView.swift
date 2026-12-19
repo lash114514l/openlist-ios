@@ -83,14 +83,36 @@ struct SettingsView: View {
                     }
                 }
                 Toggle("自动续播上次进度", isOn: $appState.autoResumePlayback)
+                Toggle("自动连播下一集", isOn: $appState.autoPlayNext)
+                Toggle("播失败时自动尝试服务端转码", isOn: $appState.autoTryTranscode)
+                Toggle("自动加载同目录 SRT / VTT 字幕", isOn: $appState.autoLoadSubtitles)
+                Picker("字幕字号", selection: $appState.subtitleFontScale) {
+                    Text("小").tag(0.85)
+                    Text("标准").tag(1.0)
+                    Text("大").tag(1.2)
+                    Text("超大").tag(1.4)
+                }
+                Picker("幻灯片切换间隔", selection: $appState.slideshowIntervalSeconds) {
+                    Text("3 秒").tag(3.0)
+                    Text("4 秒").tag(4.0)
+                    Text("6 秒").tag(6.0)
+                    Text("8 秒").tag(8.0)
+                }
             } header: {
-                Text("播放")
+                Text("播放与画廊")
             } footer: {
-                Text("内置 AVPlayer 支持 MP4 / MOV / M4V / HLS 硬解、画中画与倍速；MKV / AVI 等格式建议通过 Infuse / VLC / SenPlayer 打开。")
+                Text("内置 AVPlayer 支持 MP4 / MOV / M4V / HLS 硬解、画中画、倍速与外挂 SRT/VTT 字幕；播放不支持的格式时将自动请求 OpenList v4 的 /api/fs/transcode/play 转码接口（若服务端已开启）。")
             }
 
             Section {
                 Toggle("无封面时客户端自动抽帧", isOn: $appState.autoExtractVideoCover)
+
+                Picker("本地抽帧位置", selection: $appState.videoThumbFraction) {
+                    Text("10% 处").tag(0.1)
+                    Text("25% 处").tag(0.25)
+                    Text("50% 处").tag(0.5)
+                }
+                .disabled(!appState.autoExtractVideoCover)
 
                 HStack {
                     Text("封面磁盘缓存")
@@ -103,6 +125,7 @@ struct SettingsView: View {
                     DiskImageCache.shared.clearAll()
                     Task {
                         await ThumbnailLoader.shared.resetFailures()
+                        appState.bumpThumbRefreshVersion()
                         try? await Task.sleep(nanoseconds: 250_000_000)
                         cacheSizeBytes = DiskImageCache.shared.diskUsageBytes()
                         showCacheClearedAlert = true
@@ -120,8 +143,12 @@ struct SettingsView: View {
                     showHistoryClearedAlert = true
                 }
                 .disabled(appState.history.isEmpty)
+                Button("清空全部收藏", role: .destructive) {
+                    appState.clearFavorites()
+                }
+                .disabled(appState.favorites.isEmpty)
             } header: {
-                Text("历史记录")
+                Text("历史与收藏")
             }
 
             Section {

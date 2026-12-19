@@ -180,6 +180,76 @@ final class OpenListAPI {
         }
     }
 
+    func search(
+        parent: String = "/",
+        keywords: String,
+        scope: Int = 0,
+        page: Int = 1,
+        perPage: Int = 100,
+        password: String = ""
+    ) async throws -> SearchPageResponse {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/search") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct SearchBody: Encodable {
+            let parent: String
+            let keywords: String
+            let scope: Int
+            let page: Int
+            let per_page: Int
+            let password: String
+        }
+        let body = SearchBody(
+            parent: PathUtils.normalizePath(parent),
+            keywords: keywords,
+            scope: scope,
+            page: max(1, page),
+            per_page: max(1, perPage),
+            password: password
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        let env: OpenListEnvelope<SearchPageResponse> = try await send(request, includeAuth: true)
+        if let data = env.data {
+            return data
+        }
+        return try JSONDecoder().decode(SearchPageResponse.self, from: Data("{}".utf8))
+    }
+
+    func requestTranscode(path: String) async throws -> TranscodePlayResponse {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/transcode/play") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct TranscodeBody: Encodable {
+            let path: String
+        }
+        let body = TranscodeBody(path: PathUtils.normalizePath(path))
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        let env: OpenListEnvelope<TranscodePlayResponse> = try await send(request, includeAuth: true)
+        guard let data = env.data else {
+            throw OpenListAPIError.serverError(env.code, "转码响应为空")
+        }
+        return data
+    }
+
+    func downloadData(from url: URL, attachTokenIfSameOrigin: Bool = true) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 25
+        if attachTokenIfSameOrigin, let token, PathUtils.isSameOrigin(url, baseURL) {
+            request.setValue(token, forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw OpenListAPIError.httpStatus(http.statusCode, "下载失败")
+        }
+        return data
+    }
+
     private func send<T: Decodable>(_ original: URLRequest, includeAuth: Bool) async throws -> OpenListEnvelope<T> {
         var request = original
         request.setValue("application/json", forHTTPHeaderField: "Accept")

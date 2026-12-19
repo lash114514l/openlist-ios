@@ -13,6 +13,10 @@ actor ThumbnailFailureTracker {
         failedKeys.insert(key)
     }
 
+    func clear(key: String) {
+        failedKeys.remove(key)
+    }
+
     func clearAll() {
         failedKeys.removeAll()
     }
@@ -52,6 +56,12 @@ final class ThumbnailLoader {
         await failureTracker.clearAll()
     }
 
+    func evict(serverID: UUID, path: String, object: OpenListObject) async {
+        let key = Self.cacheKey(serverID: serverID, path: path, object: object)
+        cache.remove(forKey: key)
+        await failureTracker.clear(key: key)
+    }
+
     func loadThumbnail(
         serverID: UUID,
         serverBase: URL,
@@ -59,7 +69,8 @@ final class ThumbnailLoader {
         path: String,
         folderPassword: String,
         object: OpenListObject,
-        autoExtractVideoCover: Bool
+        autoExtractVideoCover: Bool,
+        videoThumbFraction: Double = 0.1
     ) async -> UIImage? {
         let key = Self.cacheKey(serverID: serverID, path: path, object: object)
         if let hit = cache.image(forKey: key) {
@@ -121,7 +132,12 @@ final class ThumbnailLoader {
                 ) else {
                     return nil
                 }
-                return await self.extractVideoFrame(url: rawURL, serverBase: serverBase, token: token)
+                return await self.extractVideoFrame(
+                    url: rawURL,
+                    serverBase: serverBase,
+                    token: token,
+                    fraction: videoThumbFraction
+                )
             }
             if let extracted {
                 cache.store(extracted, forKey: key)
@@ -160,6 +176,9 @@ final class ThumbnailLoader {
             let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 return nil
+            }
+            if Self.isAnimatedGIF(data: data), let animated = Self.decodeAnimatedGIF(data: data) {
+                return animated
             }
             return Self.downsample(data: data, maxPixelSize: 3200) ?? UIImage(data: data)
         } catch {
@@ -209,7 +228,7 @@ final class ThumbnailLoader {
         return PathUtils.directDownloadURL(base: serverBase, path: path, sign: sign.isEmpty ? nil : sign)
     }
 
-    private func extractVideoFrame(url: URL, serverBase: URL, token: String?) async -> UIImage? {
+    private func extractVideoFrame(url: URL, serverBase: URL, token: String?, fraction: Double) async -> UIImage? {
         var options: [String: Any] = [:]
         if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
             options["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token]
@@ -220,6 +239,7 @@ final class ThumbnailLoader {
         generator.maximumSize = CGSize(width: 640, height: 640)
         generator.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+        let clampedFraction = min(max(fraction, 0.05), 0.8)
 
         return await withTaskGroup(of: UIImage?.self) { group in
             group.addTask {
@@ -228,7 +248,7 @@ final class ThumbnailLoader {
                     let seconds = CMTimeGetSeconds(duration)
                     let targetSeconds: Double
                     if seconds.isFinite && seconds > 2 {
-                        targetSeconds = min(max(seconds * 0.1, 1.0), 30.0)
+                        targetSeconds = min(max(seconds * clampedFraction, 1.0), max(seconds - 1.0, 1.0))
                     } else {
                         targetSeconds = 0.5
                     }
@@ -248,6 +268,37 @@ final class ThumbnailLoader {
             group.cancelAll()
             return first
         }
+    }
+
+    private static func isAnimatedGIF(data: Data) -> Bool {
+        guard data.count >= 6 else { return false }
+        let header = String(decoding: data.prefix(6), as: UTF8.self)
+        return header == "GIF87a" || header == "GIF89a"
+    }
+
+    private static func decodeAnimatedGIF(data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard count > 1 else { return nil }
+        let maxFrames = min(count, 120)
+        var frames: [UIImage] = []
+        var totalDuration: Double = 0
+        for i in 0..<maxFrames {
+            guard let cg = CGImageSourceCreateImageAtIndex(source, i, nil) else { continue }
+            var frameDuration = 0.1
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any],
+               let gifProps = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+                if let unclamped = gifProps[kCGImagePropertyGIFUnclampedDelayTime] as? Double, unclamped > 0.01 {
+                    frameDuration = unclamped
+                } else if let delay = gifProps[kCGImagePropertyGIFDelayTime] as? Double, delay > 0.01 {
+                    frameDuration = delay
+                }
+            }
+            totalDuration += frameDuration
+            frames.append(UIImage(cgImage: cg))
+        }
+        guard !frames.isEmpty else { return nil }
+        return UIImage.animatedImage(with: frames, duration: max(totalDuration, 0.2))
     }
 
     private static func downsample(data: Data, maxPixelSize: CGFloat) -> UIImage? {

@@ -15,7 +15,7 @@ struct FileThumbnailView: View {
     @State private var isLoading: Bool = false
 
     private var taskKey: String {
-        "\(server.id.uuidString)|\(path)|\(object.thumb)|\(object.size)|\(appState.autoExtractVideoCover)"
+        "\(server.id.uuidString)|\(path)|\(object.thumb)|\(object.size)|\(appState.autoExtractVideoCover)|\(appState.videoThumbFraction)|\(appState.thumbRefreshVersion)"
     }
 
     var body: some View {
@@ -235,7 +235,8 @@ struct FileThumbnailView: View {
             path: path,
             folderPassword: appState.folderPassword(serverID: server.id, path: PathUtils.parentDirectory(of: path)),
             object: object,
-            autoExtractVideoCover: appState.autoExtractVideoCover
+            autoExtractVideoCover: appState.autoExtractVideoCover,
+            videoThumbFraction: appState.videoThumbFraction
         )
         guard !Task.isCancelled else { return }
         if let loaded {

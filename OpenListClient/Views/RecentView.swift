@@ -1,8 +1,19 @@
 import SwiftUI
 
+private enum RecentTabSegment: String, CaseIterable, Identifiable {
+    case history
+    case favorites
+
+    var id: String { rawValue }
+    var label: String {
+        self == .history ? "观看历史" : "我的收藏"
+    }
+}
+
 struct RecentView: View {
     @EnvironmentObject private var appState: AppState
 
+    @State private var segment: RecentTabSegment = .history
     @State private var videoPresentation: VideoPresentation?
     @State private var videoServer: ServerConfig?
     @State private var galleryPresentation: GalleryPresentation?
@@ -13,31 +24,33 @@ struct RecentView: View {
         ZStack {
             AmbientGlassBackground()
 
-            if appState.history.isEmpty {
-                EmptyStateView(
-                    systemImage: "clock",
-                    title: "暂无最近记录",
-                    description: "观看过的视频和查看过的图片会出现在这里，视频会自动记录续播进度。"
-                )
-            } else {
-                List {
-                    ForEach(appState.history) { item in
-                        rowButton(for: item)
-                    }
-                    .onDelete { offsets in
-                        for idx in offsets {
-                            appState.removeHistoryItem(appState.history[idx])
-                        }
+            VStack(spacing: 0) {
+                Picker("视图", selection: $segment) {
+                    ForEach(RecentTabSegment.allCases) { tab in
+                        Text(tab.label).tag(tab)
                     }
                 }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
-                .adaptiveSoftScrollEdge()
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+
+                if segment == .history {
+                    historySection
+                } else {
+                    favoritesSection
+                }
             }
         }
-        .navigationTitle("最近")
+        .navigationTitle("最近与收藏")
         .toolbar {
-            if !appState.history.isEmpty {
+            if segment == .history && !appState.history.isEmpty {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("清空") {
+                        showClearConfirm = true
+                    }
+                }
+            } else if segment == .favorites && !appState.favorites.isEmpty {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("清空") {
                         showClearConfirm = true
@@ -45,9 +58,17 @@ struct RecentView: View {
                 }
             }
         }
-        .confirmationDialog("确定清空全部最近观看记录？", isPresented: $showClearConfirm, titleVisibility: .visible) {
-            Button("清空记录", role: .destructive) {
-                appState.clearHistory()
+        .confirmationDialog(
+            segment == .history ? "确定清空全部最近观看记录？" : "确定清空全部收藏？",
+            isPresented: $showClearConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(segment == .history ? "清空记录" : "清空收藏", role: .destructive) {
+                if segment == .history {
+                    appState.clearHistory()
+                } else {
+                    appState.clearFavorites()
+                }
             }
             Button("取消", role: .cancel) {}
         }
@@ -73,7 +94,57 @@ struct RecentView: View {
         }
     }
 
-    private func rowButton(for item: WatchHistoryItem) -> some View {
+    @ViewBuilder
+    private var historySection: some View {
+        if appState.history.isEmpty {
+            EmptyStateView(
+                systemImage: "clock",
+                title: "暂无最近记录",
+                description: "观看过的视频和查看过的图片会出现在这里，视频会自动记录续播进度。"
+            )
+        } else {
+            List {
+                ForEach(appState.history) { item in
+                    historyRow(for: item)
+                }
+                .onDelete { offsets in
+                    for idx in offsets {
+                        appState.removeHistoryItem(appState.history[idx])
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .adaptiveSoftScrollEdge()
+        }
+    }
+
+    @ViewBuilder
+    private var favoritesSection: some View {
+        if appState.favorites.isEmpty {
+            EmptyStateView(
+                systemImage: "star",
+                title: "暂无收藏",
+                description: "长按文件或在目录菜单、播放器、画廊中点击星标即可收藏视频、图片或常用目录。"
+            )
+        } else {
+            List {
+                ForEach(appState.favorites) { item in
+                    favoriteRow(for: item)
+                }
+                .onDelete { offsets in
+                    for idx in offsets {
+                        appState.removeFavorite(appState.favorites[idx])
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .adaptiveSoftScrollEdge()
+        }
+    }
+
+    private func historyRow(for item: WatchHistoryItem) -> some View {
         let matchedServer = appState.servers.first(where: { $0.id == item.serverID })
         let obj = item.toObject()
         return Button {
@@ -88,23 +159,7 @@ struct RecentView: View {
             }
         } label: {
             HStack(spacing: 12) {
-                if let server = matchedServer {
-                    FileThumbnailView(
-                        server: server,
-                        path: item.path,
-                        object: obj,
-                        cornerRadius: 8,
-                        contentMode: .fill,
-                        showBadges: false,
-                        progressRatio: item.progressRatio
-                    )
-                    .frame(width: 80, height: 50)
-                } else {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(.secondarySystemBackground))
-                        .frame(width: 80, height: 50)
-                        .overlay(Image(systemName: item.isVideo ? "film" : "photo").foregroundColor(.secondary))
-                }
+                thumbnailCell(server: matchedServer, path: item.path, object: obj, progressRatio: item.progressRatio)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.name)
@@ -142,5 +197,90 @@ struct RecentView: View {
         }
         .buttonStyle(.plain)
         .disabled(matchedServer == nil)
+    }
+
+    @ViewBuilder
+    private func favoriteRow(for item: FavoriteItem) -> some View {
+        let matchedServer = appState.servers.first(where: { $0.id == item.serverID })
+        let obj = item.toObject()
+
+        if item.isFolder, let server = matchedServer {
+            NavigationLink {
+                BrowserView(server: server, path: item.path)
+            } label: {
+                favoriteRowContent(item: item, matchedServer: matchedServer, obj: obj)
+            }
+        } else {
+            Button {
+                guard let server = matchedServer else { return }
+                let dir = PathUtils.parentDirectory(of: item.path)
+                if item.isVideo {
+                    videoServer = server
+                    videoPresentation = VideoPresentation(playlist: [obj], startIndex: 0, directoryPath: dir)
+                } else if item.isImage {
+                    galleryServer = server
+                    galleryPresentation = GalleryPresentation(items: [obj], startIndex: 0, directoryPath: dir)
+                }
+            } label: {
+                favoriteRowContent(item: item, matchedServer: matchedServer, obj: obj)
+            }
+            .buttonStyle(.plain)
+            .disabled(matchedServer == nil)
+        }
+    }
+
+    private func favoriteRowContent(item: FavoriteItem, matchedServer: ServerConfig?, obj: OpenListObject) -> some View {
+        HStack(spacing: 12) {
+            thumbnailCell(server: matchedServer, path: item.path, object: obj, progressRatio: 0)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.name)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                Text(item.path)
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(item.serverName)
+                    if !item.isFolder {
+                        Text("·")
+                        Text(Formatters.byteCount(item.size))
+                    }
+                }
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            }
+            Spacer()
+            Image(systemName: "star.fill")
+                .font(.caption)
+                .foregroundColor(.yellow)
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func thumbnailCell(server: ServerConfig?, path: String, object: OpenListObject, progressRatio: Double) -> some View {
+        if let server {
+            FileThumbnailView(
+                server: server,
+                path: path,
+                object: object,
+                cornerRadius: 8,
+                contentMode: .fill,
+                showBadges: false,
+                progressRatio: progressRatio
+            )
+            .frame(width: 78, height: 48)
+        } else {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(.secondarySystemBackground))
+                .frame(width: 78, height: 48)
+                .overlay(
+                    Image(systemName: object.isFolder ? "folder" : (object.isVideo ? "film" : "photo"))
+                        .foregroundColor(.secondary)
+                )
+        }
     }
 }

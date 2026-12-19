@@ -19,6 +19,8 @@ struct ImageGalleryView: View {
     @State private var toastMessage: String?
     @State private var currentImageCache: [String: UIImage] = [:]
     @State private var photoSaver = PhotoSaver()
+    @State private var isSlideshowPlaying: Bool = false
+    @State private var slideshowTask: Task<Void, Never>?
 
     init(server: ServerConfig, directoryPath: String, images: [OpenListObject], startIndex: Int) {
         self.server = server
@@ -49,6 +51,7 @@ struct ImageGalleryView: View {
                         server: server,
                         path: itemPath,
                         object: item,
+                        prefetchedImage: currentImageCache[itemPath],
                         onSingleTap: {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 showHUD.toggle()
@@ -91,9 +94,14 @@ struct ImageGalleryView: View {
         .statusBarHidden(!showHUD)
         .onAppear {
             recordCurrentImage()
+            prefetchAdjacentImages()
+        }
+        .onDisappear {
+            stopSlideshow()
         }
         .onChange(of: currentIndex) { _ in
             recordCurrentImage()
+            prefetchAdjacentImages()
         }
         .sheet(isPresented: $showInfoSheet) {
             if let obj = currentObject {
@@ -142,12 +150,24 @@ struct ImageGalleryView: View {
 
                 HStack(spacing: 2) {
                     Button {
+                        guard let obj = currentObject else { return }
+                        let added = appState.toggleFavorite(server: server, path: currentPath, object: obj)
+                        showToast(added ? "已加入收藏" : "已取消收藏")
+                    } label: {
+                        let fav = currentObject.map { appState.isFavorite(serverID: server.id, path: currentPath, isFolder: $0.isFolder) } ?? false
+                        Image(systemName: fav ? "star.fill" : "star")
+                            .font(.body.weight(.medium))
+                            .foregroundColor(fav ? .yellow : .white)
+                            .frame(width: 36, height: 38)
+                    }
+
+                    Button {
                         showInfoSheet = true
                     } label: {
                         Image(systemName: "info.circle")
                             .font(.body.weight(.medium))
                             .foregroundColor(.white)
-                            .frame(width: 38, height: 38)
+                            .frame(width: 36, height: 38)
                     }
 
                     Button {
@@ -156,7 +176,7 @@ struct ImageGalleryView: View {
                         Image(systemName: "square.and.arrow.down")
                             .font(.body.weight(.medium))
                             .foregroundColor(.white)
-                            .frame(width: 38, height: 38)
+                            .frame(width: 36, height: 38)
                     }
 
                     Button {
@@ -165,7 +185,7 @@ struct ImageGalleryView: View {
                         Image(systemName: "square.and.arrow.up")
                             .font(.body.weight(.medium))
                             .foregroundColor(.white)
-                            .frame(width: 38, height: 38)
+                            .frame(width: 36, height: 38)
                     }
                 }
                 .padding(.horizontal, 4)
@@ -196,21 +216,34 @@ struct ImageGalleryView: View {
                 Spacer()
 
                 if let obj = currentObject {
-                    VStack(spacing: 2) {
-                        Text(Formatters.byteCount(obj.size))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundColor(.white)
-                        if let img = currentImageCache[currentPath] {
-                            let w = Int(img.size.width * img.scale)
-                            let h = Int(img.size.height * img.scale)
-                            Text("\(w) × \(h)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundColor(.white.opacity(0.8))
+                    HStack(spacing: 12) {
+                        if images.count > 1 {
+                            Button {
+                                toggleSlideshow()
+                            } label: {
+                                Image(systemName: isSlideshowPlaying ? "pause.fill" : "play.fill")
+                                    .font(.caption.bold())
+                                    .foregroundColor(isSlideshowPlaying ? .cyan : .white)
+                                    .frame(width: 28, height: 28)
+                            }
+                        }
+
+                        VStack(spacing: 2) {
+                            Text(Formatters.byteCount(obj.size))
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundColor(.white)
+                            if let img = currentImageCache[currentPath] {
+                                let w = Int(img.size.width * img.scale)
+                                let h = Int(img.size.height * img.scale)
+                                Text("\(w) × \(h)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(.white.opacity(0.8))
+                            }
                         }
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .adaptiveGlassCapsule(tint: .black.opacity(0.24), clear: true)
+                    .adaptiveGlassCapsule(tint: .black.opacity(0.24), interactive: true, clear: true)
                 }
 
                 Spacer()
@@ -299,6 +332,62 @@ struct ImageGalleryView: View {
         appState.recordHistory(server: server, path: currentPath, object: obj)
     }
 
+    private func prefetchAdjacentImages() {
+        guard let base = server.baseURL else { return }
+        let token = appState.token(for: server)
+        let pwd = appState.folderPassword(serverID: server.id, path: directoryPath)
+        let neighbors = [currentIndex - 1, currentIndex + 1].filter { images.indices.contains($0) }
+        for idx in neighbors {
+            let item = images[idx]
+            let p = PathUtils.join(directory: directoryPath, name: item.name)
+            guard currentImageCache[p] == nil else { continue }
+            Task.detached(priority: .utility) {
+                if let img = await ThumbnailLoader.shared.fetchFullImage(
+                    serverBase: base,
+                    token: token,
+                    path: p,
+                    folderPassword: pwd,
+                    sign: item.sign
+                ) {
+                    await MainActor.run {
+                        currentImageCache[p] = img
+                    }
+                }
+            }
+        }
+    }
+
+    private func toggleSlideshow() {
+        if isSlideshowPlaying {
+            stopSlideshow()
+            showToast("已暂停幻灯片")
+        } else {
+            guard images.count > 1 else { return }
+            isSlideshowPlaying = true
+            UIApplication.shared.isIdleTimerDisabled = true
+            showToast("已开始幻灯片（每 \(Int(appState.slideshowIntervalSeconds)) 秒）")
+            slideshowTask = Task {
+                while !Task.isCancelled {
+                    let nanos = UInt64(max(2.0, appState.slideshowIntervalSeconds) * 1_000_000_000)
+                    try? await Task.sleep(nanoseconds: nanos)
+                    guard !Task.isCancelled else { break }
+                    await MainActor.run {
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            currentIndex = (currentIndex + 1) % images.count
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopSlideshow() {
+        slideshowTask?.cancel()
+        slideshowTask = nil
+        isSlideshowPlaying = false
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
     private func saveCurrentImageToPhotos() {
         guard let image = currentImageCache[currentPath] else {
             showToast("图片尚未加载完成")
@@ -349,6 +438,7 @@ private struct GalleryImagePage: View {
     let server: ServerConfig
     let path: String
     let object: OpenListObject
+    let prefetchedImage: UIImage?
     let onSingleTap: () -> Void
     let onImageLoaded: (UIImage) -> Void
 
@@ -359,7 +449,7 @@ private struct GalleryImagePage: View {
 
     var body: some View {
         ZStack {
-            if let displayed = fullImage ?? previewImage {
+            if let displayed = fullImage ?? prefetchedImage ?? previewImage {
                 ZoomableImageView(image: displayed, onSingleTap: onSingleTap)
                     .ignoresSafeArea()
             } else if failed {
@@ -399,6 +489,12 @@ private struct GalleryImagePage: View {
             }
         }
         .task(id: path) {
+            if let prefetchedImage {
+                fullImage = prefetchedImage
+                isLoading = false
+                failed = false
+                return
+            }
             previewImage = ThumbnailLoader.shared.cachedImage(serverID: server.id, path: path, object: object)
             await loadFull()
         }

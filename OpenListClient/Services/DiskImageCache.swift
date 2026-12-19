@@ -52,6 +52,15 @@ final class DiskImageCache {
         }
     }
 
+    func remove(forKey key: String) {
+        let hashed = keyHash(key)
+        memory.removeObject(forKey: hashed as NSString)
+        let url = cacheDirectory.appendingPathComponent("\(hashed).jpg")
+        ioQueue.async { [weak self] in
+            try? self?.fileManager.removeItem(at: url)
+        }
+    }
+
     func diskUsageBytes() -> Int64 {
         guard let enumerator = fileManager.enumerator(
             at: cacheDirectory,

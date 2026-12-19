@@ -173,3 +173,82 @@ struct CurrentUserData: Decodable {
 }
 
 struct EmptyData: Decodable {}
+
+struct SearchResultNode: Decodable, Identifiable, Hashable {
+    let parent: String
+    let name: String
+    let isDir: Bool
+    let size: Int64
+    let type: Int
+
+    var fullPath: String {
+        PathUtils.join(directory: parent, name: name)
+    }
+
+    var id: String { "\(isDir ? "D" : "F")|\(fullPath)" }
+
+    enum CodingKeys: String, CodingKey {
+        case parent, name, size, type
+        case isDir = "is_dir"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        parent = try c.decodeIfPresent(String.self, forKey: .parent) ?? "/"
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        isDir = try c.decodeIfPresent(Bool.self, forKey: .isDir) ?? false
+        size = try c.decodeIfPresent(Int64.self, forKey: .size) ?? 0
+        type = try c.decodeIfPresent(Int.self, forKey: .type) ?? 0
+    }
+
+    func toObject() -> OpenListObject {
+        OpenListObject(
+            name: name,
+            size: size,
+            isDir: isDir,
+            modified: .distantPast,
+            created: .distantPast,
+            sign: "",
+            thumb: "",
+            type: type
+        )
+    }
+}
+
+struct SearchPageResponse: Decodable {
+    let content: [SearchResultNode]
+    let total: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case content, total
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        content = try c.decodeIfPresent([SearchResultNode].self, forKey: .content) ?? []
+        total = try c.decodeIfPresent(Int64.self, forKey: .total) ?? Int64(content.count)
+    }
+}
+
+struct TranscodePlayResponse: Decodable {
+    let transcode: Bool
+    let jobID: String
+    let masterURL: String
+    let profile: String
+    let reason: String
+
+    enum CodingKeys: String, CodingKey {
+        case transcode, profile, reason
+        case jobID = "job_id"
+        case masterURL = "master_url"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        transcode = try c.decodeIfPresent(Bool.self, forKey: .transcode) ?? false
+        jobID = try c.decodeIfPresent(String.self, forKey: .jobID) ?? ""
+        masterURL = try c.decodeIfPresent(String.self, forKey: .masterURL) ?? ""
+        profile = try c.decodeIfPresent(String.self, forKey: .profile) ?? ""
+        reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+    }
+}

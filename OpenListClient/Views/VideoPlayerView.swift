@@ -2,22 +2,173 @@ import SwiftUI
 import UIKit
 import AVKit
 import AVFoundation
+import Photos
+
+@MainActor
+private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDownloadDelegate {
+    @Published var isDownloading: Bool = false
+    @Published var progress: Double = 0
+    @Published var statusText: String?
+
+    private var session: URLSession?
+    private var task: URLSessionDownloadTask?
+    private var completion: ((Result<Void, Error>) -> Void)?
+
+    func start(
+        url: URL,
+        serverBase: URL,
+        token: String?,
+        fileExtension: String,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        cancel()
+        self.completion = completion
+        isDownloading = true
+        progress = 0
+        statusText = "正在下载视频..."
+
+        let cfg = URLSessionConfiguration.default
+        let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        session = s
+        var req = URLRequest(url: url)
+        if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
+            req.setValue(token, forHTTPHeaderField: "Authorization")
+        }
+        let t = s.downloadTask(with: req)
+        t.taskDescription = fileExtension.isEmpty ? "mp4" : fileExtension
+        task = t
+        t.resume()
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        session?.invalidateAndCancel()
+        session = nil
+        isDownloading = false
+        progress = 0
+        statusText = nil
+        completion = nil
+    }
+
+    nonisolated func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let ratio = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        Task { @MainActor [weak self] in
+            self?.progress = min(1.0, max(0.0, ratio))
+        }
+    }
+
+    nonisolated func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let ext = (downloadTask.taskDescription?.isEmpty == false) ? downloadTask.taskDescription! : "mp4"
+        let tempDir = FileManager.default.temporaryDirectory
+        let dst = tempDir.appendingPathComponent("openlist_save_\(UUID().uuidString).\(ext)")
+        do {
+            try FileManager.default.copyItem(at: location, to: dst)
+        } catch {
+            Task { @MainActor [weak self] in
+                self?.finish(.failure(error))
+            }
+            return
+        }
+
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                try? FileManager.default.removeItem(at: dst)
+                let err = NSError(
+                    domain: "OpenListClient",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "没有相册写入权限，请在系统设置中开启。"]
+                )
+                Task { @MainActor [weak self] in
+                    self?.finish(.failure(err))
+                }
+                return
+            }
+
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dst)
+            }) { success, error in
+                try? FileManager.default.removeItem(at: dst)
+                Task { @MainActor [weak self] in
+                    if success {
+                        self?.finish(.success(()))
+                    } else {
+                        let err = error ?? NSError(
+                            domain: "OpenListClient",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "该视频封装格式可能不被系统相册支持。"]
+                        )
+                        self?.finish(.failure(err))
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            let nsErr = error as NSError
+            if nsErr.code == NSURLErrorCancelled { return }
+            Task { @MainActor [weak self] in
+                self?.finish(.failure(error))
+            }
+        }
+    }
+
+    private func finish(_ result: Result<Void, Error>) {
+        let cb = completion
+        task = nil
+        session?.finishTasksAndInvalidate()
+        session = nil
+        isDownloading = false
+        statusText = nil
+        completion = nil
+        cb?(result)
+    }
+}
 
 @MainActor
 private final class VideoPlayerController: ObservableObject {
     @Published var player: AVPlayer?
     @Published var isLoading: Bool = true
+    @Published var isTryingTranscode: Bool = false
+    @Published var isUsingTranscode: Bool = false
+    @Published var transcodeProfile: String = ""
+    @Published var hasTriedTranscodeForCurrentItem: Bool = false
     @Published var errorMessage: String?
     @Published var streamURL: URL?
     @Published var provider: String = ""
     @Published var relatedFiles: [OpenListObject] = []
     @Published var resumedFromSeconds: Double?
 
+    // External subtitle support (.srt / .vtt)
+    @Published var subtitleFiles: [OpenListObject] = []
+    @Published var selectedSubtitle: OpenListObject?
+    @Published var activeSubtitleText: String?
+    @Published var subtitleOffsetSeconds: Double = 0
+    private var subtitleCues: [SubtitleCue] = []
+
+    var onVideoEnded: (() -> Void)?
+
     private var statusObservation: NSKeyValueObservation?
     private var timeObserver: Any?
+    private var subtitleObserver: Any?
+    private var endObserver: NSObjectProtocol?
     private weak var observedPlayer: AVPlayer?
     private var lastSavedAt: Date = .distantPast
     private var currentPath: String = ""
+    private var currentDirectory: String = ""
     private var currentObject: OpenListObject?
     private var currentServer: ServerConfig?
     private weak var appState: AppState?
@@ -30,14 +181,24 @@ private final class VideoPlayerController: ObservableObject {
         teardown(saveProgress: true)
 
         currentServer = server
+        currentDirectory = directoryPath
         currentObject = object
         let itemPath = PathUtils.join(directory: directoryPath, name: object.name)
         currentPath = itemPath
 
         isLoading = true
+        isTryingTranscode = false
+        isUsingTranscode = false
+        transcodeProfile = ""
+        hasTriedTranscodeForCurrentItem = false
         errorMessage = nil
         streamURL = nil
         relatedFiles = []
+        subtitleFiles = []
+        selectedSubtitle = nil
+        activeSubtitleText = nil
+        subtitleCues = []
+        subtitleOffsetSeconds = 0
         resumedFromSeconds = nil
 
         guard let baseURL = server.baseURL else {
@@ -46,17 +207,19 @@ private final class VideoPlayerController: ObservableObject {
             return
         }
 
-        let token = appState?.token(for: server)
         let folderPassword = appState?.folderPassword(serverID: server.id, path: directoryPath) ?? ""
 
         var resolvedURL: URL?
-        if let api = appState?.api(for: server) {
-            if let info = try? await api.getFile(path: itemPath, password: folderPassword) {
-                provider = info.provider
-                relatedFiles = info.related
-                if !info.rawURL.isEmpty {
-                    resolvedURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
-                }
+        if let api = appState?.api(for: server),
+           let info = try? await api.getFile(path: itemPath, password: folderPassword) {
+            provider = info.provider
+            relatedFiles = info.related
+            subtitleFiles = info.related.filter { file in
+                let ext = file.fileExtension
+                return ext == "srt" || ext == "vtt"
+            }
+            if !info.rawURL.isEmpty {
+                resolvedURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
             }
         }
         if resolvedURL == nil {
@@ -70,10 +233,114 @@ private final class VideoPlayerController: ObservableObject {
         }
 
         streamURL = url
+        startPlayback(url: url, server: server, itemPath: itemPath, object: object, forceRestart: forceRestart, isTranscode: false)
+
+        if appState?.autoLoadSubtitles == true, let firstSub = subtitleFiles.first {
+            Task { await selectSubtitle(firstSub) }
+        }
+    }
+
+    func tryTranscodeFallback() async {
+        guard let server = currentServer,
+              let object = currentObject,
+              let baseURL = server.baseURL,
+              let api = appState?.api(for: server),
+              !isTryingTranscode else {
+            return
+        }
+
+        hasTriedTranscodeForCurrentItem = true
+        isTryingTranscode = true
+        errorMessage = nil
+        isLoading = true
+
+        do {
+            let resp = try await api.requestTranscode(path: currentPath)
+            isTryingTranscode = false
+            guard resp.transcode,
+                  !resp.masterURL.isEmpty,
+                  let masterURL = PathUtils.resolveMediaURL(resp.masterURL, serverBase: baseURL) else {
+                isLoading = false
+                let reason = resp.reason.isEmpty ? "服务端未开启云端转码或该文件不满足转码条件" : resp.reason
+                errorMessage = "内置播放器不支持此格式，且服务端转码不可用（\(reason)）。建议使用 Infuse / VLC / SenPlayer 打开。"
+                return
+            }
+
+            let savedPos = player.map { CMTimeGetSeconds($0.currentTime()) } ?? 0
+            teardownPlayerOnly(saveProgress: false)
+            isUsingTranscode = true
+            transcodeProfile = resp.profile
+            streamURL = masterURL
+            startPlayback(
+                url: masterURL,
+                server: server,
+                itemPath: currentPath,
+                object: object,
+                forceRestart: savedPos < 5,
+                isTranscode: true
+            )
+        } catch {
+            isTryingTranscode = false
+            isLoading = false
+            errorMessage = "内置播放器不支持此格式，尝试转码失败（\(error.localizedDescription)）。建议使用 Infuse / VLC / SenPlayer 打开。"
+        }
+    }
+
+    func selectSubtitle(_ subtitle: OpenListObject?) async {
+        guard let subtitle else {
+            selectedSubtitle = nil
+            subtitleCues = []
+            activeSubtitleText = nil
+            return
+        }
+        guard let server = currentServer,
+              let baseURL = server.baseURL,
+              let api = appState?.api(for: server) else {
+            return
+        }
+        let subPath = PathUtils.join(directory: currentDirectory, name: subtitle.name)
+        let folderPwd = appState?.folderPassword(serverID: server.id, path: currentDirectory) ?? ""
+        var subURL: URL?
+        if let info = try? await api.getFile(path: subPath, password: folderPwd),
+           !info.rawURL.isEmpty {
+            subURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
+        }
+        if subURL == nil {
+            subURL = PathUtils.directDownloadURL(base: baseURL, path: subPath, sign: subtitle.sign.isEmpty ? nil : subtitle.sign)
+        }
+        guard let url = subURL else { return }
+        guard let data = try? await api.downloadData(from: url) else { return }
+        let cues = SubtitleParser.parse(data: data)
+        if !cues.isEmpty {
+            selectedSubtitle = subtitle
+            subtitleCues = cues
+            updateSubtitleText()
+        }
+    }
+
+    func restartFromBeginning() {
+        resumedFromSeconds = nil
+        player?.seek(to: .zero)
+        player?.play()
+    }
+
+    func teardown(saveProgress: Bool) {
+        teardownPlayerOnly(saveProgress: saveProgress)
+    }
+
+    private func startPlayback(
+        url: URL,
+        server: ServerConfig,
+        itemPath: String,
+        object: OpenListObject,
+        forceRestart: Bool,
+        isTranscode: Bool
+    ) {
         configureAudioSession()
 
+        let token = appState?.token(for: server)
         var assetOptions: [String: Any] = [:]
-        if let token, !token.isEmpty, PathUtils.isSameOrigin(url, baseURL) {
+        if !isTranscode, let token, !token.isEmpty, let baseURL = server.baseURL, PathUtils.isSameOrigin(url, baseURL) {
             assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token]
         }
         let asset = AVURLAsset(url: url, options: assetOptions.isEmpty ? nil : assetOptions)
@@ -81,7 +348,6 @@ private final class VideoPlayerController: ObservableObject {
         let newPlayer = AVPlayer(playerItem: item)
         newPlayer.automaticallyWaitsToMinimizeStalling = true
 
-        // Restore saved playback position if enabled
         if !forceRestart,
            appState?.autoResumePlayback == true,
            let saved = appState?.playbackProgress(serverID: server.id, path: itemPath),
@@ -104,20 +370,45 @@ private final class VideoPlayerController: ObservableObject {
                     self.errorMessage = nil
                 case .failed:
                     self.isLoading = false
+                    if !isTranscode,
+                       !self.hasTriedTranscodeForCurrentItem,
+                       self.appState?.autoTryTranscode == true {
+                        await self.tryTranscodeFallback()
+                        return
+                    }
                     let underlying = observedItem.error?.localizedDescription ?? "格式不支持或网络异常"
-                    self.errorMessage = "内置播放器无法播放此视频（\(underlying)）。若是 MKV/AVI/FLV 等封装，可直接使用 Infuse / VLC / SenPlayer 打开。"
+                    self.errorMessage = "内置播放器无法播放此视频（\(underlying)）。若是 MKV/AVI/FLV 等封装，可尝试服务端转码或使用 Infuse / VLC / SenPlayer 打开。"
                 default:
                     break
                 }
             }
         }
 
-        let interval = CMTime(seconds: 4, preferredTimescale: 1)
-        timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.persistProgressIfNeeded(force: true)
+                self?.onVideoEnded?()
+            }
+        }
+
+        let saveInterval = CMTime(seconds: 4, preferredTimescale: 1)
+        timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: saveInterval, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.persistProgressIfNeeded(force: false)
             }
         }
+
+        let subInterval = CMTime(seconds: 0.25, preferredTimescale: 4)
+        subtitleObserver = newPlayer.addPeriodicTimeObserver(forInterval: subInterval, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateSubtitleText()
+            }
+        }
+
         observedPlayer = newPlayer
         player = newPlayer
         isLoading = false
@@ -125,26 +416,40 @@ private final class VideoPlayerController: ObservableObject {
         newPlayer.play()
     }
 
-    func restartFromBeginning() {
-        resumedFromSeconds = nil
-        player?.seek(to: .zero)
-        player?.play()
-    }
-
-    func teardown(saveProgress: Bool) {
+    private func teardownPlayerOnly(saveProgress: Bool) {
         if saveProgress {
             persistProgressIfNeeded(force: true)
         }
         statusObservation?.invalidate()
         statusObservation = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
         if let timeObserver, let observedPlayer {
             observedPlayer.removeTimeObserver(timeObserver)
         }
         timeObserver = nil
+        if let subtitleObserver, let observedPlayer {
+            observedPlayer.removeTimeObserver(subtitleObserver)
+        }
+        subtitleObserver = nil
         observedPlayer = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
+    }
+
+    private func updateSubtitleText() {
+        guard let player, !subtitleCues.isEmpty else {
+            if activeSubtitleText != nil { activeSubtitleText = nil }
+            return
+        }
+        let t = CMTimeGetSeconds(player.currentTime()) + subtitleOffsetSeconds
+        let next = SubtitleParser.activeCue(in: subtitleCues, at: t)
+        if next != activeSubtitleText {
+            activeSubtitleText = next
+        }
     }
 
     private func persistProgressIfNeeded(force: Bool) {
@@ -185,6 +490,7 @@ struct VideoPlayerView: View {
     let startIndex: Int
 
     @StateObject private var controller = VideoPlayerController()
+    @StateObject private var downloader = VideoDownloadSaver()
     @State private var currentIndex: Int = 0
     @State private var showResumePill: Bool = false
     @State private var showShareSheet: Bool = false
@@ -203,6 +509,16 @@ struct VideoPlayerView: View {
         return playlist[currentIndex]
     }
 
+    private var currentPath: String {
+        guard let obj = currentObject else { return directoryPath }
+        return PathUtils.join(directory: directoryPath, name: obj.name)
+    }
+
+    private var isFav: Bool {
+        guard let obj = currentObject else { return false }
+        return appState.isFavorite(serverID: server.id, path: currentPath, isFolder: obj.isFolder)
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -213,14 +529,35 @@ struct VideoPlayerView: View {
                         NativeAVPlayerView(player: player)
                     }
 
-                    if controller.isLoading {
+                    // Non-blocking external SRT/VTT subtitle overlay
+                    if let subText = controller.activeSubtitleText, !subText.isEmpty {
+                        VStack {
+                            Spacer()
+                            Text(subText)
+                                .font(.system(size: 16 * appState.subtitleFontScale, weight: .semibold))
+                                .foregroundColor(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.68))
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .padding(.horizontal, 16)
+                                .padding(.bottom, 42)
+                        }
+                        .allowsHitTesting(false)
+                    }
+
+                    if controller.isLoading || controller.isTryingTranscode {
                         VStack(spacing: 10) {
                             ProgressView()
                                 .tint(.white)
-                            Text("正在缓冲...")
+                            Text(controller.isTryingTranscode ? "正在请求服务端转码..." : "正在缓冲...")
                                 .font(.caption)
-                                .foregroundColor(.white.opacity(0.8))
+                                .foregroundColor(.white.opacity(0.85))
                         }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 14)
+                        .adaptiveGlassRect(cornerRadius: 16, tint: .black.opacity(0.35), clear: true)
                     }
 
                     if let errorMessage = controller.errorMessage {
@@ -259,8 +596,16 @@ struct VideoPlayerView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         titleAndMetaSection
 
+                        if downloader.isDownloading {
+                            downloadProgressCard
+                        }
+
                         if playlist.count > 1 {
                             episodeNavigationSection
+                        }
+
+                        if !controller.subtitleFiles.isEmpty {
+                            subtitleControlSection
                         }
 
                         externalPlayerSection
@@ -274,16 +619,26 @@ struct VideoPlayerView: View {
                 .background(AmbientGlassBackground())
                 .adaptiveSoftScrollEdge()
             }
-            .navigationTitle("视频播放")
+            .navigationTitle(controller.isUsingTranscode ? "转码播放中" : "视频播放")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
+                        downloader.cancel()
                         controller.teardown(saveProgress: true)
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button {
+                        guard let obj = currentObject else { return }
+                        let added = appState.toggleFavorite(server: server, path: currentPath, object: obj)
+                        showToast(added ? "已加入收藏" : "已取消收藏")
+                    } label: {
+                        Image(systemName: isFav ? "star.fill" : "star")
+                            .foregroundColor(isFav ? .yellow : .primary)
+                    }
+
                     Menu {
                         if let url = controller.streamURL {
                             Button {
@@ -297,8 +652,21 @@ struct VideoPlayerView: View {
                             } label: {
                                 Label("分享链接", systemImage: "square.and.arrow.up")
                             }
+                            if !controller.isUsingTranscode {
+                                Button {
+                                    saveVideoToPhotos(url: url)
+                                } label: {
+                                    Label("保存视频到相册", systemImage: "square.and.arrow.down")
+                                }
+                                .disabled(downloader.isDownloading)
+                            }
                         }
                         Divider()
+                        Button {
+                            Task { await controller.tryTranscodeFallback() }
+                        } label: {
+                            Label("尝试服务端 HLS 转码", systemImage: "wand.and.stars")
+                        }
                         Button {
                             controller.restartFromBeginning()
                         } label: {
@@ -325,9 +693,16 @@ struct VideoPlayerView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             controller.configure(appState: appState)
+            controller.onVideoEnded = {
+                if appState.autoPlayNext, currentIndex < playlist.count - 1 {
+                    currentIndex += 1
+                    Task { await loadCurrentVideo() }
+                }
+            }
             Task { await loadCurrentVideo() }
         }
         .onDisappear {
+            downloader.cancel()
             controller.teardown(saveProgress: true)
         }
         .onChange(of: controller.resumedFromSeconds) { newValue in
@@ -358,6 +733,13 @@ struct VideoPlayerView: View {
                 if !controller.provider.isEmpty {
                     Label(controller.provider, systemImage: "server.rack")
                 }
+                if controller.isUsingTranscode {
+                    Text(controller.transcodeProfile.isEmpty ? "HLS 转码" : "HLS · \(controller.transcodeProfile)")
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.28))
+                        .clipShape(Capsule())
+                }
                 if playlist.count > 1 {
                     Text("\(currentIndex + 1) / \(playlist.count)")
                         .monospacedDigit()
@@ -365,6 +747,97 @@ struct VideoPlayerView: View {
             }
             .font(.caption)
             .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .specularCard(cornerRadius: 20)
+    }
+
+    private var downloadProgressCard: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(downloader.statusText ?? "正在下载...")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Text("\(Int(downloader.progress * 100))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.secondary)
+                }
+                ProgressView(value: downloader.progress)
+                    .tint(.accentColor)
+            }
+            Button("取消") {
+                downloader.cancel()
+            }
+            .font(.caption)
+            .adaptiveGlassButton(prominent: false)
+        }
+        .padding(14)
+        .specularCard(cornerRadius: 16)
+    }
+
+    private var subtitleControlSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("外挂字幕（SRT / VTT）", systemImage: "captions.bubble.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if controller.selectedSubtitle != nil {
+                    Text(String(format: "偏移 %+.1fs", controller.subtitleOffsetSeconds))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await controller.selectSubtitle(nil) }
+                    } label: {
+                        Text("关闭")
+                            .font(.caption.weight(controller.selectedSubtitle == nil ? .semibold : .medium))
+                            .foregroundColor(controller.selectedSubtitle == nil ? .white : .primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .adaptiveGlassCapsule(
+                                tint: controller.selectedSubtitle == nil ? .accentColor : nil,
+                                interactive: true
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    ForEach(controller.subtitleFiles) { sub in
+                        let selected = controller.selectedSubtitle?.id == sub.id
+                        Button {
+                            Task { await controller.selectSubtitle(sub) }
+                        } label: {
+                            Text(sub.name)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .foregroundColor(selected ? .white : .primary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .adaptiveGlassCapsule(tint: selected ? .accentColor : nil, interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if controller.selectedSubtitle != nil {
+                HStack(spacing: 10) {
+                    Button("-0.5s") { controller.subtitleOffsetSeconds -= 0.5 }
+                        .adaptiveGlassButton(prominent: false)
+                        .controlSize(.mini)
+                    Button("重置") { controller.subtitleOffsetSeconds = 0 }
+                        .adaptiveGlassButton(prominent: false)
+                        .controlSize(.mini)
+                    Button("+0.5s") { controller.subtitleOffsetSeconds += 0.5 }
+                        .adaptiveGlassButton(prominent: false)
+                        .controlSize(.mini)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -405,7 +878,7 @@ struct VideoPlayerView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("使用外部播放器打开")
                 .font(.subheadline.weight(.semibold))
-            Text("遇到 MKV / AVI / FLV / 杜比视界等 AVPlayer 不支持的格式时，可一键跳转。")
+            Text("遇到 MKV / AVI / FLV / 杜比视界等 AVPlayer 不支持的格式时，可尝试服务端转码或一键跳转。")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -487,22 +960,23 @@ struct VideoPlayerView: View {
                 .foregroundColor(.white)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 20)
-            if let url = controller.streamURL {
-                AdaptiveGlassContainer(spacing: 8) {
-                    HStack(spacing: 10) {
+            AdaptiveGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    if !controller.isUsingTranscode {
+                        Button("云端转码") {
+                            Task { await controller.tryTranscodeFallback() }
+                        }
+                        .adaptiveGlassButton(prominent: true)
+                        .controlSize(.small)
+                    }
+                    if let url = controller.streamURL {
                         Button("Infuse") {
                             _ = ExternalPlayerLauncher.open(.infuse, streamURL: url)
                         }
-                        .adaptiveGlassButton(prominent: true)
+                        .adaptiveGlassButton(prominent: false)
                         .controlSize(.small)
                         Button("VLC") {
                             _ = ExternalPlayerLauncher.open(.vlc, streamURL: url)
-                        }
-                        .adaptiveGlassButton(prominent: true)
-                        .controlSize(.small)
-                        Button("复制直链") {
-                            UIPasteboard.general.string = url.absoluteString
-                            showToast("已复制直链")
                         }
                         .adaptiveGlassButton(prominent: false)
                         .controlSize(.small)
@@ -520,10 +994,28 @@ struct VideoPlayerView: View {
         await controller.load(server: server, directoryPath: directoryPath, object: obj)
     }
 
+    private func saveVideoToPhotos(url: URL) {
+        guard let baseURL = server.baseURL else { return }
+        let ext = currentObject?.fileExtension ?? "mp4"
+        downloader.start(
+            url: url,
+            serverBase: baseURL,
+            token: appState.token(for: server),
+            fileExtension: ext
+        ) { result in
+            switch result {
+            case .success:
+                showToast("视频已保存到相册")
+            case .failure(let error):
+                showToast("保存失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
     private func showToast(_ text: String) {
         withAnimation { toastMessage = text }
         Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
             withAnimation {
                 if toastMessage == text { toastMessage = nil }
             }

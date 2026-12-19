@@ -36,3 +36,41 @@ struct WatchHistoryItem: Identifiable, Codable, Equatable {
         )
     }
 }
+
+struct FavoriteItem: Identifiable, Codable, Equatable {
+    var id: String { "\(serverID.uuidString)|\(isFolder ? "D" : "F")|\(path)" }
+    let serverID: UUID
+    let serverName: String
+    let path: String
+    let name: String
+    let size: Int64
+    let isFolder: Bool
+    let isVideo: Bool
+    let isImage: Bool
+    var thumb: String
+    var sign: String
+    var addedAt: Date
+
+    func toObject() -> OpenListObject {
+        let kind: Int
+        if isFolder {
+            kind = OpenListFileKind.folder.rawValue
+        } else if isVideo {
+            kind = OpenListFileKind.video.rawValue
+        } else if isImage {
+            kind = OpenListFileKind.image.rawValue
+        } else {
+            kind = OpenListFileKind.unknown.rawValue
+        }
+        return OpenListObject(
+            name: name,
+            size: size,
+            isDir: isFolder,
+            modified: addedAt,
+            created: addedAt,
+            sign: sign,
+            thumb: thumb,
+            type: kind
+        )
+    }
+}

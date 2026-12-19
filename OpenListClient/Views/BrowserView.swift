@@ -35,6 +35,8 @@ struct BrowserView: View {
     @State private var actionAlertMessage: String?
     @State private var isResolvingExternal: Bool = false
     @State private var showAddServer: Bool = false
+    @State private var showGlobalSearch: Bool = false
+    @State private var serverTotalCount: Int64 = 0
 
     private var normalizedPath: String { PathUtils.normalizePath(path) }
     private var isRootDirectory: Bool {
@@ -123,6 +125,12 @@ struct BrowserView: View {
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
+                    showGlobalSearch = true
+                } label: {
+                    Image(systemName: "sparkle.magnifyingglass")
+                }
+
+                Button {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                         appState.layoutMode = (appState.layoutMode == .grid) ? .list : .grid
                     }
@@ -131,6 +139,19 @@ struct BrowserView: View {
                 }
 
                 Menu {
+                    Button {
+                        let folderObj = OpenListObject(
+                            name: displayTitle,
+                            isDir: true,
+                            type: OpenListFileKind.folder.rawValue
+                        )
+                        let added = appState.toggleFavorite(server: server, path: normalizedPath, object: folderObj)
+                        actionAlertMessage = added ? "已收藏当前目录。" : "已取消收藏当前目录。"
+                    } label: {
+                        let fav = appState.isFavorite(serverID: server.id, path: normalizedPath, isFolder: true)
+                        Label(fav ? "取消收藏此目录" : "收藏此目录", systemImage: fav ? "star.slash" : "star")
+                    }
+                    Divider()
                     Picker("排序字段", selection: $appState.sortField) {
                         ForEach(SortField.allCases) { field in
                             Text(field.label).tag(field)
@@ -208,6 +229,9 @@ struct BrowserView: View {
             NavigationStack {
                 ServerSetupView(editingServer: nil, isInitialSetup: false)
             }
+        }
+        .sheet(isPresented: $showGlobalSearch) {
+            GlobalSearchView(server: server, startParent: normalizedPath)
         }
         .fullScreenCover(item: $galleryPresentation) { presentation in
             ImageGalleryView(
@@ -305,7 +329,11 @@ struct BrowserView: View {
                     if !provider.isEmpty {
                         HStack(spacing: 6) {
                             Image(systemName: "externaldrive.connected.to.line.below")
-                            Text("\(provider) · 共 \(items.count) 项")
+                            if serverTotalCount > Int64(items.count) {
+                                Text("\(provider) · 已显示 \(items.count) / \(serverTotalCount) 项")
+                            } else {
+                                Text("\(provider) · 共 \(items.count) 项")
+                            }
                         }
                         .font(.caption2.weight(.medium))
                         .foregroundColor(.secondary)
@@ -573,6 +601,22 @@ struct BrowserView: View {
             }
         }
         Button {
+            _ = appState.toggleFavorite(server: server, path: itemPath, object: item)
+        } label: {
+            let fav = appState.isFavorite(serverID: server.id, path: itemPath, isFolder: item.isFolder)
+            Label(fav ? "取消收藏" : "加入收藏", systemImage: fav ? "star.slash" : "star")
+        }
+        if item.isVideo || item.isImage {
+            Button {
+                Task {
+                    await ThumbnailLoader.shared.evict(serverID: server.id, path: itemPath, object: item)
+                    appState.bumpThumbRefreshVersion()
+                }
+            } label: {
+                Label("重新生成封面", systemImage: "arrow.triangle.2.circlepath")
+            }
+        }
+        Button {
             Task { await copyDirectLink(item: item, itemPath: itemPath) }
         } label: {
             Label("复制直链", systemImage: "doc.on.doc")
@@ -665,6 +709,7 @@ struct BrowserView: View {
             let folderPassword = appState.folderPassword(serverID: server.id, path: path)
             let response = try await api.listDirectory(path: path, password: folderPassword, refresh: forceRefresh)
             items = response.content
+            serverTotalCount = response.total
             provider = response.provider
         } catch OpenListAPIError.passwordRequired {
             showPasswordSheet = true

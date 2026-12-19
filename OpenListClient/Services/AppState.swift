@@ -6,6 +6,8 @@ final class AppState: ObservableObject {
     @Published var servers: [ServerConfig] = []
     @Published var activeServerID: UUID?
     @Published var history: [WatchHistoryItem] = []
+    @Published var favorites: [FavoriteItem] = []
+    @Published var thumbRefreshVersion: Int = 0
 
     // Preferences persisted in UserDefaults
     @Published var layoutMode: BrowserLayoutMode {
@@ -20,11 +22,29 @@ final class AppState: ObservableObject {
     @Published var autoExtractVideoCover: Bool {
         didSet { UserDefaults.standard.set(autoExtractVideoCover, forKey: Keys.autoExtractVideoCover) }
     }
+    @Published var videoThumbFraction: Double {
+        didSet { UserDefaults.standard.set(videoThumbFraction, forKey: Keys.videoThumbFraction) }
+    }
     @Published var preferredPlayer: ExternalPlayerApp {
         didSet { UserDefaults.standard.set(preferredPlayer.rawValue, forKey: Keys.preferredPlayer) }
     }
     @Published var autoResumePlayback: Bool {
         didSet { UserDefaults.standard.set(autoResumePlayback, forKey: Keys.autoResumePlayback) }
+    }
+    @Published var autoPlayNext: Bool {
+        didSet { UserDefaults.standard.set(autoPlayNext, forKey: Keys.autoPlayNext) }
+    }
+    @Published var autoTryTranscode: Bool {
+        didSet { UserDefaults.standard.set(autoTryTranscode, forKey: Keys.autoTryTranscode) }
+    }
+    @Published var autoLoadSubtitles: Bool {
+        didSet { UserDefaults.standard.set(autoLoadSubtitles, forKey: Keys.autoLoadSubtitles) }
+    }
+    @Published var slideshowIntervalSeconds: Double {
+        didSet { UserDefaults.standard.set(slideshowIntervalSeconds, forKey: Keys.slideshowIntervalSeconds) }
+    }
+    @Published var subtitleFontScale: Double {
+        didSet { UserDefaults.standard.set(subtitleFontScale, forKey: Keys.subtitleFontScale) }
     }
 
     // Session-scoped folder passwords: serverID|path -> password
@@ -34,12 +54,19 @@ final class AppState: ObservableObject {
         static let servers = "openlist.servers.v1"
         static let activeServerID = "openlist.activeServerID.v1"
         static let history = "openlist.history.v1"
+        static let favorites = "openlist.favorites.v1"
         static let layoutMode = "openlist.layoutMode"
         static let sortField = "openlist.sortField"
         static let sortAscending = "openlist.sortAscending"
         static let autoExtractVideoCover = "openlist.autoExtractVideoCover"
+        static let videoThumbFraction = "openlist.videoThumbFraction"
         static let preferredPlayer = "openlist.preferredPlayer"
         static let autoResumePlayback = "openlist.autoResumePlayback"
+        static let autoPlayNext = "openlist.autoPlayNext"
+        static let autoTryTranscode = "openlist.autoTryTranscode"
+        static let autoLoadSubtitles = "openlist.autoLoadSubtitles"
+        static let slideshowIntervalSeconds = "openlist.slideshowIntervalSeconds"
+        static let subtitleFontScale = "openlist.subtitleFontScale"
     }
 
     init() {
@@ -48,8 +75,17 @@ final class AppState: ObservableObject {
         sortField = SortField(rawValue: ud.string(forKey: Keys.sortField) ?? "") ?? .name
         sortAscending = ud.object(forKey: Keys.sortAscending) as? Bool ?? true
         autoExtractVideoCover = ud.object(forKey: Keys.autoExtractVideoCover) as? Bool ?? true
+        let savedFraction = ud.double(forKey: Keys.videoThumbFraction)
+        videoThumbFraction = savedFraction > 0 ? savedFraction : 0.1
         preferredPlayer = ExternalPlayerApp(rawValue: ud.string(forKey: Keys.preferredPlayer) ?? "") ?? .system
         autoResumePlayback = ud.object(forKey: Keys.autoResumePlayback) as? Bool ?? true
+        autoPlayNext = ud.object(forKey: Keys.autoPlayNext) as? Bool ?? true
+        autoTryTranscode = ud.object(forKey: Keys.autoTryTranscode) as? Bool ?? true
+        autoLoadSubtitles = ud.object(forKey: Keys.autoLoadSubtitles) as? Bool ?? true
+        let savedSlide = ud.double(forKey: Keys.slideshowIntervalSeconds)
+        slideshowIntervalSeconds = savedSlide >= 2 ? savedSlide : 4.0
+        let savedSubScale = ud.double(forKey: Keys.subtitleFontScale)
+        subtitleFontScale = savedSubScale >= 0.7 ? savedSubScale : 1.0
 
         if let data = ud.data(forKey: Keys.servers),
            let decoded = try? JSONDecoder().decode([ServerConfig].self, from: data) {
@@ -65,6 +101,10 @@ final class AppState: ObservableObject {
         if let data = ud.data(forKey: Keys.history),
            let decoded = try? JSONDecoder().decode([WatchHistoryItem].self, from: data) {
             history = decoded
+        }
+        if let data = ud.data(forKey: Keys.favorites),
+           let decoded = try? JSONDecoder().decode([FavoriteItem].self, from: data) {
+            favorites = decoded
         }
     }
 
@@ -207,6 +247,53 @@ final class AppState: ObservableObject {
         persistHistory()
     }
 
+    func isFavorite(serverID: UUID, path: String, isFolder: Bool) -> Bool {
+        let normalized = PathUtils.normalizePath(path)
+        let id = "\(serverID.uuidString)|\(isFolder ? "D" : "F")|\(normalized)"
+        return favorites.contains(where: { $0.id == id })
+    }
+
+    @discardableResult
+    func toggleFavorite(server: ServerConfig, path: String, object: OpenListObject) -> Bool {
+        let normalized = PathUtils.normalizePath(path)
+        let id = "\(server.id.uuidString)|\(object.isFolder ? "D" : "F")|\(normalized)"
+        if let idx = favorites.firstIndex(where: { $0.id == id }) {
+            favorites.remove(at: idx)
+            persistFavorites()
+            return false
+        }
+        let item = FavoriteItem(
+            serverID: server.id,
+            serverName: server.displayName,
+            path: normalized,
+            name: object.name,
+            size: object.size,
+            isFolder: object.isFolder,
+            isVideo: object.isVideo,
+            isImage: object.isImage,
+            thumb: object.thumb,
+            sign: object.sign,
+            addedAt: Date()
+        )
+        favorites.insert(item, at: 0)
+        persistFavorites()
+        return true
+    }
+
+    func removeFavorite(_ item: FavoriteItem) {
+        favorites.removeAll { $0.id == item.id }
+        persistFavorites()
+    }
+
+    func clearFavorites() {
+        favorites.removeAll()
+        persistFavorites()
+    }
+
+    func bumpThumbRefreshVersion() {
+        thumbRefreshVersion += 1
+    }
+
     private func persistServers() {
         if let data = try? JSONEncoder().encode(servers) {
             UserDefaults.standard.set(data, forKey: Keys.servers)
@@ -221,6 +308,12 @@ final class AppState: ObservableObject {
     private func persistHistory() {
         if let data = try? JSONEncoder().encode(history) {
             UserDefaults.standard.set(data, forKey: Keys.history)
+        }
+    }
+
+    private func persistFavorites() {
+        if let data = try? JSONEncoder().encode(favorites) {
+            UserDefaults.standard.set(data, forKey: Keys.favorites)
         }
     }
 }
