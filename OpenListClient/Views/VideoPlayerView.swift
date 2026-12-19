@@ -88,7 +88,11 @@ private final class VideoPlayerController: ObservableObject {
            saved.shouldOfferResume {
             let resumeTime = CMTime(seconds: saved.positionSeconds, preferredTimescale: 600)
             resumedFromSeconds = saved.positionSeconds
-            newPlayer.seek(to: resumeTime, toleranceBefore: .init(seconds: 2, preferredTimescale: 600), toleranceAfter: .init(seconds: 2, preferredTimescale: 600))
+            newPlayer.seek(
+                to: resumeTime,
+                toleranceBefore: CMTime(seconds: 2, preferredTimescale: 600),
+                toleranceAfter: CMTime(seconds: 2, preferredTimescale: 600)
+            ) { _ in }
         }
 
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
