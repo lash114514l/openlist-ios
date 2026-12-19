@@ -19,6 +19,7 @@ struct GlobalSearchView: View {
 
     @State private var galleryPresentation: GalleryPresentation?
     @State private var videoPresentation: VideoPresentation?
+    @State private var toastMessage: String?
 
     private let pageSize: Int = 60
 
@@ -141,7 +142,55 @@ struct GlobalSearchView: View {
                     startIndex: pres.startIndex
                 )
             }
+            .alert("提示", isPresented: Binding(
+                get: { toastMessage != nil },
+                set: { if !$0 { toastMessage = nil } }
+            )) {
+                Button("确定", role: .cancel) { toastMessage = nil }
+            } message: {
+                Text(toastMessage ?? "")
+            }
         }
+    }
+
+    private func resolveURL(for node: SearchResultNode) async -> URL? {
+        guard let base = server.baseURL else { return nil }
+        if let api = appState.api(for: server),
+           let info = try? await api.getFile(
+            path: node.fullPath,
+            password: appState.folderPassword(serverID: server.id, path: node.parent)
+           ),
+           !info.rawURL.isEmpty,
+           let resolved = PathUtils.resolveMediaURL(info.rawURL, serverBase: base) {
+            return resolved
+        }
+        return PathUtils.directDownloadURL(base: base, path: node.fullPath, sign: nil)
+    }
+
+    private func copySearchResultLink(node: SearchResultNode, object: OpenListObject) async {
+        guard let url = await resolveURL(for: node) else {
+            toastMessage = "无法获取直链。"
+            return
+        }
+        UIPasteboard.general.string = url.absoluteString
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        toastMessage = "已复制直链到剪贴板。"
+    }
+
+    private func downloadSearchResultOffline(node: SearchResultNode, object: OpenListObject) async {
+        guard let url = await resolveURL(for: node) else {
+            toastMessage = "无法获取下载地址。"
+            return
+        }
+        OfflineManager.shared.enqueue(
+            server: server,
+            path: node.fullPath,
+            object: object,
+            remoteURL: url,
+            token: appState.token(for: server)
+        )
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        toastMessage = "已加入离线下载队列。"
     }
 
     private var searchControls: some View {
@@ -209,6 +258,28 @@ struct GlobalSearchView: View {
                 rowContent(node: node, object: obj)
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                Button {
+                    let added = appState.toggleFavorite(server: server, path: fullPath, object: obj)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    toastMessage = added ? "已加入收藏" : "已取消收藏"
+                } label: {
+                    let fav = appState.isFavorite(serverID: server.id, path: fullPath, isFolder: false)
+                    Label(fav ? "取消收藏" : "加入收藏", systemImage: fav ? "star.slash" : "star")
+                }
+                if obj.isVideo || obj.isImage {
+                    Button {
+                        Task { await downloadSearchResultOffline(node: node, object: obj) }
+                    } label: {
+                        Label("下载离线缓存", systemImage: "arrow.down.circle")
+                    }
+                }
+                Button {
+                    Task { await copySearchResultLink(node: node, object: obj) }
+                } label: {
+                    Label("复制直链", systemImage: "doc.on.doc")
+                }
+            }
         }
     }
 

@@ -494,6 +494,9 @@ private final class VideoPlayerController: ObservableObject {
         bufferedRatio = 0
         appState?.recordHistory(server: server, path: itemPath, object: object)
         newPlayer.play()
+        if playbackRate != 1.0 {
+            newPlayer.rate = playbackRate
+        }
         if !isTranscode, let baseURL = server.baseURL {
             isLoadingStoryboard = true
             let token = appState?.token(for: server)

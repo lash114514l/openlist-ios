@@ -681,7 +681,7 @@ private struct GalleryImagePage: View {
     }
 }
 
-private final class ImageHostScrollView: UIScrollView {
+final class ImageHostScrollView: UIScrollView {
     let imageView = UIImageView()
 
     override init(frame: CGRect) {
@@ -715,7 +715,7 @@ private final class ImageHostScrollView: UIScrollView {
     }
 }
 
-private struct ZoomableImageView: UIViewRepresentable {
+struct ZoomableImageView: UIViewRepresentable {
     let image: UIImage
     let onSingleTap: () -> Void
 

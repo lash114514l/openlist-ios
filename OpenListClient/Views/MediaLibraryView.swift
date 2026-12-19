@@ -374,6 +374,12 @@ private struct MediaItemDetailSheet: View {
                     startIndex: pres.startIndex
                 )
             }
+            .task {
+                if let api = appState.api(for: server),
+                   let fav = try? await api.fetchMediaFavoriteState(itemID: item.id) {
+                    isFavoritedOnServer = fav
+                }
+            }
         }
     }
 

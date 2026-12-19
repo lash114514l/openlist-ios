@@ -323,13 +323,49 @@ final class OpenListAPI {
         let encodedPath = PathUtils.encodePathSegments(remotePath)
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
-        request.timeoutInterval = 180
+        request.timeoutInterval = 300
         request.setValue(encodedPath, forHTTPHeaderField: "File-Path")
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(overwrite ? "true" : "false", forHTTPHeaderField: "Overwrite")
         request.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
         request.httpBody = data
         let _: OpenListEnvelope<EmptyData> = try await send(request, includeAuth: true)
+    }
+
+    func uploadFileFromURL(_ fileURL: URL, remotePath: String, overwrite: Bool = true) async throws {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/put") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        let encodedPath = PathUtils.encodePathSegments(remotePath)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 600
+        request.setValue(encodedPath, forHTTPHeaderField: "File-Path")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.setValue(overwrite ? "true" : "false", forHTTPHeaderField: "Overwrite")
+        if fileSize > 0 {
+            request.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
+        }
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token {
+            request.setValue(token, forHTTPHeaderField: "Authorization")
+        }
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.upload(for: request, fromFile: fileURL)
+        } catch {
+            throw OpenListAPIError.network(error)
+        }
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let bodyText = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            throw OpenListAPIError.httpStatus(http.statusCode, bodyText)
+        }
+        let env = try JSONDecoder().decode(OpenListEnvelope<EmptyData>.self, from: data)
+        if env.code != 200 {
+            throw OpenListAPIError.serverError(env.code, env.message)
+        }
     }
 
     func fetchMediaStatus() async throws -> MediaLibraryStatus {
@@ -396,6 +432,32 @@ final class OpenListAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(Body(item_id: itemID, episode_index: episodeIndex, favorite: favorite))
         let _: OpenListEnvelope<EmptyData> = try await send(request, includeAuth: true)
+    }
+
+    func fetchMediaFavoriteState(itemID: UInt, episodeIndex: Int = 0) async throws -> Bool {
+        guard let base = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/media/progress"),
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        comps.queryItems = [
+            URLQueryItem(name: "item_id", value: String(itemID)),
+            URLQueryItem(name: "episode_index", value: String(episodeIndex))
+        ]
+        guard let url = comps.url else { throw OpenListAPIError.invalidServerURL }
+        struct UserData: Decodable {
+            let isFavorite: Bool
+            enum CodingKeys: String, CodingKey {
+                case isFavorite = "is_favorite"
+            }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+            }
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let env: OpenListEnvelope<UserData> = try await send(request, includeAuth: true)
+        return env.data?.isFavorite ?? false
     }
 
     private func send<T: Decodable>(_ original: URLRequest, includeAuth: Bool) async throws -> OpenListEnvelope<T> {

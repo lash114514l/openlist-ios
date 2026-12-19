@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Photos
 import PhotosUI
 import UniformTypeIdentifiers
 
@@ -19,6 +20,7 @@ struct VideoPresentation: Identifiable {
 
 struct BrowserView: View {
     @EnvironmentObject private var appState: AppState
+    @ObservedObject private var offlineManager = OfflineManager.shared
     @Namespace private var filterNamespace
 
     let server: ServerConfig
@@ -745,11 +747,18 @@ struct BrowserView: View {
                         .padding(6)
                 } else {
                     HStack(spacing: 4) {
-                        if OfflineManager.shared.isDownloaded(serverID: server.id, path: itemPath) {
+                        if offlineManager.isDownloaded(serverID: server.id, path: itemPath) {
                             Image(systemName: "arrow.down.circle.fill")
                                 .font(.caption2)
                                 .foregroundColor(.cyan)
                                 .padding(4)
+                                .background(.black.opacity(0.5))
+                                .clipShape(Circle())
+                        } else if offlineManager.isDownloading(serverID: server.id, path: itemPath) {
+                            ProgressView()
+                                .scaleEffect(0.55)
+                                .tint(.cyan)
+                                .frame(width: 18, height: 18)
                                 .background(.black.opacity(0.5))
                                 .clipShape(Circle())
                         }
@@ -920,13 +929,17 @@ struct BrowserView: View {
             Label(fav ? "取消收藏" : "加入收藏", systemImage: fav ? "star.slash" : "star")
         }
         if item.isVideo || item.isImage {
-            let alreadyOffline = OfflineManager.shared.isDownloaded(serverID: server.id, path: itemPath)
+            let alreadyOffline = offlineManager.isDownloaded(serverID: server.id, path: itemPath)
+            let isQueued = offlineManager.isDownloading(serverID: server.id, path: itemPath)
             Button {
                 Task { await enqueueOfflineDownload(item: item, itemPath: itemPath) }
             } label: {
-                Label(alreadyOffline ? "已离线缓存" : "下载离线缓存", systemImage: alreadyOffline ? "checkmark.circle.fill" : "arrow.down.circle")
+                Label(
+                    alreadyOffline ? "已离线缓存" : (isQueued ? "正在下载中..." : "下载离线缓存"),
+                    systemImage: alreadyOffline ? "checkmark.circle.fill" : "arrow.down.circle"
+                )
             }
-            .disabled(alreadyOffline)
+            .disabled(alreadyOffline || isQueued)
             Button {
                 Task {
                     await ThumbnailLoader.shared.evict(serverID: server.id, path: itemPath, object: item)
@@ -1174,6 +1187,15 @@ struct BrowserView: View {
     private func batchSaveSelectedImages() async {
         let images = selectedObjects.filter(\.isImage)
         guard let baseURL = server.baseURL, !images.isEmpty else { return }
+        let authStatus = await withCheckedContinuation { continuation in
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                continuation.resume(returning: status)
+            }
+        }
+        guard authStatus == .authorized || authStatus == .limited else {
+            actionAlertMessage = "没有相册写入权限，请在系统设置中允许访问。"
+            return
+        }
         isBatchBusy = true
         defer { isBatchBusy = false }
         let token = appState.token(for: server)
@@ -1266,25 +1288,38 @@ struct BrowserView: View {
     private func performUploads(_ pickerItems: [PhotosPickerItem]) async {
         guard let api = appState.api(for: server) else { return }
         var succeeded = 0
+        var lastError: String?
         for (idx, item) in pickerItems.enumerated() {
             uploadStatusText = "正在上传 \(idx + 1) / \(pickerItems.count)..."
-            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
             let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
             let stamp = Int(Date().timeIntervalSince1970)
             let remoteName = "ios_\(stamp)_\(idx + 1).\(ext)"
             let remotePath = PathUtils.join(directory: normalizedPath, name: remoteName)
             do {
-                try await api.uploadFile(data: data, remotePath: remotePath, overwrite: true)
-                succeeded += 1
+                if let file = try await item.loadTransferable(type: TempPickedMediaFile.self) {
+                    defer { try? FileManager.default.removeItem(at: file.url) }
+                    try await api.uploadFileFromURL(file.url, remotePath: remotePath, overwrite: true)
+                    succeeded += 1
+                } else if let data = try await item.loadTransferable(type: Data.self) {
+                    try await api.uploadFile(data: data, remotePath: remotePath, overwrite: true)
+                    succeeded += 1
+                }
             } catch {
-                actionAlertMessage = "部分文件上传失败：\(error.localizedDescription)"
+                lastError = error.localizedDescription
             }
         }
         uploadStatusText = nil
         if succeeded > 0 {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             await loadDirectory(forceRefresh: true)
-            actionAlertMessage = "成功上传 \(succeeded) 个文件。"
+            if let lastError {
+                actionAlertMessage = "成功上传 \(succeeded) 个文件，部分失败：\(lastError)"
+            } else {
+                actionAlertMessage = "成功上传 \(succeeded) 个文件。"
+            }
+        } else if let lastError {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            actionAlertMessage = "上传失败：\(lastError)"
         }
     }
 
@@ -1292,6 +1327,23 @@ struct BrowserView: View {
         let df = DateFormatter()
         df.dateFormat = "MM-dd"
         return df.string(from: date)
+    }
+}
+
+private struct TempPickedMediaFile: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .data) { file in
+            SentTransferredFile(file.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "bin" : received.file.pathExtension
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("openlist_upload_\(UUID().uuidString).\(ext)")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return Self(url: dest)
+        }
     }
 }
 

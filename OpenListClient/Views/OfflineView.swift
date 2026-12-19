@@ -58,8 +58,11 @@ struct OfflineLocalImageSheet: Identifiable {
 }
 
 struct OfflineSectionView: View {
+    @EnvironmentObject private var appState: AppState
     @ObservedObject private var offline = OfflineManager.shared
     @State private var playingVideo: OfflineLocalVideoSheet?
+    @State private var theaterVideo: VideoPresentation?
+    @State private var theaterServer: ServerConfig?
     @State private var viewingImage: OfflineLocalImageSheet?
     @State private var shareURL: URL?
     @State private var showShare: Bool = false
@@ -117,7 +120,23 @@ struct OfflineSectionView: View {
                                 Button {
                                     let url = offline.localURL(for: record)
                                     if record.isVideo {
-                                        playingVideo = OfflineLocalVideoSheet(url: url, title: record.name)
+                                        if let server = appState.servers.first(where: { $0.id == record.serverID }) {
+                                            let obj = OpenListObject(
+                                                name: record.name,
+                                                size: record.sizeBytes,
+                                                isDir: false,
+                                                modified: record.downloadedAt,
+                                                type: OpenListFileKind.video.rawValue
+                                            )
+                                            theaterServer = server
+                                            theaterVideo = VideoPresentation(
+                                                playlist: [obj],
+                                                startIndex: 0,
+                                                directoryPath: PathUtils.parentDirectory(of: record.path)
+                                            )
+                                        } else {
+                                            playingVideo = OfflineLocalVideoSheet(url: url, title: record.name)
+                                        }
                                     } else if record.isImage {
                                         viewingImage = OfflineLocalImageSheet(url: url, title: record.name)
                                     } else {
@@ -194,14 +213,23 @@ struct OfflineSectionView: View {
         .fullScreenCover(item: $playingVideo) { sheet in
             sheet
         }
+        .fullScreenCover(item: $theaterVideo) { pres in
+            if let server = theaterServer {
+                VideoPlayerView(
+                    server: server,
+                    directoryPath: pres.directoryPath,
+                    playlist: pres.playlist,
+                    startIndex: pres.startIndex
+                )
+            }
+        }
         .fullScreenCover(item: $viewingImage) { sheet in
             NavigationStack {
                 ZStack {
                     Color.black.ignoresSafeArea()
                     if let uiImage = UIImage(contentsOfFile: sheet.url.path) {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFit()
+                        ZoomableImageView(image: uiImage, onSingleTap: {})
+                            .ignoresSafeArea()
                     }
                 }
                 .navigationTitle(sheet.title)

@@ -49,7 +49,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="1.1.0"
+            VERSION="1.2.0"
           fi
           BUILD="${GITHUB_RUN_NUMBER}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
@@ -76,20 +76,23 @@ jobs:
         run: |
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/OpenListClient.app"
           test -d "${APP_PATH}"
-          rm -rf build/Payload OpenListClient-unsigned.ipa
+          IPA_NAME="OpenListClient-v${{ steps.meta.outputs.version }}-unsigned.ipa"
+          rm -rf build/Payload "${IPA_NAME}" OpenListClient-unsigned.ipa
           mkdir -p build/Payload
           cp -R "${APP_PATH}" build/Payload/
-          (cd build && zip -qry ../OpenListClient-unsigned.ipa Payload)
+          (cd build && zip -qry "../${IPA_NAME}" Payload)
+          echo "ipa_name=${IPA_NAME}" >> "${GITHUB_OUTPUT}"
           echo "=== IPA Info ==="
-          ls -lh OpenListClient-unsigned.ipa
+          ls -lh "${IPA_NAME}"
           file "${APP_PATH}/OpenListClient"
-          unzip -l OpenListClient-unsigned.ipa | head -n 30
+          unzip -l "${IPA_NAME}" | head -n 30
+        id: pkg
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: OpenListClient-${{ steps.meta.outputs.version }}-b${{ steps.meta.outputs.build }}-unsigned
-          path: OpenListClient-unsigned.ipa
+          path: ${{ steps.pkg.outputs.ipa_name }}
           if-no-files-found: error
           retention-days: 30
 
@@ -97,5 +100,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: OpenListClient-unsigned.ipa
+          name: OpenList iOS ${{ github.ref_name }}
+          files: ${{ steps.pkg.outputs.ipa_name }}
           generate_release_notes: true
