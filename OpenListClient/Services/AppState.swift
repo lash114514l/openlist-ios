@@ -46,6 +46,12 @@ final class AppState: ObservableObject {
     @Published var subtitleFontScale: Double {
         didSet { UserDefaults.standard.set(subtitleFontScale, forKey: Keys.subtitleFontScale) }
     }
+    @Published var gridColumnCount: Int {
+        didSet { UserDefaults.standard.set(gridColumnCount, forKey: Keys.gridColumnCount) }
+    }
+    @Published var compactMediaWall: Bool {
+        didSet { UserDefaults.standard.set(compactMediaWall, forKey: Keys.compactMediaWall) }
+    }
 
     // Session-scoped folder passwords: serverID|path -> password
     private var folderPasswords: [String: String] = [:]
@@ -67,6 +73,8 @@ final class AppState: ObservableObject {
         static let autoLoadSubtitles = "openlist.autoLoadSubtitles"
         static let slideshowIntervalSeconds = "openlist.slideshowIntervalSeconds"
         static let subtitleFontScale = "openlist.subtitleFontScale"
+        static let gridColumnCount = "openlist.gridColumnCount"
+        static let compactMediaWall = "openlist.compactMediaWall"
     }
 
     init() {
@@ -86,6 +94,9 @@ final class AppState: ObservableObject {
         slideshowIntervalSeconds = savedSlide >= 2 ? savedSlide : 4.0
         let savedSubScale = ud.double(forKey: Keys.subtitleFontScale)
         subtitleFontScale = savedSubScale >= 0.7 ? savedSubScale : 1.0
+        let savedCols = ud.integer(forKey: Keys.gridColumnCount)
+        gridColumnCount = (2...4).contains(savedCols) ? savedCols : 2
+        compactMediaWall = ud.object(forKey: Keys.compactMediaWall) as? Bool ?? false
 
         if let data = ud.data(forKey: Keys.servers),
            let decoded = try? JSONDecoder().decode([ServerConfig].self, from: data) {

@@ -24,6 +24,9 @@ struct BrowserView: View {
 
     @State private var items: [OpenListObject] = []
     @State private var provider: String = ""
+    @State private var headerMarkdown: String = ""
+    @State private var readmeMarkdown: String = ""
+    @State private var canWrite: Bool = false
     @State private var isLoading: Bool = false
     @State private var hasLoadedOnce: Bool = false
     @State private var errorMessage: String?
@@ -37,6 +40,10 @@ struct BrowserView: View {
     @State private var showAddServer: Bool = false
     @State private var showGlobalSearch: Bool = false
     @State private var serverTotalCount: Int64 = 0
+    @State private var isSelectionMode: Bool = false
+    @State private var selectedIDs: Set<String> = []
+    @State private var isBatchBusy: Bool = false
+    @State private var pinchScaleAccumulator: CGFloat = 1.0
 
     private var normalizedPath: String { PathUtils.normalizePath(path) }
     private var isRootDirectory: Bool {
@@ -97,7 +104,13 @@ struct BrowserView: View {
     private var folderCount: Int { items.filter(\.isFolder).count }
 
     private var gridColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: 158, maximum: 260), spacing: 14)]
+        let count = max(2, min(4, appState.gridColumnCount))
+        let spacing: CGFloat = appState.compactMediaWall ? 4 : (count >= 4 ? 8 : 12)
+        return Array(repeating: GridItem(.flexible(), spacing: spacing), count: count)
+    }
+
+    private var selectedObjects: [OpenListObject] {
+        filteredItems.filter { selectedIDs.contains($0.id) }
     }
 
     var body: some View {
@@ -105,6 +118,22 @@ struct BrowserView: View {
             AmbientGlassBackground()
 
             contentView
+
+            if isSelectionMode {
+                VStack {
+                    Spacer()
+                    BatchSelectionBar(
+                        selectedCount: selectedObjects.count,
+                        imageCount: selectedObjects.filter(\.isImage).count,
+                        canWrite: canWrite,
+                        isBusy: isBatchBusy,
+                        onFavorite: batchFavoriteSelected,
+                        onCopyLinks: { Task { await batchCopySelectedLinks() } },
+                        onSaveImages: { Task { await batchSaveSelectedImages() } }
+                    )
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
 
             if isResolvingExternal {
                 Color.black.opacity(0.22)
@@ -123,6 +152,27 @@ struct BrowserView: View {
         .navigationBarTitleDisplayMode(isRootDirectory ? .large : .inline)
         .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "筛选当前目录")
         .toolbar {
+            if isSelectionMode {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(selectedIDs.count == filteredItems.count ? "全不选" : "全选") {
+                        if selectedIDs.count == filteredItems.count {
+                            selectedIDs.removeAll()
+                        } else {
+                            selectedIDs = Set(filteredItems.map(\.id))
+                        }
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isSelectionMode = false
+                            selectedIDs.removeAll()
+                        }
+                    }
+                    .fontWeight(.semibold)
+                }
+            } else {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
                     showGlobalSearch = true
@@ -140,12 +190,51 @@ struct BrowserView: View {
 
                 Menu {
                     Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isSelectionMode = true
+                            selectedIDs.removeAll()
+                        }
+                    } label: {
+                        Label("多选批量操作", systemImage: "checkmark.circle")
+                    }
+                    if appState.layoutMode == .grid {
+                        Menu("网格密度（\(appState.gridColumnCount) 列）") {
+                            ForEach([2, 3, 4], id: \.self) { cols in
+                                Button {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                        appState.gridColumnCount = cols
+                                    }
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                } label: {
+                                    HStack {
+                                        Text("\(cols) 列")
+                                        if appState.gridColumnCount == cols {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                    appState.compactMediaWall.toggle()
+                                }
+                            } label: {
+                                Label(
+                                    appState.compactMediaWall ? "关闭纯图墙模式" : "纯图墙紧凑模式",
+                                    systemImage: appState.compactMediaWall ? "rectangle.grid.2x2" : "square.grid.3x3.fill"
+                                )
+                            }
+                        }
+                    }
+                    Button {
                         let folderObj = OpenListObject(
                             name: displayTitle,
                             isDir: true,
                             type: OpenListFileKind.folder.rawValue
                         )
                         let added = appState.toggleFavorite(server: server, path: normalizedPath, object: folderObj)
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         actionAlertMessage = added ? "已收藏当前目录。" : "已取消收藏当前目录。"
                     } label: {
                         let fav = appState.isFavorite(serverID: server.id, path: normalizedPath, isFolder: true)
@@ -200,6 +289,7 @@ struct BrowserView: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
+            }
             }
         }
         .refreshable {
@@ -298,6 +388,15 @@ struct BrowserView: View {
                         pathBreadcrumbBar
                     }
 
+                    if !headerMarkdown.isEmpty {
+                        DirectoryMarkdownCard(
+                            title: "目录公告",
+                            icon: "megaphone.fill",
+                            markdown: headerMarkdown,
+                            defaultExpanded: true
+                        )
+                    }
+
                     filterChipsBar
 
                     if filteredItems.isEmpty {
@@ -307,12 +406,35 @@ struct BrowserView: View {
                             description: "请尝试调整筛选条件或搜索关键词。"
                         )
                     } else if appState.layoutMode == .grid {
-                        LazyVGrid(columns: gridColumns, spacing: 16) {
+                        let gridSpacing: CGFloat = appState.compactMediaWall ? 4 : (appState.gridColumnCount >= 4 ? 8 : 14)
+                        LazyVGrid(columns: gridColumns, spacing: gridSpacing) {
                             ForEach(filteredItems) { item in
                                 gridCell(for: item)
                             }
                         }
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, appState.compactMediaWall ? 4 : 14)
+                        .simultaneousGesture(
+                            MagnificationGesture()
+                                .onChanged { value in
+                                    let ratio = value / max(0.01, pinchScaleAccumulator)
+                                    if ratio > 1.28 && appState.gridColumnCount > 2 {
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                            appState.gridColumnCount -= 1
+                                        }
+                                        UISelectionFeedbackGenerator().selectionChanged()
+                                        pinchScaleAccumulator = value
+                                    } else if ratio < 0.78 && appState.gridColumnCount < 4 {
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                            appState.gridColumnCount += 1
+                                        }
+                                        UISelectionFeedbackGenerator().selectionChanged()
+                                        pinchScaleAccumulator = value
+                                    }
+                                }
+                                .onEnded { _ in
+                                    pinchScaleAccumulator = 1.0
+                                }
+                        )
                     } else {
                         LazyVStack(spacing: 0) {
                             ForEach(Array(filteredItems.enumerated()), id: \.element.id) { index, item in
@@ -324,6 +446,16 @@ struct BrowserView: View {
                         }
                         .specularCard(cornerRadius: 20)
                         .padding(.horizontal, 14)
+                    }
+
+                    if !readmeMarkdown.isEmpty {
+                        DirectoryMarkdownCard(
+                            title: "目录说明 (README)",
+                            icon: "doc.text.fill",
+                            markdown: readmeMarkdown,
+                            defaultExpanded: false
+                        )
+                        .padding(.top, 6)
                     }
 
                     if !provider.isEmpty {
@@ -342,7 +474,7 @@ struct BrowserView: View {
                         .adaptiveGlassCapsule()
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 10)
-                        .padding(.bottom, 22)
+                        .padding(.bottom, isSelectionMode ? 88 : 22)
                     }
                 }
                 .padding(.top, 6)
@@ -421,19 +553,27 @@ struct BrowserView: View {
     private func gridCell(for item: OpenListObject) -> some View {
         let itemPath = PathUtils.join(directory: path, name: item.name)
         let progress = appState.playbackProgress(serverID: server.id, path: itemPath)?.progressRatio ?? 0
+        let isSelected = selectedIDs.contains(item.id)
 
-        if item.isFolder {
+        if isSelectionMode {
+            Button {
+                toggleSelection(for: item)
+            } label: {
+                gridCardBody(item: item, itemPath: itemPath, progress: progress, isSelected: isSelected)
+            }
+            .buttonStyle(.plain)
+        } else if item.isFolder {
             NavigationLink {
                 BrowserView(server: server, path: itemPath)
             } label: {
-                gridCardBody(item: item, itemPath: itemPath, progress: 0)
+                gridCardBody(item: item, itemPath: itemPath, progress: 0, isSelected: false)
             }
             .buttonStyle(.plain)
         } else {
             Button {
                 handleTap(item: item)
             } label: {
-                gridCardBody(item: item, itemPath: itemPath, progress: progress)
+                gridCardBody(item: item, itemPath: itemPath, progress: progress, isSelected: false)
             }
             .buttonStyle(.plain)
             .contextMenu {
@@ -442,76 +582,111 @@ struct BrowserView: View {
         }
     }
 
-    private func gridCardBody(item: OpenListObject, itemPath: String, progress: Double) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Color.clear
-                .aspectRatio(16.0 / 10.0, contentMode: .fit)
-                .overlay(
-                    FileThumbnailView(
-                        server: server,
-                        path: itemPath,
-                        object: item,
-                        cornerRadius: 14,
-                        contentMode: .fill,
-                        showBadges: true,
-                        progressRatio: progress
-                    )
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(0.32), .white.opacity(0.05)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 0.75
+    private func gridCardBody(item: OpenListObject, itemPath: String, progress: Double, isSelected: Bool) -> some View {
+        let isFav = appState.isFavorite(serverID: server.id, path: itemPath, isFolder: item.isFolder)
+        let aspect: CGFloat = appState.compactMediaWall ? 1.0 : (16.0 / 10.0)
+        let thumbRadius: CGFloat = appState.compactMediaWall ? 6 : 14
+
+        return VStack(alignment: .leading, spacing: appState.compactMediaWall ? 0 : 8) {
+            ZStack(alignment: .topTrailing) {
+                Color.clear
+                    .aspectRatio(aspect, contentMode: .fit)
+                    .overlay(
+                        FileThumbnailView(
+                            server: server,
+                            path: itemPath,
+                            object: item,
+                            cornerRadius: thumbRadius,
+                            contentMode: .fill,
+                            showBadges: !appState.compactMediaWall || item.isVideo,
+                            progressRatio: progress
                         )
-                )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: thumbRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: thumbRadius, style: .continuous)
+                            .strokeBorder(
+                                isSelected ? AnyShapeStyle(Color.cyan) : AnyShapeStyle(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.32), .white.opacity(0.05)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                ),
+                                lineWidth: isSelected ? 2.5 : 0.75
+                            )
+                    )
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.name)
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                if isSelectionMode {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.85), Color.accentColor)
+                        .padding(6)
+                } else if isFav {
+                    Image(systemName: "star.fill")
+                        .font(.caption2)
+                        .foregroundColor(.yellow)
+                        .padding(5)
+                        .background(.black.opacity(0.45))
+                        .clipShape(Circle())
+                        .padding(6)
+                }
+            }
 
-                HStack(spacing: 4) {
-                    Text(item.isFolder ? "文件夹" : Formatters.byteCount(item.size))
-                    Spacer(minLength: 2)
-                    if item.modified > Date.distantPast {
-                        Text(shortDate(item.modified))
+            if !appState.compactMediaWall {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    if appState.gridColumnCount <= 3 {
+                        HStack(spacing: 4) {
+                            Text(item.isFolder ? "文件夹" : Formatters.byteCount(item.size))
+                            Spacer(minLength: 2)
+                            if item.modified > Date.distantPast && appState.gridColumnCount == 2 {
+                                Text(shortDate(item.modified))
+                            }
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                     }
                 }
-                .font(.caption2.monospacedDigit())
-                .foregroundColor(.secondary)
-                .lineLimit(1)
+                .padding(.horizontal, 4)
+                .padding(.bottom, 4)
             }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 4)
         }
-        .padding(6)
-        .specularCard(cornerRadius: 18)
+        .padding(appState.compactMediaWall ? 0 : 6)
+        .modifier(OptionalSpecularCard(enabled: !appState.compactMediaWall, cornerRadius: 18))
     }
 
     @ViewBuilder
     private func listRow(for item: OpenListObject) -> some View {
         let itemPath = PathUtils.join(directory: path, name: item.name)
         let progress = appState.playbackProgress(serverID: server.id, path: itemPath)?.progressRatio ?? 0
+        let isSelected = selectedIDs.contains(item.id)
 
-        if item.isFolder {
+        if isSelectionMode {
+            Button {
+                toggleSelection(for: item)
+            } label: {
+                listRowBody(item: item, itemPath: itemPath, progress: progress, isSelected: isSelected)
+            }
+            .buttonStyle(.plain)
+        } else if item.isFolder {
             NavigationLink {
                 BrowserView(server: server, path: itemPath)
             } label: {
-                listRowBody(item: item, itemPath: itemPath, progress: 0)
+                listRowBody(item: item, itemPath: itemPath, progress: 0, isSelected: false)
             }
             .buttonStyle(.plain)
         } else {
             Button {
                 handleTap(item: item)
             } label: {
-                listRowBody(item: item, itemPath: itemPath, progress: progress)
+                listRowBody(item: item, itemPath: itemPath, progress: progress, isSelected: false)
             }
             .buttonStyle(.plain)
             .contextMenu {
@@ -520,8 +695,13 @@ struct BrowserView: View {
         }
     }
 
-    private func listRowBody(item: OpenListObject, itemPath: String, progress: Double) -> some View {
+    private func listRowBody(item: OpenListObject, itemPath: String, progress: Double, isSelected: Bool) -> some View {
         HStack(spacing: 12) {
+            if isSelectionMode {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundColor(isSelected ? .accentColor : .secondary)
+            }
             FileThumbnailView(
                 server: server,
                 path: itemPath,
@@ -710,6 +890,9 @@ struct BrowserView: View {
             let response = try await api.listDirectory(path: path, password: folderPassword, refresh: forceRefresh)
             items = response.content
             serverTotalCount = response.total
+            headerMarkdown = response.header.trimmingCharacters(in: .whitespacesAndNewlines)
+            readmeMarkdown = response.readme.trimmingCharacters(in: .whitespacesAndNewlines)
+            canWrite = response.write
             provider = response.provider
         } catch OpenListAPIError.passwordRequired {
             showPasswordSheet = true
@@ -739,9 +922,103 @@ struct BrowserView: View {
         }
     }
 
+    private func toggleSelection(for item: OpenListObject) {
+        if selectedIDs.contains(item.id) {
+            selectedIDs.remove(item.id)
+        } else {
+            selectedIDs.insert(item.id)
+        }
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func batchFavoriteSelected() {
+        var addedCount = 0
+        for item in selectedObjects {
+            let itemPath = PathUtils.join(directory: path, name: item.name)
+            if !appState.isFavorite(serverID: server.id, path: itemPath, isFolder: item.isFolder) {
+                appState.toggleFavorite(server: server, path: itemPath, object: item)
+                addedCount += 1
+            }
+        }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        actionAlertMessage = "已将 \(addedCount) 个项目加入收藏。"
+    }
+
+    private func batchCopySelectedLinks() async {
+        isBatchBusy = true
+        defer { isBatchBusy = false }
+        var lines: [String] = []
+        for item in selectedObjects where !item.isFolder {
+            let itemPath = PathUtils.join(directory: path, name: item.name)
+            if let url = await resolveDirectURLQuietly(item: item, itemPath: itemPath) {
+                lines.append(url.absoluteString)
+            }
+        }
+        if lines.isEmpty {
+            actionAlertMessage = "没有可复制的文件直链。"
+        } else {
+            UIPasteboard.general.string = lines.joined(separator: "\n")
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            actionAlertMessage = "已复制 \(lines.count) 条直链到剪贴板。"
+        }
+    }
+
+    private func batchSaveSelectedImages() async {
+        let images = selectedObjects.filter(\.isImage)
+        guard let baseURL = server.baseURL, !images.isEmpty else { return }
+        isBatchBusy = true
+        defer { isBatchBusy = false }
+        let token = appState.token(for: server)
+        let pwd = appState.folderPassword(serverID: server.id, path: path)
+        var saved = 0
+        for item in images {
+            let itemPath = PathUtils.join(directory: path, name: item.name)
+            if let img = await ThumbnailLoader.shared.fetchFullImage(
+                serverBase: baseURL,
+                token: token,
+                path: itemPath,
+                folderPassword: pwd,
+                sign: item.sign
+            ) {
+                UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                saved += 1
+            }
+        }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        actionAlertMessage = "已提交保存 \(saved) 张图片到系统相册。"
+    }
+
+    private func resolveDirectURLQuietly(item: OpenListObject, itemPath: String) async -> URL? {
+        guard let baseURL = server.baseURL else { return nil }
+        if let api = appState.api(for: server),
+           let info = try? await api.getFile(
+            path: itemPath,
+            password: appState.folderPassword(serverID: server.id, path: path)
+           ),
+           !info.rawURL.isEmpty,
+           let resolved = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL) {
+            return resolved
+        }
+        return PathUtils.directDownloadURL(base: baseURL, path: itemPath, sign: item.sign.isEmpty ? nil : item.sign)
+    }
+
     private func shortDate(_ date: Date) -> String {
         let df = DateFormatter()
         df.dateFormat = "MM-dd"
         return df.string(from: date)
+    }
+}
+
+private struct OptionalSpecularCard: ViewModifier {
+    let enabled: Bool
+    let cornerRadius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.specularCard(cornerRadius: cornerRadius)
+        } else {
+            content
+        }
     }
 }
