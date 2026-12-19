@@ -157,6 +157,11 @@ private final class VideoPlayerController: ObservableObject {
     @Published var selectedSubtitle: OpenListObject?
     @Published var activeSubtitleText: String?
     @Published var subtitleOffsetSeconds: Double = 0
+    @Published var isPlaying: Bool = false
+    @Published var currentTimeSeconds: Double = 0
+    @Published var durationSeconds: Double = 0
+    @Published var bufferedRatio: Double = 0
+    @Published var playbackRate: Float = 1.0
     private var subtitleCues: [SubtitleCue] = []
 
     var onVideoEnded: (() -> Void)?
@@ -320,8 +325,49 @@ private final class VideoPlayerController: ObservableObject {
 
     func restartFromBeginning() {
         resumedFromSeconds = nil
-        player?.seek(to: .zero)
+        seekTo(0)
         player?.play()
+        if playbackRate != 1.0 {
+            player?.rate = playbackRate
+        }
+        isPlaying = true
+    }
+
+    func togglePlayPause() {
+        guard let player else { return }
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.play()
+            if playbackRate != 1.0 {
+                player.rate = playbackRate
+            }
+            isPlaying = true
+        }
+    }
+
+    func seekTo(_ seconds: Double) {
+        guard let player else { return }
+        let clamped = max(0, durationSeconds > 0 ? min(durationSeconds, seconds) : seconds)
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        currentTimeSeconds = clamped
+        player.seek(
+            to: target,
+            toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
+            toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600)
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateSubtitleText()
+            }
+        }
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        playbackRate = rate
+        if isPlaying {
+            player?.rate = rate
+        }
     }
 
     func teardown(saveProgress: Bool) {
@@ -405,13 +451,33 @@ private final class VideoPlayerController: ObservableObject {
         let subInterval = CMTime(seconds: 0.25, preferredTimescale: 4)
         subtitleObserver = newPlayer.addPeriodicTimeObserver(forInterval: subInterval, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.updateSubtitleText()
+                guard let self, let p = self.player else { return }
+                let t = CMTimeGetSeconds(p.currentTime())
+                if t.isFinite { self.currentTimeSeconds = max(0, t) }
+                if let item = p.currentItem {
+                    let dur = CMTimeGetSeconds(item.duration)
+                    if dur.isFinite && dur > 0 {
+                        self.durationSeconds = dur
+                        if let range = item.loadedTimeRanges.last?.timeRangeValue {
+                            let loaded = CMTimeGetSeconds(CMTimeAdd(range.start, range.duration))
+                            if loaded.isFinite {
+                                self.bufferedRatio = min(1.0, max(0.0, loaded / dur))
+                            }
+                        }
+                    }
+                }
+                self.isPlaying = p.rate > 0.01
+                self.updateSubtitleText()
             }
         }
 
         observedPlayer = newPlayer
         player = newPlayer
         isLoading = false
+        isPlaying = true
+        currentTimeSeconds = 0
+        durationSeconds = 0
+        bufferedRatio = 0
         appState?.recordHistory(server: server, path: itemPath, object: object)
         newPlayer.play()
     }
@@ -495,6 +561,10 @@ struct VideoPlayerView: View {
     @State private var showResumePill: Bool = false
     @State private var showShareSheet: Bool = false
     @State private var toastMessage: String?
+    @State private var videoGravity: VideoGravityMode = .fit
+    @State private var isFullscreen: Bool = false
+    @State private var useSystemPlayer: Bool = false
+    @State private var pipController: AVPictureInPictureController?
 
     init(server: ServerConfig, directoryPath: String, playlist: [OpenListObject], startIndex: Int) {
         self.server = server
@@ -526,11 +596,32 @@ struct VideoPlayerView: View {
                     Color.black
 
                     if let player = controller.player {
-                        NativeAVPlayerView(player: player)
+                        if useSystemPlayer {
+                            NativeAVPlayerView(player: player)
+                        } else {
+                            TheaterPlayerStage(
+                                player: player,
+                                title: currentObject?.name ?? "",
+                                isPlaying: controller.isPlaying,
+                                currentTime: controller.currentTimeSeconds,
+                                duration: controller.durationSeconds,
+                                bufferedRatio: controller.bufferedRatio,
+                                playbackRate: controller.playbackRate,
+                                subtitleText: controller.activeSubtitleText,
+                                subtitleFontScale: appState.subtitleFontScale,
+                                videoGravity: $videoGravity,
+                                isFullscreen: $isFullscreen,
+                                pipController: $pipController,
+                                onTogglePlay: { controller.togglePlayPause() },
+                                onSeekTo: { controller.seekTo($0) },
+                                onChangeRate: { controller.setPlaybackRate($0) },
+                                onSwitchToSystemPlayer: { useSystemPlayer = true }
+                            )
+                        }
                     }
 
-                    // Non-blocking external SRT/VTT subtitle overlay
-                    if let subText = controller.activeSubtitleText, !subText.isEmpty {
+                    // External SRT/VTT subtitle overlay (when using stock AVPlayerViewController)
+                    if useSystemPlayer, let subText = controller.activeSubtitleText, !subText.isEmpty {
                         VStack {
                             Spacer()
                             Text(subText)
@@ -589,9 +680,11 @@ struct VideoPlayerView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     }
                 }
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .frame(maxWidth: .infinity)
+                .aspectRatio(isFullscreen ? nil : 16.0 / 9.0, contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: isFullscreen ? .infinity : nil)
+                .ignoresSafeArea(edges: isFullscreen ? .all : [])
 
+                if !isFullscreen {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         titleAndMetaSection
@@ -618,9 +711,12 @@ struct VideoPlayerView: View {
                 }
                 .background(AmbientGlassBackground())
                 .adaptiveSoftScrollEdge()
+                }
             }
             .navigationTitle(controller.isUsingTranscode ? "转码播放中" : "视频播放")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(isFullscreen ? .hidden : .visible, for: .navigationBar)
+            .statusBarHidden(isFullscreen)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
@@ -668,6 +764,14 @@ struct VideoPlayerView: View {
                             Label("尝试服务端 HLS 转码", systemImage: "wand.and.stars")
                         }
                         Button {
+                            useSystemPlayer.toggle()
+                        } label: {
+                            Label(
+                                useSystemPlayer ? "切换为手势影院播放器" : "切换为系统原生播放器",
+                                systemImage: useSystemPlayer ? "hand.draw" : "rectangle.inset.filled"
+                            )
+                        }
+                        Button {
                             controller.restartFromBeginning()
                         } label: {
                             Label("从头播放", systemImage: "backward.end.fill")
@@ -702,6 +806,9 @@ struct VideoPlayerView: View {
             Task { await loadCurrentVideo() }
         }
         .onDisappear {
+            if isFullscreen {
+                OrientationHelper.request(landscape: false)
+            }
             downloader.cancel()
             controller.teardown(saveProgress: true)
         }
