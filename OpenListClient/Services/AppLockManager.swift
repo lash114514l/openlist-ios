@@ -48,14 +48,15 @@ final class AppLockManager: ObservableObject {
                 existing.makeKeyAndVisible()
                 return
             }
-            guard let scene = UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene })
-                .first(where: { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })
-                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let activeScene = scenes.first {
+                $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive
+            }
+            guard let scene = activeScene ?? scenes.first else {
                 return
             }
             let window = UIWindow(windowScene: scene)
-            window.windowLevel = .alert + 1
+            window.windowLevel = UIWindow.Level.alert + 1
             let host = UIHostingController(rootView: AppLockOverlayView(lockManager: self))
             host.view.backgroundColor = .clear
             window.rootViewController = host
