@@ -13,6 +13,7 @@ struct TextPreviewView: View {
 
     @State private var rawContent: String = ""
     @State private var displayContent: String = ""
+    @State private var cachedLines: [String] = []
     @State private var encodingName: String = "UTF-8"
     @State private var isTruncated: Bool = false
     @State private var isLoading: Bool = true
@@ -44,15 +45,11 @@ struct TextPreviewView: View {
         self.localFileURL = localFileURL
     }
 
-    private var lines: [String] {
-        displayContent.components(separatedBy: "\n")
-    }
-
-    private var matchingLineIndices: [Int] {
+    private var matchingLineCount: Int {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return [] }
-        return lines.enumerated().compactMap { idx, line in
-            line.lowercased().contains(q) ? idx : nil
+        guard !q.isEmpty else { return 0 }
+        return cachedLines.reduce(0) { count, line in
+            count + (line.lowercased().contains(q) ? 1 : 0)
         }
     }
 
@@ -127,7 +124,7 @@ struct TextPreviewView: View {
                         if object.isJSON {
                             Button {
                                 prettyJSON.toggle()
-                                refreshDisplayContent()
+                                Task { await refreshDisplayContent() }
                             } label: {
                                 Label(prettyJSON ? "显示原始 JSON" : "格式化美化 JSON", systemImage: "curlybraces")
                             }
@@ -198,12 +195,12 @@ struct TextPreviewView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 badgePill(encodingName, icon: "character.book.closed")
-                badgePill("\(lines.count) 行", icon: "list.bullet")
+                badgePill("\(cachedLines.count) 行", icon: "list.bullet")
                 if object.size > 0 {
                     badgePill(Formatters.byteCount(object.size), icon: "internaldrive")
                 }
                 if !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-                    badgePill("匹配 \(matchingLineIndices.count) 行", icon: "magnifyingglass", tint: .cyan)
+                    badgePill("匹配 \(matchingLineCount) 行", icon: "magnifyingglass", tint: .cyan)
                 }
                 if isTruncated {
                     Button {
@@ -248,7 +245,7 @@ struct TextPreviewView: View {
 
         return ScrollView([.vertical, wrapLines ? [] : .horizontal]) {
             LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                ForEach(Array(cachedLines.enumerated()), id: \.offset) { idx, line in
                     let isMatch = !queryLower.isEmpty && line.lowercased().contains(queryLower)
                     HStack(alignment: .top, spacing: 10) {
                         if showLineNumbers {
@@ -286,13 +283,31 @@ struct TextPreviewView: View {
         isTruncated = false
         defer { isLoading = false }
 
-        // 1. Local file (offline or cached)
+        // 1. Local file (offline or cached) — chunk large files unless user opted in
         if let localURL = localFileURL ?? OfflineManager.shared.localURL(serverID: server.id, path: filePath) {
             resolvedShareURL = localURL
-            do {
-                let data = try Data(contentsOf: localURL)
-                applyLoadedData(data, truncated: false)
-            } catch {
+            let limit = allowFullLargeFile ? nil : (directLimitBytes > 0 ? previewChunkBytes : nil)
+            let directLimit = directLimitBytes
+            let loadResult = await Task.detached(priority: .userInitiated) { () -> Result<(Data, Bool), Error> in
+                do {
+                    let attrs = try FileManager.default.attributesOfItem(atPath: localURL.path)
+                    let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                    if let limit, size > directLimit {
+                        let handle = try FileHandle(forReadingFrom: localURL)
+                        defer { try? handle.close() }
+                        let chunk = try handle.read(upToCount: limit) ?? Data()
+                        return .success((chunk, size > Int64(chunk.count)))
+                    }
+                    let data = try Data(contentsOf: localURL)
+                    return .success((data, false))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch loadResult {
+            case .success(let (data, truncated)):
+                await applyLoadedData(data, truncated: truncated)
+            case .failure(let error):
                 errorMessage = "读取本地文件失败：\(error.localizedDescription)"
             }
             return
@@ -321,20 +336,21 @@ struct TextPreviewView: View {
         resolvedShareURL = url
 
         do {
-            let useRange = !allowFullLargeFile && object.size > directLimitBytes
+            // Also use ranged fetch when object.size is unknown (<= 0) to protect against huge files.
+            let useRange = !allowFullLargeFile && (object.size <= 0 || object.size > directLimitBytes)
             if useRange {
                 let result = try await api.fetchRangeBytes(from: url, maxBytes: previewChunkBytes)
-                applyLoadedData(result.data, truncated: result.isTruncated)
+                await applyLoadedData(result.data, truncated: result.isTruncated)
             } else {
                 let data = try await api.downloadData(from: url)
-                applyLoadedData(data, truncated: false)
+                await applyLoadedData(data, truncated: false)
             }
         } catch {
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
     }
 
-    private func applyLoadedData(_ data: Data, truncated: Bool) {
+    private func applyLoadedData(_ data: Data, truncated: Bool) async {
         isTruncated = truncated
         if object.isPlist,
            let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
@@ -342,11 +358,14 @@ struct TextPreviewView: View {
            let xml = String(data: xmlData, encoding: .utf8) {
             rawContent = xml
             encodingName = "PLIST XML"
-            refreshDisplayContent()
+            await refreshDisplayContent()
             return
         }
 
-        guard let decoded = TextEncodingDetector.decode(data) else {
+        let decoded = await Task.detached(priority: .userInitiated) {
+            TextEncodingDetector.decode(data)
+        }.value
+        guard let decoded else {
             errorMessage = "未能识别该文件的文本编码（可能是二进制文件）。"
             return
         }
@@ -354,19 +373,25 @@ struct TextPreviewView: View {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         encodingName = decoded.encodingName
-        refreshDisplayContent()
+        await refreshDisplayContent()
     }
 
-    private func refreshDisplayContent() {
-        if object.isJSON, prettyJSON, !isTruncated,
-           let data = rawContent.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data),
-           let pretty = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]),
-           let str = String(data: pretty, encoding: .utf8) {
-            displayContent = str
-        } else {
-            displayContent = rawContent
-        }
+    private func refreshDisplayContent() async {
+        let shouldPretty = object.isJSON && prettyJSON && !isTruncated
+        let source = rawContent
+        let (formatted, splitLines) = await Task.detached(priority: .userInitiated) { () -> (String, [String]) in
+            var output = source
+            if shouldPretty,
+               let data = source.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data),
+               let pretty = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]),
+               let str = String(data: pretty, encoding: .utf8) {
+                output = str
+            }
+            return (output, output.components(separatedBy: "\n"))
+        }.value
+        displayContent = formatted
+        cachedLines = splitLines
     }
 
     private func showToast(_ text: String) {

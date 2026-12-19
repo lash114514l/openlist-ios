@@ -28,9 +28,21 @@ enum Formatters {
         return df
     }()
 
+    private static let shortDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "MM-dd"
+        return df
+    }()
+
     static func date(_ date: Date) -> String {
         guard date > Date.distantPast else { return "—" }
         return displayDateFormatter.string(from: date)
+    }
+
+    static func shortDate(_ date: Date) -> String {
+        guard date > Date.distantPast else { return "" }
+        return shortDateFormatter.string(from: date)
     }
 
     private static let isoWithFractional: ISO8601DateFormatter = {

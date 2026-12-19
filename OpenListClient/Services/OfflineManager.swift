@@ -32,10 +32,13 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
 
     @Published var files: [OfflineFileRecord] = []
     @Published var activeDownloads: [ActiveDownloadTask] = []
+    @Published var lastErrorMessage: String?
 
     private let fileManager = FileManager.default
     private let baseDirectory: URL
     private let indexURL: URL
+    private let ioQueue = DispatchQueue(label: "com.openlistclient.offlineio", qos: .utility)
+    private let progressThrottle = ProgressThrottle(minInterval: 0.12)
     private var urlSession: URLSession!
     private var taskMap: [Int: (id: String, serverID: UUID, serverName: String, path: String, name: String, ext: String, isVideo: Bool, isImage: Bool)] = [:]
     private var taskObjects: [String: URLSessionDownloadTask] = [:]
@@ -108,28 +111,34 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     func cancelDownload(id: String) {
-        if let task = taskObjects[id] {
+        if let task = taskObjects.removeValue(forKey: id) {
+            progressThrottle.clear(taskID: task.taskIdentifier)
             task.cancel()
-            taskObjects.removeValue(forKey: id)
         }
         activeDownloads.removeAll { $0.id == id }
     }
 
     func delete(_ record: OfflineFileRecord) {
         let url = localURL(for: record)
-        try? fileManager.removeItem(at: url)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
         files.removeAll { $0.id == record.id }
         saveIndex()
     }
 
     func clearAll() {
-        for key in taskObjects.keys {
-            taskObjects[key]?.cancel()
+        for task in taskObjects.values {
+            task.cancel()
         }
         taskObjects.removeAll()
+        progressThrottle.clearAll()
         activeDownloads.removeAll()
-        for f in files {
-            try? fileManager.removeItem(at: localURL(for: f))
+        let urls = files.map { localURL(for: $0) }
+        ioQueue.async {
+            for url in urls {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
         files.removeAll()
         saveIndex()
@@ -148,8 +157,12 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     private func saveIndex() {
-        if let data = try? JSONEncoder().encode(files) {
-            try? data.write(to: indexURL, options: .atomic)
+        let snapshot = files
+        let destination = indexURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: destination, options: .atomic)
+            }
         }
     }
 
@@ -166,8 +179,12 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         totalBytesExpectedToWrite: Int64
     ) {
         let taskID = downloadTask.taskIdentifier
+        let force = totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite
+        guard progressThrottle.shouldEmit(taskID: taskID, force: force) else { return }
         Task { @MainActor [weak self] in
-            guard let self, let meta = self.taskMap[taskID],
+            guard let self,
+                  let meta = self.taskMap[taskID],
+                  self.taskObjects[meta.id]?.taskIdentifier == taskID,
                   let idx = self.activeDownloads.firstIndex(where: { $0.id == meta.id }) else { return }
             let denom = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : self.activeDownloads[idx].totalBytes
             self.activeDownloads[idx].bytesWritten = totalBytesWritten
@@ -184,20 +201,46 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         didFinishDownloadingTo location: URL
     ) {
         let taskID = downloadTask.taskIdentifier
-        let tmpCopy = FileManager.default.temporaryDirectory.appendingPathComponent("ol_dl_\(UUID().uuidString)")
-        do {
-            try FileManager.default.copyItem(at: location, to: tmpCopy)
-        } catch {
+        progressThrottle.clear(taskID: taskID)
+
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let status = http.statusCode
             Task { @MainActor [weak self] in
                 guard let self, let meta = self.taskMap.removeValue(forKey: taskID) else { return }
-                self.taskObjects.removeValue(forKey: meta.id)
-                self.activeDownloads.removeAll { $0.id == meta.id }
+                if self.taskObjects[meta.id]?.taskIdentifier == taskID {
+                    self.taskObjects.removeValue(forKey: meta.id)
+                    self.activeDownloads.removeAll { $0.id == meta.id }
+                    self.lastErrorMessage = "「\(meta.name)」下载失败（HTTP \(status)）"
+                }
             }
             return
         }
 
+        let tmpCopy = FileManager.default.temporaryDirectory.appendingPathComponent("ol_dl_\(UUID().uuidString)")
+        do {
+            try FileManager.default.moveItem(at: location, to: tmpCopy)
+        } catch {
+            do {
+                try FileManager.default.copyItem(at: location, to: tmpCopy)
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, let meta = self.taskMap.removeValue(forKey: taskID) else { return }
+                    if self.taskObjects[meta.id]?.taskIdentifier == taskID {
+                        self.taskObjects.removeValue(forKey: meta.id)
+                        self.activeDownloads.removeAll { $0.id == meta.id }
+                        self.lastErrorMessage = "「\(meta.name)」保存临时文件失败：\(error.localizedDescription)"
+                    }
+                }
+                return
+            }
+        }
+
         Task { @MainActor [weak self] in
             guard let self, let meta = self.taskMap.removeValue(forKey: taskID) else {
+                try? FileManager.default.removeItem(at: tmpCopy)
+                return
+            }
+            guard self.taskObjects[meta.id]?.taskIdentifier == taskID else {
                 try? FileManager.default.removeItem(at: tmpCopy)
                 return
             }
@@ -206,11 +249,22 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
 
             let filename = Self.hashedFilename(id: meta.id, ext: meta.ext)
             let dest = self.baseDirectory.appendingPathComponent(filename)
-            try? self.fileManager.removeItem(at: dest)
-            do {
-                try self.fileManager.moveItem(at: tmpCopy, to: dest)
-                let attrs = try? self.fileManager.attributesOfItem(atPath: dest.path)
-                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let moveResult = await Task.detached(priority: .utility) { () -> Result<Int64, Error> in
+                let fm = FileManager.default
+                try? fm.removeItem(at: dest)
+                do {
+                    try fm.moveItem(at: tmpCopy, to: dest)
+                    let attrs = try? fm.attributesOfItem(atPath: dest.path)
+                    let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    return .success(size)
+                } catch {
+                    try? fm.removeItem(at: tmpCopy)
+                    return .failure(error)
+                }
+            }.value
+
+            switch moveResult {
+            case .success(let size):
                 let record = OfflineFileRecord(
                     serverID: meta.serverID,
                     serverName: meta.serverName,
@@ -227,19 +281,26 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 self.files.insert(record, at: 0)
                 self.saveIndex()
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
-            } catch {
-                try? self.fileManager.removeItem(at: tmpCopy)
+            case .failure(let error):
+                self.lastErrorMessage = "「\(meta.name)」写入离线目录失败：\(error.localizedDescription)"
             }
         }
     }
 
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard error != nil else { return }
         let taskID = task.taskIdentifier
+        progressThrottle.clear(taskID: taskID)
+        guard let error else { return }
+        let isCancelled = (error as NSError).code == NSURLErrorCancelled
         Task { @MainActor [weak self] in
             guard let self, let meta = self.taskMap.removeValue(forKey: taskID) else { return }
-            self.taskObjects.removeValue(forKey: meta.id)
-            self.activeDownloads.removeAll { $0.id == meta.id }
+            if self.taskObjects[meta.id]?.taskIdentifier == taskID {
+                self.taskObjects.removeValue(forKey: meta.id)
+                self.activeDownloads.removeAll { $0.id == meta.id }
+                if !isCancelled {
+                    self.lastErrorMessage = "「\(meta.name)」下载失败：\(error.localizedDescription)"
+                }
+            }
         }
     }
 }

@@ -3,7 +3,9 @@ import UIKit
 enum ExternalPlayerLauncher {
     static func schemeURL(for app: ExternalPlayerApp, streamURL: URL) -> URL? {
         let raw = streamURL.absoluteString
-        let encoded = raw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? raw
+        var queryValueAllowed = CharacterSet.urlQueryAllowed
+        queryValueAllowed.remove(charactersIn: "&=+#;")
+        let encoded = raw.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? raw
         switch app {
         case .system:
             return nil

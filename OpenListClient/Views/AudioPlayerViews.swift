@@ -67,6 +67,8 @@ struct MiniAudioPlayerBar: View {
 struct ExpandedAudioPlayerSheet: View {
     @ObservedObject var audio = AudioPlayerManager.shared
     @Environment(\.dismiss) private var dismiss
+    @State private var isDraggingSlider: Bool = false
+    @State private var sliderTime: Double = 0
 
     var body: some View {
         NavigationStack {
@@ -104,16 +106,36 @@ struct ExpandedAudioPlayerSheet: View {
                     .padding(.horizontal, 24)
 
                     VStack(spacing: 6) {
+                        if let error = audio.errorMessage {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundColor(.red)
+                                .lineLimit(2)
+                        }
                         Slider(
                             value: Binding(
-                                get: { min(audio.currentTime, max(audio.duration, 1)) },
-                                set: { audio.seek(to: $0) }
+                                get: {
+                                    guard audio.duration > 0 else { return 0 }
+                                    return isDraggingSlider ? sliderTime : min(audio.currentTime, audio.duration)
+                                },
+                                set: { newValue in
+                                    sliderTime = newValue
+                                    isDraggingSlider = true
+                                }
                             ),
-                            in: 0...max(audio.duration, 1)
+                            in: 0...max(audio.duration, 1),
+                            onEditingChanged: { editing in
+                                if !editing {
+                                    let target = sliderTime
+                                    isDraggingSlider = false
+                                    audio.seek(to: target)
+                                }
+                            }
                         )
+                        .disabled(audio.duration <= 0)
                         .tint(.cyan)
                         HStack {
-                            Text(Formatters.duration(audio.currentTime))
+                            Text(Formatters.duration(isDraggingSlider ? sliderTime : audio.currentTime))
                             Spacer()
                             Text(Formatters.duration(audio.duration))
                         }
@@ -133,6 +155,7 @@ struct ExpandedAudioPlayerSheet: View {
                                     .adaptiveGlassCircle(interactive: true)
                             }
                             .buttonStyle(.plain)
+                            .disabled(audio.currentIndex <= 0 && audio.currentTime <= 3)
 
                             Button {
                                 audio.togglePlayPause()
@@ -144,6 +167,7 @@ struct ExpandedAudioPlayerSheet: View {
                                     .adaptiveGlassCircle(tint: .accentColor.opacity(0.45), interactive: true)
                             }
                             .buttonStyle(.plain)
+                            .disabled(audio.currentIndex <= 0 && audio.currentTime <= 3)
 
                             Button {
                                 audio.playNext()

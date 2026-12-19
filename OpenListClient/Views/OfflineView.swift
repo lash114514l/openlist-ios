@@ -140,6 +140,17 @@ struct OfflineSectionView: View {
                                         }
                                     } else if record.isImage {
                                         viewingImage = OfflineLocalImageSheet(url: url, title: record.name)
+                                    } else if PathUtils.audioExtensions.contains(record.fileExtension.lowercased()) {
+                                        AudioPlayerManager.shared.play(queue: [
+                                            AudioTrackItem(
+                                                serverID: record.serverID,
+                                                serverName: record.serverName,
+                                                path: record.path,
+                                                title: record.name,
+                                                url: url,
+                                                sameOriginToken: nil
+                                            )
+                                        ], startIndex: 0)
                                     } else if let server = appState.servers.first(where: { $0.id == record.serverID }) {
                                         let obj = OpenListObject(
                                             name: record.name,
@@ -182,10 +193,12 @@ struct OfflineSectionView: View {
                                         }
                                         Spacer()
                                         Menu {
-                                            Button {
-                                                saveToPhotos(record)
-                                            } label: {
-                                                Label("保存到系统相册", systemImage: "square.and.arrow.down")
+                                            if record.isVideo || record.isImage {
+                                                Button {
+                                                    saveToPhotos(record)
+                                                } label: {
+                                                    Label("保存到系统相册", systemImage: "square.and.arrow.down")
+                                                }
                                             }
                                             Button {
                                                 shareURL = offline.localURL(for: record)
@@ -210,8 +223,9 @@ struct OfflineSectionView: View {
                                 .buttonStyle(.plain)
                             }
                             .onDelete { offsets in
-                                for idx in offsets {
-                                    offline.delete(offline.files[idx])
+                                let targets = offsets.map { offline.files[$0] }
+                                for record in targets {
+                                    offline.delete(record)
                                 }
                             }
                         } header: {
@@ -241,23 +255,9 @@ struct OfflineSectionView: View {
             GenericFilePreviewDispatcher(presentation: pres)
         }
         .fullScreenCover(item: $viewingImage) { sheet in
-            NavigationStack {
-                ZStack {
-                    Color.black.ignoresSafeArea()
-                    if let uiImage = UIImage(contentsOfFile: sheet.url.path) {
-                        ZoomableImageView(image: uiImage, onSingleTap: {})
-                            .ignoresSafeArea()
-                    }
-                }
-                .navigationTitle(sheet.title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { viewingImage = nil }
-                    }
-                }
+            OfflineImagePreviewModal(url: sheet.url, title: sheet.title) {
+                viewingImage = nil
             }
-            .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showShare) {
             if let shareURL {
@@ -265,16 +265,28 @@ struct OfflineSectionView: View {
             }
         }
         .alert("提示", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
+            get: { alertMessage != nil || offline.lastErrorMessage != nil },
+            set: {
+                if !$0 {
+                    alertMessage = nil
+                    offline.lastErrorMessage = nil
+                }
+            }
         )) {
-            Button("确定", role: .cancel) { alertMessage = nil }
+            Button("确定", role: .cancel) {
+                alertMessage = nil
+                offline.lastErrorMessage = nil
+            }
         } message: {
-            Text(alertMessage ?? "")
+            Text(alertMessage ?? offline.lastErrorMessage ?? "")
         }
     }
 
     private func saveToPhotos(_ record: OfflineFileRecord) {
+        guard record.isVideo || record.isImage else {
+            alertMessage = "该文件格式不支持保存到系统相册，请使用系统分享。"
+            return
+        }
         let url = offline.localURL(for: record)
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -284,7 +296,7 @@ struct OfflineSectionView: View {
             PHPhotoLibrary.shared().performChanges({
                 if record.isVideo {
                     PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
-                } else if record.isImage {
+                } else {
                     PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
                 }
             }) { ok, err in
@@ -293,5 +305,49 @@ struct OfflineSectionView: View {
                 }
             }
         }
+    }
+}
+
+private struct OfflineImagePreviewModal: View {
+    let url: URL
+    let title: String
+    let onClose: () -> Void
+    @State private var image: UIImage?
+    @State private var failed: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if let image {
+                    ZoomableImageView(image: image, onSingleTap: {})
+                        .ignoresSafeArea()
+                } else if failed {
+                    Text("图片读取失败")
+                        .foregroundColor(.white.opacity(0.8))
+                } else {
+                    ProgressView().tint(.white)
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭", action: onClose)
+                }
+            }
+            .task(id: url) {
+                let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                    guard let data = try? Data(contentsOf: url) else { return nil }
+                    return ThumbnailLoader.downsample(data: data, maxPixelSize: 3200) ?? UIImage(data: data)
+                }.value
+                if let decoded {
+                    image = decoded
+                } else {
+                    failed = true
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }

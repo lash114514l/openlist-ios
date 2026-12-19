@@ -22,11 +22,16 @@ final class AudioPlayerManager: ObservableObject {
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var showExpandedSheet: Bool = false
+    @Published var errorMessage: String?
 
     private var player: AVPlayer?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+    private var statusObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
     private var remoteCommandsConfigured: Bool = false
+    private var wasPlayingBeforeInterruption: Bool = false
 
     var currentTrack: AudioTrackItem? {
         guard queue.indices.contains(currentIndex) else { return nil }
@@ -40,19 +45,32 @@ final class AudioPlayerManager: ObservableObject {
         self.queue = queue
         self.currentIndex = max(0, min(startIndex, queue.count - 1))
         configureRemoteCommandsIfNeeded()
+        setRemoteCommandsEnabled(true)
         startCurrentTrack()
     }
 
-    func togglePlayPause() {
+    func resume() {
         guard let player else { return }
-        if isPlaying {
-            player.pause()
-            isPlaying = false
-        } else {
-            player.play()
-            isPlaying = true
-        }
+        errorMessage = nil
+        try? AVAudioSession.sharedInstance().setActive(true)
+        player.play()
+        isPlaying = true
         updateNowPlaying()
+    }
+
+    func pause() {
+        guard let player else { return }
+        player.pause()
+        isPlaying = false
+        updateNowPlaying()
+    }
+
+    func togglePlayPause() {
+        if isPlaying {
+            pause()
+        } else {
+            resume()
+        }
     }
 
     func playNext() {
@@ -75,7 +93,11 @@ final class AudioPlayerManager: ObservableObject {
         guard let player else { return }
         let clamped = max(0, duration > 0 ? min(duration, seconds) : seconds)
         currentTime = clamped
-        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600)) { _ in }
+        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600)) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateNowPlaying()
+            }
+        }
         updateNowPlaying()
     }
 
@@ -86,17 +108,48 @@ final class AudioPlayerManager: ObservableObject {
         isPlaying = false
         currentTime = 0
         duration = 0
+        errorMessage = nil
         showExpandedSheet = false
+        setRemoteCommandsEnabled(false)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func startCurrentTrack() {
         guard let track = currentTrack else { return }
         cleanupPlayer()
+        errorMessage = nil
 
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
+
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            guard let info = notification.userInfo,
+                  let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+            let optionsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch type {
+                case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying
+                    self.pause()
+                case .ended:
+                    if options.contains(.shouldResume) && self.wasPlayingBeforeInterruption {
+                        self.resume()
+                    }
+                    self.wasPlayingBeforeInterruption = false
+                @unknown default:
+                    break
+                }
+            }
+        }
 
         var options: [String: Any] = [:]
         if let token = track.sameOriginToken, !token.isEmpty {
@@ -105,6 +158,32 @@ final class AudioPlayerManager: ObservableObject {
         let asset = AVURLAsset(url: track.url, options: options.isEmpty ? nil : options)
         let item = AVPlayerItem(asset: asset)
         let newPlayer = AVPlayer(playerItem: item)
+
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if observedItem.status == .failed {
+                    self.isPlaying = false
+                    self.errorMessage = observedItem.error?.localizedDescription ?? "音频加载失败"
+                    self.updateNowPlaying()
+                }
+            }
+        }
+
+        timeControlObservation = newPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.player === observedPlayer else { return }
+                switch observedPlayer.timeControlStatus {
+                case .playing, .waitingToPlayAtSpecifiedRate:
+                    self.isPlaying = true
+                case .paused:
+                    self.isPlaying = false
+                @unknown default:
+                    break
+                }
+                self.updateNowPlaying()
+            }
+        }
 
         timeObserver = newPlayer.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 2),
@@ -117,8 +196,9 @@ final class AudioPlayerManager: ObservableObject {
                 if let dur = p.currentItem.map({ CMTimeGetSeconds($0.duration) }), dur.isFinite, dur > 0 {
                     self.duration = dur
                 }
-                self.isPlaying = p.rate > 0.01
-                self.updateNowPlaying()
+                if p.timeControlStatus == .playing {
+                    self.updateNowPlaying()
+                }
             }
         }
 
@@ -148,6 +228,14 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func cleanupPlayer() {
+        statusObservation?.invalidate()
+        statusObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+        interruptionObserver = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -166,10 +254,14 @@ final class AudioPlayerManager: ObservableObject {
         remoteCommandsConfigured = true
         let cc = MPRemoteCommandCenter.shared()
         cc.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.togglePlayPause() }
+            Task { @MainActor in self?.resume() }
             return .success
         }
         cc.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.togglePlayPause() }
             return .success
         }
@@ -186,6 +278,16 @@ final class AudioPlayerManager: ObservableObject {
             Task { @MainActor in self?.seek(to: pos.positionTime) }
             return .success
         }
+    }
+
+    private func setRemoteCommandsEnabled(_ enabled: Bool) {
+        let cc = MPRemoteCommandCenter.shared()
+        cc.playCommand.isEnabled = enabled
+        cc.pauseCommand.isEnabled = enabled
+        cc.togglePlayPauseCommand.isEnabled = enabled
+        cc.nextTrackCommand.isEnabled = enabled
+        cc.previousTrackCommand.isEnabled = enabled
+        cc.changePlaybackPositionCommand.isEnabled = enabled
     }
 
     private func updateNowPlaying() {

@@ -26,9 +26,11 @@ struct ImageGalleryView: View {
     @State private var toastMessage: String?
     @State private var currentImageCache: [String: UIImage] = [:]
     @State private var exifCache: [String: PhotoEXIFInfo] = [:]
-    @State private var photoSaver = PhotoSaver()
+    @StateObject private var photoSaver = PhotoSaver()
     @State private var isSlideshowPlaying: Bool = false
     @State private var slideshowTask: Task<Void, Never>?
+    @State private var prefetchTasks: [String: Task<Void, Never>] = [:]
+    @State private var currentPageZoomed: Bool = false
     @State private var dragOffsetY: CGFloat = 0
 
     init(server: ServerConfig, directoryPath: String, images: [OpenListObject], startIndex: Int) {
@@ -77,6 +79,14 @@ struct ImageGalleryView: View {
                             if let exif {
                                 exifCache[itemPath] = exif
                             }
+                        },
+                        onZoomChanged: { zoomed in
+                            if index == currentIndex {
+                                currentPageZoomed = zoomed
+                                if zoomed && dragOffsetY != 0 {
+                                    dragOffsetY = 0
+                                }
+                            }
                         }
                     )
                     .tag(index)
@@ -89,6 +99,7 @@ struct ImageGalleryView: View {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24)
                     .onChanged { value in
+                        guard !currentPageZoomed else { return }
                         let dy = value.translation.height
                         let dx = abs(value.translation.width)
                         if dy > 16 && dy > dx * 1.4 {
@@ -96,8 +107,13 @@ struct ImageGalleryView: View {
                         }
                     }
                     .onEnded { value in
+                        guard !currentPageZoomed else {
+                            if dragOffsetY != 0 { dragOffsetY = 0 }
+                            return
+                        }
                         if dragOffsetY > 120 || value.predictedEndTranslation.height > 260 {
                             stopSlideshow()
+                            cancelPrefetchTasks()
                             dismiss()
                         } else {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
@@ -143,8 +159,11 @@ struct ImageGalleryView: View {
         }
         .onDisappear {
             stopSlideshow()
+            cancelPrefetchTasks()
         }
         .onChange(of: currentIndex) { _ in
+            currentPageZoomed = false
+            dragOffsetY = 0
             recordCurrentImage()
             prefetchAdjacentImages()
         }
@@ -491,25 +510,40 @@ struct ImageGalleryView: View {
         let token = appState.token(for: server)
         let pwd = appState.folderPassword(serverID: server.id, path: directoryPath)
         let neighbors = [currentIndex - 1, currentIndex + 1].filter { images.indices.contains($0) }
+        let keepPaths = Set(neighbors.map { PathUtils.join(directory: directoryPath, name: images[$0].name) })
+        for (existingPath, task) in prefetchTasks where !keepPaths.contains(existingPath) {
+            task.cancel()
+            prefetchTasks.removeValue(forKey: existingPath)
+        }
         for idx in neighbors {
             let item = images[idx]
             let p = PathUtils.join(directory: directoryPath, name: item.name)
-            guard currentImageCache[p] == nil else { continue }
-            Task.detached(priority: .utility) {
-                if let payload = await ThumbnailLoader.shared.fetchFullImagePayload(
+            guard currentImageCache[p] == nil, prefetchTasks[p] == nil else { continue }
+            prefetchTasks[p] = Task(priority: .utility) {
+                let payload = await ThumbnailLoader.shared.fetchFullImagePayload(
                     serverBase: base,
                     token: token,
                     path: p,
                     folderPassword: pwd,
                     sign: item.sign
-                ) {
-                    await MainActor.run {
+                )
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    prefetchTasks.removeValue(forKey: p)
+                    if let payload {
                         currentImageCache[p] = payload.image
                         exifCache[p] = payload.exif
                     }
                 }
             }
         }
+    }
+
+    private func cancelPrefetchTasks() {
+        for task in prefetchTasks.values {
+            task.cancel()
+        }
+        prefetchTasks.removeAll()
     }
 
     private func toggleSlideshow() {
@@ -598,6 +632,7 @@ private struct GalleryImagePage: View {
     let prefetchedImage: UIImage?
     let onSingleTap: () -> Void
     let onImageLoaded: (UIImage, PhotoEXIFInfo?) -> Void
+    var onZoomChanged: ((Bool) -> Void)? = nil
 
     @State private var fullImage: UIImage?
     @State private var previewImage: UIImage?
@@ -607,7 +642,7 @@ private struct GalleryImagePage: View {
     var body: some View {
         ZStack {
             if let displayed = fullImage ?? prefetchedImage ?? previewImage {
-                ZoomableImageView(image: displayed, onSingleTap: onSingleTap)
+                ZoomableImageView(image: displayed, onSingleTap: onSingleTap, onZoomChanged: onZoomChanged)
                     .ignoresSafeArea()
             } else if failed {
                 VStack(spacing: 12) {
@@ -650,7 +685,15 @@ private struct GalleryImagePage: View {
                 failed = false
                 return
             }
-            previewImage = ThumbnailLoader.shared.cachedImage(serverID: server.id, path: path, object: object)
+            previewImage = ThumbnailLoader.shared.memoryCachedImage(serverID: server.id, path: path, object: object)
+            if previewImage == nil {
+                let diskPreview = await Task.detached(priority: .utility) { [serverID = server.id, path, object] in
+                    ThumbnailLoader.shared.cachedImage(serverID: serverID, path: path, object: object)
+                }.value
+                if !Task.isCancelled {
+                    previewImage = diskPreview
+                }
+            }
             await loadFull()
         }
     }
@@ -718,9 +761,10 @@ final class ImageHostScrollView: UIScrollView {
 struct ZoomableImageView: UIViewRepresentable {
     let image: UIImage
     let onSingleTap: () -> Void
+    var onZoomChanged: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSingleTap: onSingleTap)
+        Coordinator(onSingleTap: onSingleTap, onZoomChanged: onZoomChanged)
     }
 
     func makeUIView(context: Context) -> ImageHostScrollView {
@@ -742,19 +786,23 @@ struct ZoomableImageView: UIViewRepresentable {
 
     func updateUIView(_ scrollView: ImageHostScrollView, context: Context) {
         context.coordinator.onSingleTap = onSingleTap
+        context.coordinator.onZoomChanged = onZoomChanged
         if scrollView.imageView.image !== image {
             scrollView.imageView.image = image
             scrollView.setZoomScale(1.0, animated: false)
             scrollView.isScrollEnabled = false
             scrollView.setNeedsLayout()
+            context.coordinator.onZoomChanged?(false)
         }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         var onSingleTap: () -> Void
+        var onZoomChanged: ((Bool) -> Void)?
 
-        init(onSingleTap: @escaping () -> Void) {
+        init(onSingleTap: @escaping () -> Void, onZoomChanged: ((Bool) -> Void)?) {
             self.onSingleTap = onSingleTap
+            self.onZoomChanged = onZoomChanged
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -762,7 +810,9 @@ struct ZoomableImageView: UIViewRepresentable {
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            scrollView.isScrollEnabled = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
+            let zoomed = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
+            scrollView.isScrollEnabled = zoomed
+            onZoomChanged?(zoomed)
         }
 
         @objc func handleSingleTap() {
@@ -787,18 +837,28 @@ struct ZoomableImageView: UIViewRepresentable {
     }
 }
 
-private final class PhotoSaver: NSObject {
-    private var completion: ((Error?) -> Void)?
-
-    func save(_ image: UIImage, completion: @escaping (Error?) -> Void) {
+private final class PhotoSaveContext {
+    let completion: (Error?) -> Void
+    init(completion: @escaping (Error?) -> Void) {
         self.completion = completion
-        UIImageWriteToSavedPhotosAlbum(image, self, #selector(saveCompleted(_:didFinishSavingWithError:contextInfo:)), nil)
+    }
+}
+
+private final class PhotoSaver: NSObject, ObservableObject {
+    func save(_ image: UIImage, completion: @escaping (Error?) -> Void) {
+        let context = Unmanaged.passRetained(PhotoSaveContext(completion: completion)).toOpaque()
+        UIImageWriteToSavedPhotosAlbum(
+            image,
+            self,
+            #selector(saveCompleted(_:didFinishSavingWithError:contextInfo:)),
+            context
+        )
     }
 
-    @objc private func saveCompleted(_ image: UIImage, didFinishSavingWithError error: Error?, contextInfo: UnsafeRawPointer) {
-        DispatchQueue.main.async { [weak self] in
-            self?.completion?(error)
-            self?.completion = nil
+    @objc private func saveCompleted(_ image: UIImage, didFinishSavingWithError error: Error?, contextInfo: UnsafeMutableRawPointer) {
+        let context = Unmanaged<PhotoSaveContext>.fromOpaque(contextInfo).takeRetainedValue()
+        DispatchQueue.main.async {
+            context.completion(error)
         }
     }
 }

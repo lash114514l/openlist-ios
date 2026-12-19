@@ -81,7 +81,16 @@ enum PathUtils {
         if textExtensions.contains(ext) { return .text }
         if typeHint == OpenListFileKind.text.rawValue { return .text }
         let lowerName = name.lowercased()
-        if lowerName == "dockerfile" || lowerName == "makefile" || lowerName == "readme" || lowerName == "license" {
+        let textDotfiles: Set<String> = [
+            ".gitignore", ".gitattributes", ".env", ".editorconfig", ".dockerignore",
+            ".npmrc", ".eslintrc", ".prettierrc", ".babelrc", ".zshrc", ".bashrc", ".profile"
+        ]
+        if lowerName == "dockerfile"
+            || lowerName == "makefile"
+            || lowerName == "readme"
+            || lowerName == "license"
+            || textDotfiles.contains(lowerName)
+            || lowerName.hasPrefix(".env.") {
             return .text
         }
         return .other
@@ -186,8 +195,14 @@ enum PathUtils {
     }
 
     static func resolveMediaURL(_ raw: String, serverBase: URL) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        // Handle protocol-relative URLs (e.g. //cdn.example.com/file.mp4)
+        if trimmed.hasPrefix("//") {
+            let scheme = serverBase.scheme ?? "https"
+            trimmed = "\(scheme):\(trimmed)"
+        }
 
         let parsed: URL?
         if let direct = URL(string: trimmed) {

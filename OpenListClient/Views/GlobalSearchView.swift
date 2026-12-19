@@ -13,6 +13,7 @@ struct GlobalSearchView: View {
     @State private var results: [SearchResultNode] = []
     @State private var totalCount: Int64 = 0
     @State private var currentPage: Int = 1
+    @State private var searchGeneration: Int = 0
     @State private var isSearching: Bool = false
     @State private var hasSearched: Bool = false
     @State private var errorMessage: String?
@@ -209,6 +210,9 @@ struct GlobalSearchView: View {
                             let selected = scopeFilter == f
                             Button {
                                 scopeFilter = f
+                                if hasSearched && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Task { await runSearch(reset: true) }
+                                }
                             } label: {
                                 Text(f.label)
                                     .font(.caption.weight(selected ? .semibold : .medium))
@@ -296,12 +300,10 @@ struct GlobalSearchView: View {
                     let fav = appState.isFavorite(serverID: server.id, path: fullPath, isFolder: false)
                     Label(fav ? "取消收藏" : "加入收藏", systemImage: fav ? "star.slash" : "star")
                 }
-                if obj.isVideo || obj.isImage {
-                    Button {
-                        Task { await downloadSearchResultOffline(node: node, object: obj) }
-                    } label: {
-                        Label("下载离线缓存", systemImage: "arrow.down.circle")
-                    }
+                Button {
+                    Task { await downloadSearchResultOffline(node: node, object: obj) }
+                } label: {
+                    Label("下载离线缓存", systemImage: "arrow.down.circle")
                 }
                 Button {
                     Task { await copySearchResultLink(node: node, object: obj) }
@@ -359,19 +361,23 @@ struct GlobalSearchView: View {
             return
         }
 
+        searchGeneration += 1
+        let gen = searchGeneration
+        let targetPage = reset ? 1 : currentPage + 1
+
         if reset {
             currentPage = 1
             results = []
             totalCount = 0
             errorMessage = nil
-        } else {
-            currentPage += 1
         }
 
         isSearching = true
         defer {
-            isSearching = false
-            hasSearched = true
+            if gen == searchGeneration {
+                isSearching = false
+                hasSearched = true
+            }
         }
 
         let parentPath = searchCurrentSubtreeOnly ? startParent : PathUtils.normalizePath(server.rootPath)
@@ -389,10 +395,12 @@ struct GlobalSearchView: View {
                 parent: parentPath,
                 keywords: trimmed,
                 scope: apiScope,
-                page: currentPage,
+                page: targetPage,
                 perPage: pageSize,
                 password: folderPassword
             )
+            guard gen == searchGeneration else { return }
+            currentPage = targetPage
             if reset {
                 results = page.content
             } else {
@@ -400,6 +408,7 @@ struct GlobalSearchView: View {
             }
             totalCount = page.total
         } catch {
+            guard gen == searchGeneration else { return }
             let desc = error.localizedDescription
             if desc.lowercased().contains("index") || desc.contains("500") {
                 errorMessage = "\(desc)\n\n提示：请确认 OpenList 后台「设置 → 索引」已启用并完成索引构建。"

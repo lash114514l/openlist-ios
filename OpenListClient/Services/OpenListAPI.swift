@@ -39,23 +39,33 @@ enum OpenListAPIError: LocalizedError {
 final class OpenListAPI {
     private static let staticHashSalt = "https://github.com/alist-org/alist"
 
+    private static let defaultSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 120
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
+    private static let uploadSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 3600
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
     let baseURL: URL
     private let token: String?
     private let session: URLSession
+    private let transferSession: URLSession
 
     init(baseURL: URL, token: String? = nil, session: URLSession? = nil) {
         self.baseURL = baseURL
         let trimmedToken = token?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.token = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
-        if let session {
-            self.session = session
-        } else {
-            let config = URLSessionConfiguration.default
-            config.timeoutIntervalForRequest = 25
-            config.timeoutIntervalForResource = 60
-            config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            self.session = URLSession(configuration: config)
-        }
+        self.session = session ?? Self.defaultSession
+        self.transferSession = session ?? Self.uploadSession
     }
 
     static func staticHash(password: String) -> String {
@@ -242,7 +252,7 @@ final class OpenListAPI {
 
     func downloadData(from url: URL, attachTokenIfSameOrigin: Bool = true) async throws -> Data {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 25
+        request.timeoutInterval = 45
         if attachTokenIfSameOrigin, let token, PathUtils.isSameOrigin(url, baseURL) {
             request.setValue(token, forHTTPHeaderField: "Authorization")
         }
@@ -357,18 +367,11 @@ final class OpenListAPI {
         }
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.upload(for: request, fromFile: fileURL)
+            (data, response) = try await transferSession.upload(for: request, fromFile: fileURL)
         } catch {
             throw OpenListAPIError.network(error)
         }
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let bodyText = String(data: data.prefix(200), encoding: .utf8) ?? ""
-            throw OpenListAPIError.httpStatus(http.statusCode, bodyText)
-        }
-        let env = try JSONDecoder().decode(OpenListEnvelope<EmptyData>.self, from: data)
-        if env.code != 200 {
-            throw OpenListAPIError.serverError(env.code, env.message)
-        }
+        let _: OpenListEnvelope<EmptyData> = try parseEnvelope(data: data, response: response)
     }
 
     func fetchMediaStatus() async throws -> MediaLibraryStatus {
@@ -464,19 +467,42 @@ final class OpenListAPI {
     }
 
     func fetchRangeBytes(from url: URL, maxBytes: Int, attachTokenIfSameOrigin: Bool = true) async throws -> (data: Data, isTruncated: Bool) {
+        let limit = max(1, maxBytes)
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
-        request.setValue("bytes=0-\(max(0, maxBytes - 1))", forHTTPHeaderField: "Range")
+        request.setValue("bytes=0-\(limit - 1)", forHTTPHeaderField: "Range")
         if attachTokenIfSameOrigin, let token, PathUtils.isSameOrigin(url, baseURL) {
             request.setValue(token, forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw OpenListAPIError.httpStatus(http.statusCode, "下载失败")
         }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 200
-        let truncated = (status == 206) || (data.count > maxBytes)
-        return (data.count > maxBytes ? Data(data.prefix(maxBytes)) : data, truncated)
+
+        // Stream and stop immediately at `limit` so servers ignoring `Range` (returning 200 OK)
+        // cannot exhaust RAM on gigantic files.
+        var buffer = Data()
+        buffer.reserveCapacity(min(limit, 65_536))
+        var hitLimit = false
+        for try await byte in bytes {
+            if buffer.count >= limit {
+                hitLimit = true
+                break
+            }
+            buffer.append(byte)
+        }
+
+        var truncated = hitLimit
+        if let http = response as? HTTPURLResponse, http.statusCode == 206 {
+            if let cr = http.value(forHTTPHeaderField: "Content-Range"),
+               let slash = cr.lastIndex(of: "/"),
+               let total = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) {
+                truncated = hitLimit || total > Int64(buffer.count)
+            } else {
+                truncated = true
+            }
+        }
+        return (buffer, truncated)
     }
 
     func fetchArchiveExtensions() async throws -> [String] {
@@ -578,6 +604,10 @@ final class OpenListAPI {
             throw OpenListAPIError.network(error)
         }
 
+        return try parseEnvelope(data: data, response: response)
+    }
+
+    private func parseEnvelope<T: Decodable>(data: Data, response: URLResponse) throws -> OpenListEnvelope<T> {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let bodyText = String(data: data.prefix(200), encoding: .utf8) ?? ""
             if http.statusCode == 401 {

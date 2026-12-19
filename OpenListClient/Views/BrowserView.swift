@@ -610,10 +610,10 @@ struct BrowserView: View {
                         .adaptiveGlassCapsule()
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 10)
-                        .padding(.bottom, isSelectionMode ? 88 : 22)
                     }
                 }
                 .padding(.top, 6)
+                .padding(.bottom, isSelectionMode ? 88 : 22)
             }
             .adaptiveSoftScrollEdge()
         }
@@ -810,7 +810,7 @@ struct BrowserView: View {
                             Text(item.isFolder ? "文件夹" : Formatters.byteCount(item.size))
                             Spacer(minLength: 2)
                             if item.modified > Date.distantPast && appState.gridColumnCount == 2 {
-                                Text(shortDate(item.modified))
+                                Text(Formatters.shortDate(item.modified))
                             }
                         }
                         .font(.caption2.monospacedDigit())
@@ -1034,29 +1034,70 @@ struct BrowserView: View {
 
     private func openAudioInMiniPlayer(_ target: OpenListObject) async {
         guard let baseURL = server.baseURL else { return }
-        let audios = filteredItems.filter(\.isAudio)
-        guard let startIdx = audios.firstIndex(where: { $0.id == target.id }) else { return }
+        let allAudios = filteredItems.filter(\.isAudio)
+        guard let targetIdx = allAudios.firstIndex(where: { $0.id == target.id }) else { return }
+        // Limit upfront resolution window so huge music folders start promptly.
+        let lower = max(0, targetIdx - 20)
+        let upper = min(allAudios.count, targetIdx + 21)
+        let windowAudios = Array(allAudios[lower..<upper])
+        let targetPath = PathUtils.join(directory: path, name: target.name)
         let token = appState.token(for: server)
-        var tracks: [AudioTrackItem] = []
-        for obj in audios {
-            let p = PathUtils.join(directory: path, name: obj.name)
-            if let url = await resolveDirectURLQuietly(item: obj, itemPath: p) {
-                let authToken = PathUtils.isSameOrigin(url, baseURL) ? token : nil
-                tracks.append(AudioTrackItem(
-                    serverID: server.id,
-                    serverName: server.displayName,
-                    path: p,
-                    title: obj.name,
-                    url: url,
-                    sameOriginToken: authToken
-                ))
+        let folderPassword = appState.folderPassword(serverID: server.id, path: path)
+        let serverID = server.id
+        let serverDisplayName = server.displayName
+        let dirPath = path
+
+        isResolvingExternal = true
+        defer { isResolvingExternal = false }
+
+        let semaphore = AsyncSemaphore(value: 5)
+        let resolvedPairs = await withTaskGroup(of: (Int, AudioTrackItem?).self) { group in
+            for (idx, obj) in windowAudios.enumerated() {
+                group.addTask {
+                    await semaphore.withPermit {
+                        let p = PathUtils.join(directory: dirPath, name: obj.name)
+                        var resolvedURL: URL?
+                        if let local = await OfflineManager.shared.localURL(serverID: serverID, path: p) {
+                            resolvedURL = local
+                        } else {
+                            let api = OpenListAPI(baseURL: baseURL, token: token)
+                            if let info = try? await api.getFile(path: p, password: folderPassword),
+                               !info.rawURL.isEmpty,
+                               let resolved = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL) {
+                                resolvedURL = resolved
+                            } else {
+                                resolvedURL = PathUtils.directDownloadURL(base: baseURL, path: p, sign: obj.sign.isEmpty ? nil : obj.sign)
+                            }
+                        }
+                        guard let url = resolvedURL else { return (idx, nil) }
+                        let authToken = (!url.isFileURL && PathUtils.isSameOrigin(url, baseURL)) ? token : nil
+                        let item = AudioTrackItem(
+                            serverID: serverID,
+                            serverName: serverDisplayName,
+                            path: p,
+                            title: obj.name,
+                            url: url,
+                            sameOriginToken: authToken
+                        )
+                        return (idx, item)
+                    }
+                }
             }
+            var list: [(Int, AudioTrackItem?)] = []
+            for await pair in group {
+                list.append(pair)
+            }
+            return list
         }
+
+        let tracks = resolvedPairs
+            .sorted { $0.0 < $1.0 }
+            .compactMap { $0.1 }
         guard !tracks.isEmpty else {
             actionAlertMessage = "无法解析音频播放地址。"
             return
         }
-        let adjustedStart = min(startIdx, tracks.count - 1)
+        let adjustedStart = tracks.firstIndex(where: { $0.path == targetPath }) ?? 0
         AudioPlayerManager.shared.play(queue: tracks, startIndex: adjustedStart)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
@@ -1170,6 +1211,10 @@ struct BrowserView: View {
                         refresh: forceRefresh
                     ) {
                         items = resp.content
+                        serverTotalCount = resp.total
+                        headerMarkdown = resp.header.trimmingCharacters(in: .whitespacesAndNewlines)
+                        readmeMarkdown = resp.readme.trimmingCharacters(in: .whitespacesAndNewlines)
+                        canWrite = resp.write
                         provider = resp.provider
                         return
                     }
@@ -1239,21 +1284,42 @@ struct BrowserView: View {
         let token = appState.token(for: server)
         let pwd = appState.folderPassword(serverID: server.id, path: path)
         var saved = 0
+        var failed = 0
         for item in images {
             let itemPath = PathUtils.join(directory: path, name: item.name)
-            if let img = await ThumbnailLoader.shared.fetchFullImage(
+            guard let img = await ThumbnailLoader.shared.fetchFullImage(
                 serverBase: baseURL,
                 token: token,
                 path: itemPath,
                 folderPassword: pwd,
                 sign: item.sign
-            ) {
-                UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+            ) else {
+                failed += 1
+                continue
+            }
+            let ok = await withCheckedContinuation { continuation in
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest.creationRequestForAsset(from: img)
+                }) { success, _ in
+                    continuation.resume(returning: success)
+                }
+            }
+            if ok {
                 saved += 1
+            } else {
+                failed += 1
             }
         }
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
-        actionAlertMessage = "已提交保存 \(saved) 张图片到系统相册。"
+        if saved > 0 {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } else {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+        }
+        if failed > 0 {
+            actionAlertMessage = "已保存 \(saved) 张图片到系统相册，失败 \(failed) 张。"
+        } else {
+            actionAlertMessage = "已保存 \(saved) 张图片到系统相册。"
+        }
     }
 
     private func resolveDirectURLQuietly(item: OpenListObject, itemPath: String) async -> URL? {
@@ -1359,12 +1425,6 @@ struct BrowserView: View {
             UINotificationFeedbackGenerator().notificationOccurred(.error)
             actionAlertMessage = "上传失败：\(lastError)"
         }
-    }
-
-    private func shortDate(_ date: Date) -> String {
-        let df = DateFormatter()
-        df.dateFormat = "MM-dd"
-        return df.string(from: date)
     }
 }
 

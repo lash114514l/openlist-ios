@@ -12,6 +12,7 @@ struct MediaLibraryView: View {
     @State private var items: [MediaLibraryItem] = []
     @State private var totalCount: Int64 = 0
     @State private var currentPage: Int = 1
+    @State private var loadGeneration: Int = 0
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
     @State private var selectedItem: MediaLibraryItem?
@@ -196,22 +197,29 @@ struct MediaLibraryView: View {
 
     private func loadMedia(reset: Bool) async {
         guard let api = appState.api(for: server) else { return }
+        loadGeneration += 1
+        let gen = loadGeneration
+        let targetPage = reset ? 1 : currentPage + 1
         if reset {
             currentPage = 1
             items = []
             errorMessage = nil
-        } else {
-            currentPage += 1
         }
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if gen == loadGeneration {
+                isLoading = false
+            }
+        }
         do {
             let page = try await api.listMedia(
                 mediaType: mediaType,
-                page: currentPage,
+                page: targetPage,
                 pageSize: 40,
                 keyword: keyword.trimmingCharacters(in: .whitespacesAndNewlines)
             )
+            guard gen == loadGeneration else { return }
+            currentPage = targetPage
             if reset {
                 items = page.content
             } else {
@@ -219,6 +227,7 @@ struct MediaLibraryView: View {
             }
             totalCount = page.total
         } catch {
+            guard gen == loadGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }

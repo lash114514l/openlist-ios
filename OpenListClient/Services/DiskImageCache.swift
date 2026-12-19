@@ -23,6 +23,11 @@ final class DiskImageCache {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    func memoryImage(forKey key: String) -> UIImage? {
+        let hashed = keyHash(key)
+        return memory.object(forKey: hashed as NSString)
+    }
+
     func image(forKey key: String) -> UIImage? {
         let hashed = keyHash(key)
         if let cached = memory.object(forKey: hashed as NSString) {

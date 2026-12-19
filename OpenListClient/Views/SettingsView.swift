@@ -11,7 +11,7 @@ struct SettingsView: View {
     @State private var offlineSizeBytes: Int64 = 0
     @State private var serverLatencies: [UUID: Int?] = [:]
     @State private var isProbingServers: Bool = false
-    @State private var showCacheClearedAlert: Bool = false
+    @State private var cacheAlertTitle: String?
     @State private var showHistoryClearedAlert: Bool = false
 
     private var appVersion: String {
@@ -76,8 +76,9 @@ struct SettingsView: View {
                     }
                 }
                 .onDelete { offsets in
-                    for idx in offsets {
-                        appState.deleteServer(appState.servers[idx])
+                    let targets = offsets.map { appState.servers[$0] }
+                    for server in targets {
+                        appState.deleteServer(server)
                     }
                 }
 
@@ -156,8 +157,11 @@ struct SettingsView: View {
                         await ThumbnailLoader.shared.resetFailures()
                         appState.bumpThumbRefreshVersion()
                         try? await Task.sleep(nanoseconds: 250_000_000)
-                        cacheSizeBytes = DiskImageCache.shared.diskUsageBytes()
-                        showCacheClearedAlert = true
+                        let bytes = await Task.detached(priority: .utility) {
+                            DiskImageCache.shared.diskUsageBytes()
+                        }.value
+                        cacheSizeBytes = bytes
+                        cacheAlertTitle = "已清除封面缓存"
                     }
                 }
             } header: {
@@ -186,7 +190,7 @@ struct SettingsView: View {
                 Button("清除文档预览缓存", role: .destructive) {
                     PreviewFileCache.shared.clearAll()
                     previewCacheSizeBytes = 0
-                    showCacheClearedAlert = true
+                    cacheAlertTitle = "已清除文档预览缓存"
                 }
                 .disabled(previewCacheSizeBytes == 0)
             } header: {
@@ -249,9 +253,10 @@ struct SettingsView: View {
         }
         .navigationTitle("设置")
         .onAppear {
-            cacheSizeBytes = DiskImageCache.shared.diskUsageBytes()
-            previewCacheSizeBytes = PreviewFileCache.shared.diskUsageBytes()
             offlineSizeBytes = OfflineManager.shared.totalDiskBytes()
+            Task {
+                await refreshDiskUsage()
+            }
         }
         .sheet(isPresented: $showAddServer) {
             NavigationStack {
@@ -263,33 +268,50 @@ struct SettingsView: View {
                 ServerSetupView(editingServer: server, isInitialSetup: false)
             }
         }
-        .alert("已清除封面缓存", isPresented: $showCacheClearedAlert) {
-            Button("确定", role: .cancel) {}
+        .alert(cacheAlertTitle ?? "已清除缓存", isPresented: Binding(
+            get: { cacheAlertTitle != nil },
+            set: { if !$0 { cacheAlertTitle = nil } }
+        )) {
+            Button("确定", role: .cancel) { cacheAlertTitle = nil }
         }
         .alert("已清空最近记录", isPresented: $showHistoryClearedAlert) {
             Button("确定", role: .cancel) {}
         }
     }
 
+    private func refreshDiskUsage() async {
+        let (thumbs, previews) = await Task.detached(priority: .utility) {
+            (DiskImageCache.shared.diskUsageBytes(), PreviewFileCache.shared.diskUsageBytes())
+        }.value
+        cacheSizeBytes = thumbs
+        previewCacheSizeBytes = previews
+        offlineSizeBytes = OfflineManager.shared.totalDiskBytes()
+    }
+
     private func probeAllServers() async {
         isProbingServers = true
         defer { isProbingServers = false }
-        for server in appState.servers {
-            guard let base = server.baseURL,
-                  let pingURL = PathUtils.apiURL(base: base, endpoint: "/ping") else {
-                serverLatencies[server.id] = .some(nil)
-                continue
+        let servers = appState.servers
+        await withTaskGroup(of: (UUID, Int?).self) { group in
+            for server in servers {
+                group.addTask {
+                    guard let base = server.baseURL,
+                          let pingURL = PathUtils.apiURL(base: base, endpoint: "/ping") else {
+                        return (server.id, nil)
+                    }
+                    let start = Date()
+                    var req = URLRequest(url: pingURL)
+                    req.timeoutInterval = 8
+                    if let (_, resp) = try? await URLSession.shared.data(for: req),
+                       let http = resp as? HTTPURLResponse,
+                       (200...299).contains(http.statusCode) {
+                        return (server.id, Int(Date().timeIntervalSince(start) * 1000))
+                    }
+                    return (server.id, nil)
+                }
             }
-            let start = Date()
-            var req = URLRequest(url: pingURL)
-            req.timeoutInterval = 8
-            if let (_, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse,
-               (200...299).contains(http.statusCode) {
-                let ms = Int(Date().timeIntervalSince(start) * 1000)
-                serverLatencies[server.id] = .some(ms)
-            } else {
-                serverLatencies[server.id] = .some(nil)
+            for await (id, latency) in group {
+                serverLatencies[id] = .some(latency)
             }
         }
     }

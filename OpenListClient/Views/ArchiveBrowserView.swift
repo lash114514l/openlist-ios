@@ -21,6 +21,8 @@ struct ArchiveBrowserView: View {
     @State private var rootNodes: [ArchiveContentNode] = []
     @State private var entries: [OpenListObject] = []
     @State private var isLoading: Bool = true
+    @State private var isLoadingInnerList: Bool = false
+    @State private var innerListGeneration: Int = 0
     @State private var errorMessage: String?
 
     @State private var previewPresentation: GenericFilePreviewPresentation?
@@ -91,7 +93,13 @@ struct ArchiveBrowserView: View {
                         }
 
                         Section("压缩包内容（\(entries.count) 项）") {
-                            if entries.isEmpty {
+                            if isLoadingInnerList {
+                                HStack {
+                                    Spacer()
+                                    ProgressView()
+                                    Spacer()
+                                }
+                            } else if entries.isEmpty {
                                 Text("当前目录为空")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
@@ -248,6 +256,9 @@ struct ArchiveBrowserView: View {
     }
 
     private func loadCurrentInnerFolder() {
+        innerListGeneration += 1
+        let gen = innerListGeneration
+        isLoadingInnerList = false
         let normalized = PathUtils.normalizePath(currentInnerPath)
         if normalized == "/" {
             entries = sortArchiveObjects(rootNodes.map(\.object))
@@ -258,20 +269,27 @@ struct ArchiveBrowserView: View {
         for seg in segments {
             guard let found = cursor.first(where: { $0.object.isFolder && $0.object.name == seg }) else {
                 entries = []
-                Task { await fetchInnerListViaAPI(innerPath: normalized) }
+                Task { await fetchInnerListViaAPI(innerPath: normalized, generation: gen) }
                 return
             }
             cursor = found.children
         }
         if cursor.isEmpty {
-            Task { await fetchInnerListViaAPI(innerPath: normalized) }
+            entries = []
+            Task { await fetchInnerListViaAPI(innerPath: normalized, generation: gen) }
         } else {
             entries = sortArchiveObjects(cursor.map(\.object))
         }
     }
 
-    private func fetchInnerListViaAPI(innerPath: String) async {
+    private func fetchInnerListViaAPI(innerPath: String, generation: Int) async {
         guard let api = appState.api(for: server) else { return }
+        isLoadingInnerList = true
+        defer {
+            if generation == innerListGeneration {
+                isLoadingInnerList = false
+            }
+        }
         let folderPwd = appState.folderPassword(serverID: server.id, path: PathUtils.parentDirectory(of: archivePath))
         do {
             let res = try await api.fetchArchiveList(
@@ -280,10 +298,13 @@ struct ArchiveBrowserView: View {
                 folderPassword: folderPwd,
                 archivePassword: archivePassword
             )
+            guard generation == innerListGeneration, PathUtils.normalizePath(currentInnerPath) == innerPath else { return }
             entries = sortArchiveObjects(res.content)
         } catch OpenListAPIError.archivePasswordRequired {
+            guard generation == innerListGeneration else { return }
             showPasswordSheet = true
         } catch {
+            guard generation == innerListGeneration else { return }
             toastMessage = "读取子目录失败：\(error.localizedDescription)"
         }
     }
@@ -496,13 +517,20 @@ private struct ComicPageLoaderView: View {
             guard image == nil, let api = appState.api(for: server) else { return }
             do {
                 let data = try await api.downloadData(from: url)
-                if let ui = UIImage(data: data) {
-                    image = ui
+                guard !Task.isCancelled else { return }
+                let decoded = await Task.detached(priority: .utility) {
+                    ThumbnailLoader.downsample(data: data, maxPixelSize: 2200)
+                }.value
+                guard !Task.isCancelled else { return }
+                if let decoded {
+                    image = decoded
                 } else {
                     failed = true
                 }
             } catch {
-                failed = true
+                if !Task.isCancelled {
+                    failed = true
+                }
             }
         }
     }

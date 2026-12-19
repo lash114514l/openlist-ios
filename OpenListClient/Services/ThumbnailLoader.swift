@@ -39,6 +39,26 @@ actor InFlightThumbnailRegistry {
     }
 }
 
+actor InFlightFullImageRegistry {
+    private var tasks: [String: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>] = [:]
+
+    func getOrCreate(
+        key: String,
+        work: @escaping () async -> (image: UIImage, exif: PhotoEXIFInfo)?
+    ) async -> (image: UIImage, exif: PhotoEXIFInfo)? {
+        if let existing = tasks[key] {
+            return await existing.value
+        }
+        let task = Task {
+            await work()
+        }
+        tasks[key] = task
+        let result = await task.value
+        tasks.removeValue(forKey: key)
+        return result
+    }
+}
+
 struct StoryboardFrame: Identifiable {
     let id = UUID()
     let timestamp: Double
@@ -51,6 +71,7 @@ final class ThumbnailLoader {
     private let cache = DiskImageCache.shared
     private let failureTracker = ThumbnailFailureTracker()
     private let inFlightRegistry = InFlightThumbnailRegistry()
+    private let inFlightFullImageRegistry = InFlightFullImageRegistry()
     private let imageDownloadSemaphore = AsyncSemaphore(value: 6)
     private let videoExtractSemaphore = AsyncSemaphore(value: 2)
     private let session: URLSession
@@ -70,6 +91,10 @@ final class ThumbnailLoader {
     static func cacheKey(serverID: UUID, path: String, object: OpenListObject) -> String {
         let stamp = Int(object.modified.timeIntervalSince1970)
         return "\(serverID.uuidString)|\(path)|\(object.size)|\(stamp)|\(object.thumb)"
+    }
+
+    func memoryCachedImage(serverID: UUID, path: String, object: OpenListObject) -> UIImage? {
+        cache.memoryImage(forKey: Self.cacheKey(serverID: serverID, path: path, object: object))
     }
 
     func cachedImage(serverID: UUID, path: String, object: OpenListObject) -> UIImage? {
@@ -228,35 +253,39 @@ final class ThumbnailLoader {
         folderPassword: String,
         sign: String
     ) async -> (image: UIImage, exif: PhotoEXIFInfo)? {
-        guard let url = await resolveStreamURL(
-            serverBase: serverBase,
-            token: token,
-            path: path,
-            folderPassword: folderPassword,
-            sign: sign
-        ) else {
-            return nil
-        }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 45
-        if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
-            request.setValue(token, forHTTPHeaderField: "Authorization")
-        }
-        do {
-            let (data, response) = try await session.data(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+        let dedupKey = "\(serverBase.absoluteString)|\(path)|\(sign)"
+        return await inFlightFullImageRegistry.getOrCreate(key: dedupKey) { [weak self] in
+            guard let self else { return nil }
+            guard let url = await self.resolveStreamURL(
+                serverBase: serverBase,
+                token: token,
+                path: path,
+                folderPassword: folderPassword,
+                sign: sign
+            ) else {
                 return nil
             }
-            let exif = ImageMetadataParser.parse(data: data)
-            if Self.isAnimatedGIF(data: data), let animated = Self.decodeAnimatedGIF(data: data) {
-                return (animated, exif)
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 45
+            if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
+                request.setValue(token, forHTTPHeaderField: "Authorization")
             }
-            guard let img = Self.downsample(data: data, maxPixelSize: 3200) ?? UIImage(data: data) else {
+            do {
+                let (data, response) = try await self.session.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    return nil
+                }
+                let exif = ImageMetadataParser.parse(data: data)
+                if Self.isAnimatedGIF(data: data), let animated = Self.decodeAnimatedGIF(data: data) {
+                    return (animated, exif)
+                }
+                guard let img = Self.downsample(data: data, maxPixelSize: 3200) ?? UIImage(data: data) else {
+                    return nil
+                }
+                return (img, exif)
+            } catch {
                 return nil
             }
-            return (img, exif)
-        } catch {
-            return nil
         }
     }
 
@@ -421,7 +450,7 @@ final class ThumbnailLoader {
         return UIImage.animatedImage(with: frames, duration: max(totalDuration, 0.2))
     }
 
-    private static func downsample(data: Data, maxPixelSize: CGFloat) -> UIImage? {
+    static func downsample(data: Data, maxPixelSize: CGFloat) -> UIImage? {
         let cfData = data as CFData
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(cfData, sourceOptions) else {

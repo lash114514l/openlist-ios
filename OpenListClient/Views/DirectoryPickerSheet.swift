@@ -12,6 +12,7 @@ struct DirectoryPickerSheet: View {
     @State private var currentPath: String
     @State private var subdirs: [String] = []
     @State private var isLoading: Bool = false
+    @State private var loadGeneration: Int = 0
     @State private var errorMessage: String?
 
     init(server: ServerConfig, initialPath: String, title: String = "选择目标目录", onSelect: @escaping (String) -> Void) {
@@ -96,15 +97,25 @@ struct DirectoryPickerSheet: View {
 
     private func loadDirs() async {
         guard let api = appState.api(for: server) else { return }
+        loadGeneration += 1
+        let gen = loadGeneration
+        let targetPath = currentPath
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if gen == loadGeneration {
+                isLoading = false
+            }
+        }
         do {
-            subdirs = try await api.listSubdirectories(
-                path: currentPath,
-                password: appState.folderPassword(serverID: server.id, path: currentPath)
+            let result = try await api.listSubdirectories(
+                path: targetPath,
+                password: appState.folderPassword(serverID: server.id, path: targetPath)
             )
+            guard gen == loadGeneration else { return }
+            subdirs = result
         } catch {
+            guard gen == loadGeneration else { return }
             errorMessage = error.localizedDescription
             subdirs = []
         }

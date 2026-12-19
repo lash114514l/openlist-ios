@@ -160,6 +160,9 @@ final class AppState: ObservableObject {
             KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
             KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
         } else {
+            if config.authMode == .token {
+                KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
+            }
             if let token {
                 let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
@@ -168,7 +171,7 @@ final class AppState: ObservableObject {
                     KeychainStore.set(trimmed, for: KeychainStore.tokenKey(serverID: config.id))
                 }
             }
-            if let password {
+            if let password, config.authMode == .password {
                 if password.isEmpty {
                     KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
                 } else {
@@ -189,6 +192,8 @@ final class AppState: ObservableObject {
         servers.removeAll { $0.id == config.id }
         KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
         KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
+        let prefix = "\(config.id.uuidString)|"
+        folderPasswords = folderPasswords.filter { !$0.key.hasPrefix(prefix) }
         if activeServerID == config.id {
             activeServerID = servers.first?.id
         }

@@ -182,6 +182,10 @@ private struct SandboxedWebView: UIViewRepresentable {
     let baseURL: URL?
     let allowJavaScript: Bool
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         let prefs = WKWebpagePreferences()
@@ -196,6 +200,15 @@ private struct SandboxedWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        if context.coordinator.lastContent == content
+            && context.coordinator.lastIsSVG == isSVG
+            && context.coordinator.lastBaseURL == baseURL {
+            return
+        }
+        context.coordinator.lastContent = content
+        context.coordinator.lastIsSVG = isSVG
+        context.coordinator.lastBaseURL = baseURL
+
         let html: String
         if isSVG {
             html = """
@@ -211,5 +224,11 @@ private struct SandboxedWebView: UIViewRepresentable {
             html = content
         }
         webView.loadHTMLString(html, baseURL: baseURL)
+    }
+
+    final class Coordinator {
+        var lastContent: String?
+        var lastIsSVG: Bool?
+        var lastBaseURL: URL?
     }
 }

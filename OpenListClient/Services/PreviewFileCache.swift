@@ -86,6 +86,44 @@ final class PreviewFileCache {
     }
 }
 
+/// Thread-safe throttle for high-frequency URLSessionDownloadDelegate progress callbacks.
+final class ProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timestamps: [Int: CFTimeInterval] = [:]
+    private let minInterval: CFTimeInterval
+
+    init(minInterval: CFTimeInterval = 0.12) {
+        self.minInterval = minInterval
+    }
+
+    func shouldEmit(taskID: Int, force: Bool = false) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        if force {
+            timestamps.removeValue(forKey: taskID)
+            return true
+        }
+        if let last = timestamps[taskID], now - last < minInterval {
+            return false
+        }
+        timestamps[taskID] = now
+        return true
+    }
+
+    func clear(taskID: Int) {
+        lock.lock()
+        timestamps.removeValue(forKey: taskID)
+        lock.unlock()
+    }
+
+    func clearAll() {
+        lock.lock()
+        timestamps.removeAll()
+        lock.unlock()
+    }
+}
+
 /// Download helper with live progress for document/PDF/QuickLook previews.
 @MainActor
 final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
@@ -99,6 +137,7 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
     private var cacheKey: String = ""
     private var originalFilename: String = ""
     private var completion: ((Result<URL, Error>) -> Void)?
+    private let progressThrottle = ProgressThrottle(minInterval: 0.12)
 
     func fetch(
         key: String,
@@ -138,6 +177,7 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
     func cancel() {
         task?.cancel()
         task = nil
+        progressThrottle.clearAll()
         session?.invalidateAndCancel()
         session = nil
         isDownloading = false
@@ -151,8 +191,10 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        let force = totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite
+        guard progressThrottle.shouldEmit(taskID: downloadTask.taskIdentifier, force: force) else { return }
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.task === downloadTask else { return }
             self.bytesWritten = totalBytesWritten
             if totalBytesExpectedToWrite > 0 {
                 self.totalBytes = totalBytesExpectedToWrite
@@ -166,39 +208,68 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ol_prev_\(UUID().uuidString)")
-        do {
-            try FileManager.default.copyItem(at: location, to: tmp)
-        } catch {
+        progressThrottle.clear(taskID: downloadTask.taskIdentifier)
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let err = OpenListAPIError.httpStatus(http.statusCode, "下载失败")
             Task { @MainActor [weak self] in
-                self?.finish(.failure(error))
+                guard let self, self.task === downloadTask else { return }
+                self.finish(.failure(err))
             }
             return
         }
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ol_prev_\(UUID().uuidString)")
+        do {
+            try FileManager.default.moveItem(at: location, to: tmp)
+        } catch {
+            do {
+                try FileManager.default.copyItem(at: location, to: tmp)
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, self.task === downloadTask else { return }
+                    self.finish(.failure(error))
+                }
+                return
+            }
+        }
+
         Task { @MainActor [weak self] in
-            guard let self else {
+            guard let self, self.task === downloadTask else {
                 try? FileManager.default.removeItem(at: tmp)
                 return
             }
-            do {
-                let stored = try PreviewFileCache.shared.storeDownloadedTempFile(
-                    tmp,
-                    key: self.cacheKey,
-                    originalFilename: self.originalFilename
-                )
-                self.finish(.success(stored))
-            } catch {
-                try? FileManager.default.removeItem(at: tmp)
-                self.finish(.failure(error))
+            let key = self.cacheKey
+            let filename = self.originalFilename
+            let storeResult = await Task.detached(priority: .utility) { () -> Result<URL, Error> in
+                do {
+                    let stored = try PreviewFileCache.shared.storeDownloadedTempFile(
+                        tmp,
+                        key: key,
+                        originalFilename: filename
+                    )
+                    return .success(stored)
+                } catch {
+                    try? FileManager.default.removeItem(at: tmp)
+                    return .failure(error)
+                }
+            }.value
+            guard self.task === downloadTask else {
+                if case .success(let stored) = storeResult {
+                    try? FileManager.default.removeItem(at: stored)
+                }
+                return
             }
+            self.finish(storeResult)
         }
     }
 
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        progressThrottle.clear(taskID: task.taskIdentifier)
         guard let error else { return }
         if (error as NSError).code == NSURLErrorCancelled { return }
         Task { @MainActor [weak self] in
-            self?.finish(.failure(error))
+            guard let self, self.task === task else { return }
+            self.finish(.failure(error))
         }
     }
 

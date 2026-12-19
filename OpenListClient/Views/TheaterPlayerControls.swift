@@ -109,6 +109,10 @@ enum OrientationHelper {
     @MainActor
     static func request(landscape: Bool, allowAutoRotateAfter: Bool = false) {
         unlockTask?.cancel()
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            unlockAll()
+            return
+        }
         let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
         AppDelegate.orientationLock = mask
 
@@ -127,7 +131,7 @@ enum OrientationHelper {
 
         if allowAutoRotateAfter {
             unlockTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 700_000_000)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard !Task.isCancelled else { return }
                 unlockAll()
             }
@@ -201,6 +205,7 @@ struct TheaterPlayerStage: View {
     @State private var sliderTime: Double = 0
 
     // Long press 2x tracking
+    @GestureState private var isLongPressActive: Bool = false
     @State private var isSpeedBoosting: Bool = false
     @State private var rateBeforeBoost: Float = 1.0
 
@@ -231,30 +236,30 @@ struct TheaterPlayerStage: View {
                         .contentShape(Rectangle())
                         .gesture(
                             SpatialTapGesture(count: 2)
+                                .exclusively(before: SpatialTapGesture(count: 1))
                                 .onEnded { value in
-                                    guard !isLocked else {
-                                        revealControlsTemporarily()
-                                        return
-                                    }
-                                    let relX = value.location.x / max(1, geo.size.width)
-                                    if relX < 0.35 {
-                                        skip(by: -10)
-                                    } else if relX > 0.65 {
-                                        skip(by: 10)
-                                    } else {
-                                        onTogglePlay()
-                                        revealControlsTemporarily()
-                                    }
-                                }
-                        )
-                        .simultaneousGesture(
-                            SpatialTapGesture(count: 1)
-                                .onEnded { _ in
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        showControls.toggle()
-                                    }
-                                    if showControls {
-                                        scheduleAutoHide()
+                                    switch value {
+                                    case .first(let doubleTap):
+                                        guard !isLocked else {
+                                            revealControlsTemporarily()
+                                            return
+                                        }
+                                        let relX = doubleTap.location.x / max(1, geo.size.width)
+                                        if relX < 0.35 {
+                                            skip(by: -10)
+                                        } else if relX > 0.65 {
+                                            skip(by: 10)
+                                        } else {
+                                            onTogglePlay()
+                                            revealControlsTemporarily()
+                                        }
+                                    case .second:
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            showControls.toggle()
+                                        }
+                                        if showControls {
+                                            scheduleAutoHide()
+                                        }
                                     }
                                 }
                         )
@@ -270,19 +275,28 @@ struct TheaterPlayerStage: View {
                         )
                         .simultaneousGesture(
                             LongPressGesture(minimumDuration: 0.35)
-                                .onEnded { _ in
-                                    guard !isLocked, isPlaying else { return }
-                                    beginSpeedBoost()
-                                }
-                        )
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 0)
-                                .onEnded { _ in
-                                    if isSpeedBoosting {
-                                        endSpeedBoost()
+                                .sequenced(before: DragGesture(minimumDistance: 0))
+                                .updating($isLongPressActive) { value, state, _ in
+                                    switch value {
+                                    case .second(true, _):
+                                        state = true
+                                    default:
+                                        state = false
                                     }
                                 }
+                                .onEnded { _ in
+                                    endSpeedBoost()
+                                }
                         )
+                }
+            }
+            .onChange(of: isLongPressActive) { active in
+                if active {
+                    if !isLocked && isPlaying {
+                        beginSpeedBoost()
+                    }
+                } else {
+                    endSpeedBoost()
                 }
             }
             .ignoresSafeArea(edges: isFullscreen ? .all : [])
@@ -526,7 +540,10 @@ struct TheaterPlayerStage: View {
                     }
                     Slider(
                         value: Binding(
-                            get: { isDraggingSlider ? sliderTime : min(currentTime, max(duration, 1)) },
+                            get: {
+                                guard duration > 0 else { return 0 }
+                                return isDraggingSlider ? sliderTime : min(currentTime, duration)
+                            },
                             set: { newValue in
                                 sliderTime = newValue
                                 isDraggingSlider = true
@@ -542,6 +559,7 @@ struct TheaterPlayerStage: View {
                             }
                         }
                     )
+                    .disabled(duration <= 0)
                     .tint(.cyan)
                 }
                 .frame(height: 26)
@@ -676,8 +694,8 @@ struct TheaterPlayerStage: View {
         }
         dragMode = .undecided
         lastSeekTarget = nil
-        if hud != nil {
-            showHUD(hud!, autoDismiss: true)
+        if let hud {
+            showHUD(hud, autoDismiss: true)
         }
     }
 
@@ -689,6 +707,7 @@ struct TheaterPlayerStage: View {
     }
 
     private func beginSpeedBoost() {
+        guard !isSpeedBoosting else { return }
         isSpeedBoosting = true
         rateBeforeBoost = playbackRate
         onChangeRate(2.0)

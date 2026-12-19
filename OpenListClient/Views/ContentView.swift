@@ -8,26 +8,23 @@ struct ContentView: View {
     @State private var selectedTab: Int = 0
 
     var body: some View {
-        ZStack {
-            Group {
-                if let server = appState.activeServer {
-                    mainTabView(server: server)
-                } else {
-                    NavigationStack {
-                        ServerSetupView(editingServer: nil, isInitialSetup: true)
-                    }
+        Group {
+            if let server = appState.activeServer {
+                mainTabView(server: server)
+            } else {
+                NavigationStack {
+                    ServerSetupView(editingServer: nil, isInitialSetup: true)
                 }
             }
-
-            if lockManager.isLocked {
-                AppLockOverlayView(lockManager: lockManager)
-                    .transition(.opacity)
-                    .zIndex(999)
-            }
+        }
+        .onAppear {
+            lockManager.syncLockWindow()
         }
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .background {
                 lockManager.lockIfNeeded()
+            } else if newPhase == .active {
+                lockManager.syncLockWindow()
             }
         }
         .sheet(isPresented: $audioManager.showExpandedSheet) {

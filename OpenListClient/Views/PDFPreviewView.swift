@@ -12,6 +12,7 @@ struct PDFPreviewView: View {
     let localFileURL: URL?
 
     @StateObject private var downloader = PreviewDownloader()
+    @StateObject private var pdfViewHolder = PDFViewHolder()
     @State private var localURL: URL?
     @State private var pdfDocument: PDFDocument?
     @State private var errorMessage: String?
@@ -49,6 +50,7 @@ struct PDFPreviewView: View {
                 if let doc = pdfDocument {
                     VStack(spacing: 0) {
                         PDFKitContainerView(
+                            pdfView: pdfViewHolder.pdfView,
                             document: doc,
                             singlePageMode: singlePageMode,
                             activeSelection: currentSelection,
@@ -57,7 +59,7 @@ struct PDFPreviewView: View {
                         .ignoresSafeArea(edges: .bottom)
 
                         if showThumbnails {
-                            PDFThumbnailStripView(document: doc, currentPageIndex: $currentPageIndex)
+                            PDFThumbnailStripView(targetPDFView: pdfViewHolder.pdfView)
                                 .frame(height: 62)
                                 .background(.ultraThinMaterial)
                         }
@@ -295,7 +297,17 @@ struct PDFPreviewView: View {
     }
 }
 
+private final class PDFViewHolder: ObservableObject {
+    let pdfView: PDFView = {
+        let view = PDFView()
+        view.autoScales = true
+        view.backgroundColor = .clear
+        return view
+    }()
+}
+
 private struct PDFKitContainerView: UIViewRepresentable {
+    let pdfView: PDFView
     let document: PDFDocument
     let singlePageMode: Bool
     let activeSelection: PDFSelection?
@@ -306,25 +318,24 @@ private struct PDFKitContainerView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> PDFView {
-        let view = PDFView()
-        view.autoScales = true
-        view.displayDirection = singlePageMode ? .horizontal : .vertical
-        view.displayMode = singlePageMode ? .singlePage : .singlePageContinuous
-        view.usePageViewController(singlePageMode)
-        view.backgroundColor = .clear
-        view.document = document
+        pdfView.displayDirection = singlePageMode ? .horizontal : .vertical
+        pdfView.displayMode = singlePageMode ? .singlePage : .singlePageContinuous
+        pdfView.usePageViewController(singlePageMode)
+        pdfView.document = document
         NotificationCenter.default.addObserver(
             context.coordinator,
             selector: #selector(Coordinator.pageChanged(_:)),
             name: .PDFViewPageChanged,
-            object: view
+            object: pdfView
         )
-        return view
+        return pdfView
     }
 
     func updateUIView(_ view: PDFView, context: Context) {
         if view.document !== document {
             view.document = document
+            context.coordinator.lastAppliedSelection = nil
+            context.coordinator.lastReportedPageIndex = 0
         }
         let targetMode: PDFDisplayMode = singlePageMode ? .singlePage : .singlePageContinuous
         if view.displayMode != targetMode {
@@ -332,19 +343,27 @@ private struct PDFKitContainerView: UIViewRepresentable {
             view.displayDirection = singlePageMode ? .horizontal : .vertical
             view.usePageViewController(singlePageMode)
         }
-        if let activeSelection {
-            view.setCurrentSelection(activeSelection, animate: true)
-            view.go(to: activeSelection)
-        }
-        if let page = view.document?.page(at: currentPageIndex), view.currentPage !== page, activeSelection == nil {
-            if abs((view.document?.index(for: view.currentPage ?? page) ?? currentPageIndex) - currentPageIndex) > 0 {
-                view.go(to: page)
+        if context.coordinator.lastAppliedSelection !== activeSelection {
+            context.coordinator.lastAppliedSelection = activeSelection
+            if let activeSelection {
+                view.setCurrentSelection(activeSelection, animate: true)
+                view.go(to: activeSelection)
+            } else {
+                view.clearSelection()
             }
+        } else if activeSelection == nil,
+                  context.coordinator.lastReportedPageIndex != currentPageIndex,
+                  let page = view.document?.page(at: currentPageIndex),
+                  view.currentPage !== page {
+            context.coordinator.lastReportedPageIndex = currentPageIndex
+            view.go(to: page)
         }
     }
 
     final class Coordinator: NSObject {
         var parent: PDFKitContainerView
+        var lastAppliedSelection: PDFSelection?
+        var lastReportedPageIndex: Int = 0
 
         init(_ parent: PDFKitContainerView) {
             self.parent = parent
@@ -355,6 +374,7 @@ private struct PDFKitContainerView: UIViewRepresentable {
                   let page = pdfView.currentPage,
                   let idx = pdfView.document?.index(for: page) else { return }
             DispatchQueue.main.async {
+                self.lastReportedPageIndex = idx
                 if self.parent.currentPageIndex != idx {
                     self.parent.currentPageIndex = idx
                 }
@@ -368,26 +388,20 @@ private struct PDFKitContainerView: UIViewRepresentable {
 }
 
 private struct PDFThumbnailStripView: UIViewRepresentable {
-    let document: PDFDocument
-    @Binding var currentPageIndex: Int
+    let targetPDFView: PDFView
 
     func makeUIView(context: Context) -> PDFThumbnailView {
         let thumb = PDFThumbnailView()
         thumb.layoutMode = .horizontal
         thumb.thumbnailSize = CGSize(width: 36, height: 48)
         thumb.backgroundColor = .clear
-        let dummy = PDFView()
-        dummy.document = document
-        thumb.pdfView = dummy
+        thumb.pdfView = targetPDFView
         return thumb
     }
 
     func updateUIView(_ uiView: PDFThumbnailView, context: Context) {
-        if uiView.pdfView?.document !== document {
-            uiView.pdfView?.document = document
-        }
-        if let page = document.page(at: currentPageIndex), uiView.pdfView?.currentPage !== page {
-            uiView.pdfView?.go(to: page)
+        if uiView.pdfView !== targetPDFView {
+            uiView.pdfView = targetPDFView
         }
     }
 }

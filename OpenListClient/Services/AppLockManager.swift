@@ -1,6 +1,7 @@
 import Foundation
 import LocalAuthentication
 import SwiftUI
+import UIKit
 
 @MainActor
 final class AppLockManager: ObservableObject {
@@ -14,8 +15,15 @@ final class AppLockManager: ObservableObject {
             }
         }
     }
-    @Published var isLocked: Bool = false
+    @Published var isLocked: Bool = false {
+        didSet {
+            syncLockWindow()
+        }
+    }
     @Published var authError: String?
+
+    private var lockWindow: UIWindow?
+    private var isAuthenticating: Bool = false
 
     private init() {
         let enabled = UserDefaults.standard.bool(forKey: "openlist.appLockEnabled")
@@ -27,6 +35,36 @@ final class AppLockManager: ObservableObject {
         if isEnabled {
             isLocked = true
             authError = nil
+            syncLockWindow()
+        }
+    }
+
+    /// Presents the lock overlay in a dedicated top-level UIWindow so it always covers
+    /// SwiftUI sheets and fullScreenCovers (video player, image gallery, PDF viewer, etc.).
+    func syncLockWindow() {
+        if isLocked {
+            if let existing = lockWindow {
+                existing.isHidden = false
+                existing.makeKeyAndVisible()
+                return
+            }
+            guard let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive })
+                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+                return
+            }
+            let window = UIWindow(windowScene: scene)
+            window.windowLevel = .alert + 1
+            let host = UIHostingController(rootView: AppLockOverlayView(lockManager: self))
+            host.view.backgroundColor = .clear
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            lockWindow = window
+        } else if let existing = lockWindow {
+            existing.isHidden = true
+            existing.rootViewController = nil
+            lockWindow = nil
         }
     }
 
@@ -35,6 +73,9 @@ final class AppLockManager: ObservableObject {
             isLocked = false
             return
         }
+        guard !isAuthenticating else { return }
+        isAuthenticating = true
+
         let context = LAContext()
         var error: NSError?
         let policy: LAPolicy = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error)
@@ -42,6 +83,7 @@ final class AppLockManager: ObservableObject {
             : .deviceOwnerAuthenticationWithBiometrics
 
         guard context.canEvaluatePolicy(policy, error: &error) else {
+            isAuthenticating = false
             authError = error?.localizedDescription ?? "此设备未设置锁屏密码或生物识别。"
             isLocked = false
             return
@@ -49,12 +91,14 @@ final class AppLockManager: ObservableObject {
 
         context.evaluatePolicy(policy, localizedReason: "解锁 OpenList 客户端以访问您的媒体库") { success, evalError in
             Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAuthenticating = false
                 if success {
-                    self?.isLocked = false
-                    self?.authError = nil
+                    self.isLocked = false
+                    self.authError = nil
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 } else {
-                    self?.authError = evalError?.localizedDescription
+                    self.authError = evalError?.localizedDescription
                 }
             }
         }

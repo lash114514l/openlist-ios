@@ -92,7 +92,7 @@ struct FileThumbnailView: View {
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .onAppear {
             if image == nil {
-                image = ThumbnailLoader.shared.cachedImage(serverID: server.id, path: path, object: object)
+                image = ThumbnailLoader.shared.memoryCachedImage(serverID: server.id, path: path, object: object)
             }
         }
         .task(id: taskKey) {
@@ -321,18 +321,32 @@ struct FileThumbnailView: View {
         // Render cached PDF page 1 preview instantly if available locally
         if object.isPDF {
             let cacheKey = "\(server.id.uuidString)|\(path)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
-            if let local = OfflineManager.shared.localURL(serverID: server.id, path: path)
-                ?? PreviewFileCache.shared.cachedFileURL(key: cacheKey, originalFilename: object.name) {
-                if let doc = PDFDocument(url: local), let page = doc.page(at: 0) {
-                    image = page.thumbnail(of: CGSize(width: 320, height: 220), for: .mediaBox)
+            let local = OfflineManager.shared.localURL(serverID: server.id, path: path)
+                ?? PreviewFileCache.shared.cachedFileURL(key: cacheKey, originalFilename: object.name)
+            if let local {
+                let thumb = await Task.detached(priority: .utility) { () -> UIImage? in
+                    guard let doc = PDFDocument(url: local), let page = doc.page(at: 0) else { return nil }
+                    return page.thumbnail(of: CGSize(width: 320, height: 220), for: .mediaBox)
+                }.value
+                guard !Task.isCancelled else { return }
+                if let thumb {
+                    image = thumb
                     return
                 }
             }
         }
 
         guard object.isImage || object.isVideo || !object.thumb.isEmpty else { return }
-        if let cached = ThumbnailLoader.shared.cachedImage(serverID: server.id, path: path, object: object) {
-            image = cached
+        if let memHit = ThumbnailLoader.shared.memoryCachedImage(serverID: server.id, path: path, object: object) {
+            image = memHit
+            return
+        }
+        let diskHit = await Task.detached(priority: .utility) { [serverID = server.id, path, object] in
+            ThumbnailLoader.shared.cachedImage(serverID: serverID, path: path, object: object)
+        }.value
+        guard !Task.isCancelled else { return }
+        if let diskHit {
+            image = diskHit
             return
         }
         guard let serverBase = server.baseURL else { return }

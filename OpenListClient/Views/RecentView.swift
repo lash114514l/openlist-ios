@@ -17,19 +17,21 @@ private enum RecentTabSegment: String, CaseIterable, Identifiable {
 
 struct RecentView: View {
     @EnvironmentObject private var appState: AppState
+    @ObservedObject private var offlineManager = OfflineManager.shared
 
     @State private var segment: RecentTabSegment = .history
     @State private var videoPresentation: VideoPresentation?
     @State private var videoServer: ServerConfig?
     @State private var galleryPresentation: GalleryPresentation?
     @State private var galleryServer: ServerConfig?
+    @State private var genericPreviewPresentation: GenericFilePreviewPresentation?
     @State private var showClearConfirm: Bool = false
 
     private var canClearCurrentSegment: Bool {
         switch segment {
         case .history: return !appState.history.isEmpty
         case .favorites: return !appState.favorites.isEmpty
-        case .offline: return !OfflineManager.shared.files.isEmpty
+        case .offline: return !offlineManager.files.isEmpty
         }
     }
 
@@ -114,6 +116,9 @@ struct RecentView: View {
                 )
             }
         }
+        .fullScreenCover(item: $genericPreviewPresentation) { pres in
+            GenericFilePreviewDispatcher(presentation: pres)
+        }
     }
 
     @ViewBuilder
@@ -130,8 +135,9 @@ struct RecentView: View {
                     historyRow(for: item)
                 }
                 .onDelete { offsets in
-                    for idx in offsets {
-                        appState.removeHistoryItem(appState.history[idx])
+                    let targets = offsets.map { appState.history[$0] }
+                    for item in targets {
+                        appState.removeHistoryItem(item)
                     }
                 }
             }
@@ -155,8 +161,9 @@ struct RecentView: View {
                     favoriteRow(for: item)
                 }
                 .onDelete { offsets in
-                    for idx in offsets {
-                        appState.removeFavorite(appState.favorites[idx])
+                    let targets = offsets.map { appState.favorites[$0] }
+                    for item in targets {
+                        appState.removeFavorite(item)
                     }
                 }
             }
@@ -236,12 +243,59 @@ struct RecentView: View {
             Button {
                 guard let server = matchedServer else { return }
                 let dir = PathUtils.parentDirectory(of: item.path)
-                if item.isVideo {
+                if obj.isVideo {
                     videoServer = server
                     videoPresentation = VideoPresentation(playlist: [obj], startIndex: 0, directoryPath: dir)
-                } else if item.isImage {
+                } else if obj.isImage {
                     galleryServer = server
                     galleryPresentation = GalleryPresentation(items: [obj], startIndex: 0, directoryPath: dir)
+                } else if obj.isAudio {
+                    Task {
+                        if let local = OfflineManager.shared.localURL(serverID: server.id, path: item.path) {
+                            AudioPlayerManager.shared.play(queue: [
+                                AudioTrackItem(
+                                    serverID: server.id,
+                                    serverName: server.displayName,
+                                    path: item.path,
+                                    title: item.name,
+                                    url: local,
+                                    sameOriginToken: nil
+                                )
+                            ], startIndex: 0)
+                            return
+                        }
+                        guard let base = server.baseURL else { return }
+                        var url: URL?
+                        if let api = appState.api(for: server),
+                           let info = try? await api.getFile(
+                            path: item.path,
+                            password: appState.folderPassword(serverID: server.id, path: dir)
+                           ),
+                           !info.rawURL.isEmpty {
+                            url = PathUtils.resolveMediaURL(info.rawURL, serverBase: base)
+                        }
+                        if url == nil {
+                            url = PathUtils.directDownloadURL(base: base, path: item.path, sign: item.sign.isEmpty ? nil : item.sign)
+                        }
+                        guard let resolved = url else { return }
+                        let tok = PathUtils.isSameOrigin(resolved, base) ? appState.token(for: server) : nil
+                        AudioPlayerManager.shared.play(queue: [
+                            AudioTrackItem(
+                                serverID: server.id,
+                                serverName: server.displayName,
+                                path: item.path,
+                                title: item.name,
+                                url: resolved,
+                                sameOriginToken: tok
+                            )
+                        ], startIndex: 0)
+                    }
+                } else {
+                    genericPreviewPresentation = GenericFilePreviewPresentation(
+                        server: server,
+                        filePath: item.path,
+                        object: obj
+                    )
                 }
             } label: {
                 favoriteRowContent(item: item, matchedServer: matchedServer, obj: obj)

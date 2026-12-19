@@ -13,6 +13,7 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
     private var completion: ((Result<Void, Error>) -> Void)?
+    private let progressThrottle = ProgressThrottle(minInterval: 0.12)
 
     func start(
         url: URL,
@@ -43,6 +44,7 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
     func cancel() {
         task?.cancel()
         task = nil
+        progressThrottle.clearAll()
         session?.invalidateAndCancel()
         session = nil
         isDownloading = false
@@ -59,9 +61,12 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         totalBytesExpectedToWrite: Int64
     ) {
         guard totalBytesExpectedToWrite > 0 else { return }
+        let force = totalBytesWritten >= totalBytesExpectedToWrite
+        guard progressThrottle.shouldEmit(taskID: downloadTask.taskIdentifier, force: force) else { return }
         let ratio = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         Task { @MainActor [weak self] in
-            self?.progress = min(1.0, max(0.0, ratio))
+            guard let self, self.task === downloadTask else { return }
+            self.progress = min(1.0, max(0.0, ratio))
         }
     }
 
@@ -70,46 +75,76 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        let ext = (downloadTask.taskDescription?.isEmpty == false) ? downloadTask.taskDescription! : "mp4"
-        let tempDir = FileManager.default.temporaryDirectory
-        let dst = tempDir.appendingPathComponent("openlist_save_\(UUID().uuidString).\(ext)")
-        do {
-            try FileManager.default.copyItem(at: location, to: dst)
-        } catch {
+        progressThrottle.clear(taskID: downloadTask.taskIdentifier)
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let err = OpenListAPIError.httpStatus(http.statusCode, "下载失败")
             Task { @MainActor [weak self] in
-                self?.finish(.failure(error))
+                guard let self, self.task === downloadTask else { return }
+                self.finish(.failure(err))
             }
             return
         }
 
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else {
-                try? FileManager.default.removeItem(at: dst)
-                let err = NSError(
-                    domain: "OpenListClient",
-                    code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "没有相册写入权限，请在系统设置中开启。"]
-                )
+        let ext = (downloadTask.taskDescription?.isEmpty == false) ? downloadTask.taskDescription! : "mp4"
+        let tempDir = FileManager.default.temporaryDirectory
+        let dst = tempDir.appendingPathComponent("openlist_save_\(UUID().uuidString).\(ext)")
+        do {
+            try FileManager.default.moveItem(at: location, to: dst)
+        } catch {
+            do {
+                try FileManager.default.copyItem(at: location, to: dst)
+            } catch {
                 Task { @MainActor [weak self] in
-                    self?.finish(.failure(err))
+                    guard let self, self.task === downloadTask else { return }
+                    self.finish(.failure(error))
                 }
                 return
             }
+        }
 
-            PHPhotoLibrary.shared().performChanges({
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dst)
-            }) { success, error in
+        Task { @MainActor [weak self] in
+            guard let self, self.task === downloadTask else {
                 try? FileManager.default.removeItem(at: dst)
+                return
+            }
+
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                guard status == .authorized || status == .limited else {
+                    try? FileManager.default.removeItem(at: dst)
+                    let err = NSError(
+                        domain: "OpenListClient",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "没有相册写入权限，请在系统设置中开启。"]
+                    )
+                    Task { @MainActor [weak self] in
+                        guard let self, self.task === downloadTask else { return }
+                        self.finish(.failure(err))
+                    }
+                    return
+                }
+
                 Task { @MainActor [weak self] in
-                    if success {
-                        self?.finish(.success(()))
-                    } else {
-                        let err = error ?? NSError(
-                            domain: "OpenListClient",
-                            code: 2,
-                            userInfo: [NSLocalizedDescriptionKey: "该视频封装格式可能不被系统相册支持。"]
-                        )
-                        self?.finish(.failure(err))
+                    guard let self, self.task === downloadTask else {
+                        try? FileManager.default.removeItem(at: dst)
+                        return
+                    }
+                    PHPhotoLibrary.shared().performChanges({
+                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dst)
+                    }) { success, error in
+                        try? FileManager.default.removeItem(at: dst)
+                        Task { @MainActor [weak self] in
+                            guard let self, self.task === downloadTask else { return }
+                            if success {
+                                self.finish(.success(()))
+                            } else {
+                                let err = error ?? NSError(
+                                    domain: "OpenListClient",
+                                    code: 2,
+                                    userInfo: [NSLocalizedDescriptionKey: "该视频封装格式可能不被系统相册支持。"]
+                                )
+                                self.finish(.failure(err))
+                            }
+                        }
                     }
                 }
             }
@@ -117,11 +152,13 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
     }
 
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        progressThrottle.clear(taskID: task.taskIdentifier)
         if let error {
             let nsErr = error as NSError
             if nsErr.code == NSURLErrorCancelled { return }
             Task { @MainActor [weak self] in
-                self?.finish(.failure(error))
+                guard let self, self.task === task else { return }
+                self.finish(.failure(error))
             }
         }
     }
@@ -166,10 +203,13 @@ private final class VideoPlayerController: ObservableObject {
     @Published var isLoadingStoryboard: Bool = false
     private var subtitleCues: [SubtitleCue] = []
     private var storyboardTask: Task<Void, Never>?
+    private var subtitleTask: Task<Void, Never>?
+    private var loadGeneration: Int = 0
 
     var onVideoEnded: (() -> Void)?
 
     private var statusObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
     private var timeObserver: Any?
     private var subtitleObserver: Any?
     private var endObserver: NSObjectProtocol?
@@ -186,6 +226,8 @@ private final class VideoPlayerController: ObservableObject {
     }
 
     func load(server: ServerConfig, directoryPath: String, object: OpenListObject, forceRestart: Bool = false) async {
+        loadGeneration += 1
+        let gen = loadGeneration
         teardown(saveProgress: true)
 
         currentServer = server
@@ -211,6 +253,7 @@ private final class VideoPlayerController: ObservableObject {
         storyboardFrames = []
         isLoadingStoryboard = false
         storyboardTask?.cancel()
+        subtitleTask?.cancel()
 
         guard let baseURL = server.baseURL else {
             isLoading = false
@@ -229,11 +272,15 @@ private final class VideoPlayerController: ObservableObject {
         let folderPassword = appState?.folderPassword(serverID: server.id, path: directoryPath) ?? ""
 
         var resolvedURL: URL?
+        var fetchedProvider = ""
+        var fetchedRelated: [OpenListObject] = []
+        var fetchedSubs: [OpenListObject] = []
         if let api = appState?.api(for: server),
            let info = try? await api.getFile(path: itemPath, password: folderPassword) {
-            provider = info.provider
-            relatedFiles = info.related
-            subtitleFiles = info.related.filter { file in
+            guard gen == loadGeneration, !Task.isCancelled else { return }
+            fetchedProvider = info.provider
+            fetchedRelated = info.related
+            fetchedSubs = info.related.filter { file in
                 let ext = file.fileExtension
                 return ext == "srt" || ext == "vtt"
             }
@@ -241,6 +288,12 @@ private final class VideoPlayerController: ObservableObject {
                 resolvedURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
             }
         }
+        guard gen == loadGeneration, !Task.isCancelled else { return }
+
+        provider = fetchedProvider
+        relatedFiles = fetchedRelated
+        subtitleFiles = fetchedSubs
+
         if resolvedURL == nil {
             resolvedURL = PathUtils.directDownloadURL(base: baseURL, path: itemPath, sign: object.sign.isEmpty ? nil : object.sign)
         }
@@ -255,7 +308,9 @@ private final class VideoPlayerController: ObservableObject {
         startPlayback(url: url, server: server, itemPath: itemPath, object: object, forceRestart: forceRestart, isTranscode: false)
 
         if appState?.autoLoadSubtitles == true, let firstSub = subtitleFiles.first {
-            Task { await selectSubtitle(firstSub) }
+            subtitleTask = Task { [weak self] in
+                await self?.selectSubtitle(firstSub)
+            }
         }
     }
 
@@ -267,6 +322,7 @@ private final class VideoPlayerController: ObservableObject {
               !isTryingTranscode else {
             return
         }
+        let gen = loadGeneration
 
         hasTriedTranscodeForCurrentItem = true
         isTryingTranscode = true
@@ -275,6 +331,7 @@ private final class VideoPlayerController: ObservableObject {
 
         do {
             let resp = try await api.requestTranscode(path: currentPath)
+            guard gen == loadGeneration, !Task.isCancelled else { return }
             isTryingTranscode = false
             guard resp.transcode,
                   !resp.masterURL.isEmpty,
@@ -299,6 +356,7 @@ private final class VideoPlayerController: ObservableObject {
                 isTranscode: true
             )
         } catch {
+            guard gen == loadGeneration, !Task.isCancelled else { return }
             isTryingTranscode = false
             isLoading = false
             errorMessage = "内置播放器不支持此格式，尝试转码失败（\(error.localizedDescription)）。建议使用 Infuse / VLC / SenPlayer 打开。"
@@ -317,6 +375,7 @@ private final class VideoPlayerController: ObservableObject {
               let api = appState?.api(for: server) else {
             return
         }
+        let gen = loadGeneration
         let subPath = PathUtils.join(directory: currentDirectory, name: subtitle.name)
         let folderPwd = appState?.folderPassword(serverID: server.id, path: currentDirectory) ?? ""
         var subURL: URL?
@@ -324,11 +383,13 @@ private final class VideoPlayerController: ObservableObject {
            !info.rawURL.isEmpty {
             subURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
         }
+        guard gen == loadGeneration, !Task.isCancelled else { return }
         if subURL == nil {
             subURL = PathUtils.directDownloadURL(base: baseURL, path: subPath, sign: subtitle.sign.isEmpty ? nil : subtitle.sign)
         }
         guard let url = subURL else { return }
         guard let data = try? await api.downloadData(from: url) else { return }
+        guard gen == loadGeneration, !Task.isCancelled else { return }
         let cues = SubtitleParser.parse(data: data)
         if !cues.isEmpty {
             selectedSubtitle = subtitle
@@ -423,7 +484,7 @@ private final class VideoPlayerController: ObservableObject {
 
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.player?.currentItem === observedItem else { return }
                 switch observedItem.status {
                 case .readyToPlay:
                     self.isLoading = false
@@ -439,6 +500,20 @@ private final class VideoPlayerController: ObservableObject {
                     let underlying = observedItem.error?.localizedDescription ?? "格式不支持或网络异常"
                     self.errorMessage = "内置播放器无法播放此视频（\(underlying)）。若是 MKV/AVI/FLV 等封装，可尝试服务端转码或使用 Infuse / VLC / SenPlayer 打开。"
                 default:
+                    break
+                }
+            }
+        }
+
+        timeControlObservation = newPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.player === observed else { return }
+                switch observed.timeControlStatus {
+                case .playing, .waitingToPlayAtSpecifiedRate:
+                    self.isPlaying = true
+                case .paused:
+                    self.isPlaying = false
+                @unknown default:
                     break
                 }
             }
@@ -480,14 +555,13 @@ private final class VideoPlayerController: ObservableObject {
                         }
                     }
                 }
-                self.isPlaying = p.rate > 0.01
                 self.updateSubtitleText()
             }
         }
 
         observedPlayer = newPlayer
         player = newPlayer
-        isLoading = false
+        isLoading = true
         isPlaying = true
         currentTimeSeconds = 0
         durationSeconds = 0
@@ -521,11 +595,15 @@ private final class VideoPlayerController: ObservableObject {
     private func teardownPlayerOnly(saveProgress: Bool) {
         storyboardTask?.cancel()
         storyboardTask = nil
+        subtitleTask?.cancel()
+        subtitleTask = nil
         if saveProgress {
             persistProgressIfNeeded(force: true)
         }
         statusObservation?.invalidate()
         statusObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -597,6 +675,7 @@ struct VideoPlayerView: View {
     @StateObject private var downloader = VideoDownloadSaver()
     @State private var currentIndex: Int = 0
     @State private var showResumePill: Bool = false
+    @State private var resumePillTask: Task<Void, Never>?
     @State private var showShareSheet: Bool = false
     @State private var toastMessage: String?
     @State private var videoGravity: VideoGravityMode = .fit
@@ -712,6 +791,7 @@ struct VideoPlayerView: View {
                                         .font(.caption.weight(.medium).monospacedDigit())
                                         .foregroundColor(.white)
                                     Button("从头播放") {
+                                        resumePillTask?.cancel()
                                         showResumePill = false
                                         controller.restartFromBeginning()
                                     }
@@ -806,16 +886,24 @@ struct VideoPlayerView: View {
             Task { await loadCurrentVideo() }
         }
         .onDisappear {
-            OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
+            resumePillTask?.cancel()
+            OrientationHelper.request(landscape: false, allowAutoRotateAfter: false)
             downloader.cancel()
             controller.teardown(saveProgress: true)
         }
         .onChange(of: controller.resumedFromSeconds) { newValue in
-            guard newValue != nil else { return }
+            resumePillTask?.cancel()
+            guard newValue != nil else {
+                showResumePill = false
+                return
+            }
             withAnimation { showResumePill = true }
-            Task {
+            resumePillTask = Task {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
-                withAnimation { showResumePill = false }
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    withAnimation { showResumePill = false }
+                }
             }
         }
         .sheet(isPresented: $showShareSheet) {
@@ -828,7 +916,8 @@ struct VideoPlayerView: View {
     private var portraitHeaderBar: some View {
         HStack(spacing: 12) {
             Button {
-                OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
+                resumePillTask?.cancel()
+                OrientationHelper.request(landscape: false, allowAutoRotateAfter: false)
                 downloader.cancel()
                 controller.teardown(saveProgress: true)
                 dismiss()
