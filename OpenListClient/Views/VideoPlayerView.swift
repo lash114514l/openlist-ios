@@ -183,6 +183,7 @@ private final class VideoPlayerController: ObservableObject {
     @Published var isUsingTranscode: Bool = false
     @Published var transcodeProfile: String = ""
     @Published var hasTriedTranscodeForCurrentItem: Bool = false
+    private var hasRetriedRangeProbe: Bool = false
     @Published var errorMessage: String?
     @Published var streamURL: URL?
     @Published var provider: String = ""
@@ -241,6 +242,7 @@ private final class VideoPlayerController: ObservableObject {
         isUsingTranscode = false
         transcodeProfile = ""
         hasTriedTranscodeForCurrentItem = false
+        hasRetriedRangeProbe = false
         errorMessage = nil
         streamURL = nil
         relatedFiles = []
@@ -320,7 +322,15 @@ private final class VideoPlayerController: ObservableObject {
             return
         }
 
-        AppLogger.shared.info("Video", "Start playback path=\(itemPath) provider=\(fetchedProvider) url=\(AppLogger.safeURLString(url))")
+        let probe = await OpenListAPI.warmUpByteRangeIfNeeded(
+            url: url,
+            serverBase: baseURL,
+            token: appState?.token(for: server),
+            maxAttempts: 3
+        )
+        guard gen == loadGeneration, !Task.isCancelled else { return }
+
+        AppLogger.shared.info("Video", "Start playback path=\(itemPath) provider=\(fetchedProvider) rangeProbe=\(probe.firstStatus.map(String.init) ?? "nil")->\(probe.finalStatus.map(String.init) ?? "nil") url=\(AppLogger.safeURLString(url))")
         streamURL = url
         startPlayback(url: url, server: server, itemPath: itemPath, object: enrichedObject, forceRestart: forceRestart, isTranscode: false)
 
@@ -372,6 +382,11 @@ private final class VideoPlayerController: ObservableObject {
                 forceRestart: savedPos < 5,
                 isTranscode: true
             )
+        } catch OpenListAPIError.httpStatus(404, _) {
+            guard gen == loadGeneration, !Task.isCancelled else { return }
+            isTryingTranscode = false
+            isLoading = false
+            errorMessage = "内置播放器不支持或服务端未响应 Byte-Range，且当前服务端未启用转码接口（404）。建议使用 Infuse / VLC / SenPlayer 打开。"
         } catch {
             guard gen == loadGeneration, !Task.isCancelled else { return }
             isTryingTranscode = false
@@ -510,7 +525,42 @@ private final class VideoPlayerController: ObservableObject {
                 case .failed:
                     self.isLoading = false
                     let nsErr = observedItem.error as NSError?
+                    if let events = observedItem.errorLog()?.events, !events.isEmpty {
+                        let summary = events.suffix(3).map { ev in
+                            "status=\(ev.errorStatusCode) domain=\(ev.errorDomain) comment=\(ev.errorComment ?? "")"
+                        }.joined(separator: " | ")
+                        AppLogger.shared.error("Video", "ErrorLog \(summary)")
+                    }
                     AppLogger.shared.error("Video", "Item failed path=\(self.currentPath) domain=\(nsErr?.domain ?? "nil") code=\(nsErr?.code ?? -1) desc=\(observedItem.error?.localizedDescription ?? "unknown")")
+                    // Retry once after warming up Byte-Range if AVPlayer hit -11850 on a cold Crypt/proxy stream.
+                    if !isTranscode,
+                       !self.hasRetriedRangeProbe,
+                       nsErr?.domain == AVFoundationErrorDomain,
+                       nsErr?.code == -11850,
+                       let baseURL = server.baseURL {
+                        self.hasRetriedRangeProbe = true
+                        let gen = self.loadGeneration
+                        AppLogger.shared.warn("Video", "Retrying playback once after -11850 Range warmup path=\(self.currentPath)")
+                        self.isLoading = true
+                        let probe = await OpenListAPI.warmUpByteRangeIfNeeded(
+                            url: url,
+                            serverBase: baseURL,
+                            token: self.appState?.token(for: server),
+                            maxAttempts: 3
+                        )
+                        guard gen == self.loadGeneration, !Task.isCancelled else { return }
+                        AppLogger.shared.info("Video", "Retry warmup result=\(probe.firstStatus.map(String.init) ?? "nil")->\(probe.finalStatus.map(String.init) ?? "nil")")
+                        self.teardownPlayerOnly(saveProgress: false)
+                        self.startPlayback(
+                            url: url,
+                            server: server,
+                            itemPath: itemPath,
+                            object: object,
+                            forceRestart: forceRestart,
+                            isTranscode: false
+                        )
+                        return
+                    }
                     if !isTranscode,
                        !self.hasTriedTranscodeForCurrentItem,
                        self.appState?.autoTryTranscode == true {

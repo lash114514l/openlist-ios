@@ -47,13 +47,66 @@ final class OpenListAPI {
         return URLSession(configuration: config)
     }()
 
-    private static let uploadSession: URLSession = {
+    static let uploadSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 3600
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }()
+
+    /// Warms up servers/drivers (notably OpenList `Crypt` `/p/` proxy) that erroneously respond
+    /// with `200 OK` (full body) on the very first cold `Range: bytes=0-1` probe and only return
+    /// `206 Partial Content` on subsequent requests — which otherwise causes AVPlayer error -11850.
+    /// Using `bytes(for:)` and discarding immediately aborts the 200 body after headers (0 payload wasted).
+    static func warmUpByteRangeIfNeeded(
+        url: URL,
+        serverBase: URL,
+        token: String?,
+        maxAttempts: Int = 3
+    ) async -> (firstStatus: Int?, finalStatus: Int?) {
+        guard !url.isFileURL else { return (nil, nil) }
+        guard url.pathExtension.lowercased() != "m3u8" else { return (nil, nil) }
+
+        var firstStatus: Int?
+        var finalStatus: Int?
+        for attempt in 1...max(1, maxAttempts) {
+            if Task.isCancelled { break }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 10
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+            if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
+                req.setValue(token, forHTTPHeaderField: "Authorization")
+            }
+            do {
+                let (bytes, response) = try await defaultSession.bytes(for: req)
+                let code = (response as? HTTPURLResponse)?.statusCode
+                if firstStatus == nil { firstStatus = code }
+                finalStatus = code
+                // Drop `bytes` without iterating so a 200-OK full-file response is cancelled immediately.
+                _ = bytes
+                if code == 206 {
+                    if attempt > 1 {
+                        AppLogger.shared.info("RangeProbe", "Recovered to HTTP 206 on attempt #\(attempt) url=\(AppLogger.safeURLString(url))")
+                    }
+                    break
+                }
+                if let code, code != 200 {
+                    AppLogger.shared.warn("RangeProbe", "Attempt #\(attempt) got HTTP \(code) url=\(AppLogger.safeURLString(url))")
+                    break
+                }
+                AppLogger.shared.warn("RangeProbe", "Attempt #\(attempt) got HTTP \(code ?? -1) for Range:0-1; warming up url=\(AppLogger.safeURLString(url))")
+            } catch {
+                if (error as NSError).code != NSURLErrorCancelled {
+                    AppLogger.shared.warn("RangeProbe", "Attempt #\(attempt) error=\(error.localizedDescription)")
+                }
+                break
+            }
+        }
+        return (firstStatus, finalStatus)
+    }
 
     let baseURL: URL
     private let token: String?

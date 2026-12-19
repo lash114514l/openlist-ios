@@ -451,6 +451,10 @@ final class ThumbnailLoader {
     }
 
     private func extractVideoFrame(url: URL, serverBase: URL, token: String?, fraction: Double) async -> UIImage? {
+        if !url.isFileURL {
+            _ = await OpenListAPI.warmUpByteRangeIfNeeded(url: url, serverBase: serverBase, token: token, maxAttempts: 2)
+            guard !Task.isCancelled else { return nil }
+        }
         var options: [String: Any] = [:]
         if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
             options["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token]
