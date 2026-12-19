@@ -252,3 +252,138 @@ struct TranscodePlayResponse: Decodable {
         reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
     }
 }
+
+struct MediaLibraryStatus: Decodable {
+    let enabled: Bool
+    let types: [String]
+    let thumbPath: String
+    let proxyCover: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, types
+        case thumbPath = "thumb_path"
+        case proxyCover = "proxy_cover"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        types = try c.decodeIfPresent([String].self, forKey: .types) ?? []
+        thumbPath = try c.decodeIfPresent(String.self, forKey: .thumbPath) ?? "/imgs"
+        proxyCover = try c.decodeIfPresent(Bool.self, forKey: .proxyCover) ?? false
+    }
+}
+
+struct MediaEpisodeInfo: Decodable, Identifiable, Hashable {
+    var id: String { "\(season ?? 1)-\(index)-\(fileName)" }
+    let fileName: String
+    let index: Int
+    let title: String
+    let season: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case index, title, season
+        case fileName = "file_name"
+    }
+}
+
+struct MediaLibraryItem: Decodable, Identifiable, Hashable {
+    let id: UInt
+    let mediaType: String
+    let fileName: String
+    let fileSize: Int64
+    let scrapedName: String
+    let description: String
+    let cover: String
+    let releaseDate: String
+    let rating: Double
+    let genre: String
+    let plot: String
+    let videoType: String
+    let isFolder: Bool
+    let folderPath: String
+    let episodesRaw: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, description, cover, rating, genre, plot
+        case mediaType = "media_type"
+        case fileName = "file_name"
+        case fileSize = "file_size"
+        case scrapedName = "scraped_name"
+        case releaseDate = "release_date"
+        case videoType = "video_type"
+        case isFolder = "is_folder"
+        case folderPath = "folder_path"
+        case episodesRaw = "episodes"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UInt.self, forKey: .id) ?? 0
+        mediaType = try c.decodeIfPresent(String.self, forKey: .mediaType) ?? "video"
+        fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
+        fileSize = try c.decodeIfPresent(Int64.self, forKey: .fileSize) ?? 0
+        scrapedName = try c.decodeIfPresent(String.self, forKey: .scrapedName) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        cover = try c.decodeIfPresent(String.self, forKey: .cover) ?? ""
+        releaseDate = try c.decodeIfPresent(String.self, forKey: .releaseDate) ?? ""
+        rating = try c.decodeIfPresent(Double.self, forKey: .rating) ?? 0
+        genre = try c.decodeIfPresent(String.self, forKey: .genre) ?? ""
+        plot = try c.decodeIfPresent(String.self, forKey: .plot) ?? ""
+        videoType = try c.decodeIfPresent(String.self, forKey: .videoType) ?? ""
+        isFolder = try c.decodeIfPresent(Bool.self, forKey: .isFolder) ?? false
+        folderPath = try c.decodeIfPresent(String.self, forKey: .folderPath) ?? "/"
+        episodesRaw = try c.decodeIfPresent(String.self, forKey: .episodesRaw) ?? ""
+    }
+
+    var displayTitle: String {
+        scrapedName.isEmpty ? fileName : scrapedName
+    }
+
+    var displayYear: String {
+        String(releaseDate.prefix(4))
+    }
+
+    var fullPath: String {
+        PathUtils.join(directory: folderPath, name: fileName)
+    }
+
+    var parsedEpisodes: [MediaEpisodeInfo] {
+        guard !episodesRaw.isEmpty, let data = episodesRaw.data(using: .utf8) else { return [] }
+        return (try? JSONDecoder().decode([MediaEpisodeInfo].self, from: data)) ?? []
+    }
+}
+
+struct MediaListPageResponse: Decodable {
+    let content: [MediaLibraryItem]
+    let total: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case content, total
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        content = try c.decodeIfPresent([MediaLibraryItem].self, forKey: .content) ?? []
+        total = try c.decodeIfPresent(Int64.self, forKey: .total) ?? Int64(content.count)
+    }
+}
+
+struct MediaStreamURLResponse: Decodable {
+    let url: String
+    let path: String
+    let name: String
+    let proxied: String
+
+    enum CodingKeys: String, CodingKey {
+        case url, path, name, proxied
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        proxied = try c.decodeIfPresent(String.self, forKey: .proxied) ?? ""
+    }
+}

@@ -57,6 +57,7 @@ struct BrowserView: View {
     @State private var showUploadPicker: Bool = false
     @State private var uploadItems: [PhotosPickerItem] = []
     @State private var uploadStatusText: String?
+    @State private var showMediaLibrary: Bool = false
 
     private var normalizedPath: String { PathUtils.normalizePath(path) }
     private var isRootDirectory: Bool {
@@ -210,6 +211,14 @@ struct BrowserView: View {
                 }
             } else {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if server.allowMediaLibrary {
+                    Button {
+                        showMediaLibrary = true
+                    } label: {
+                        Image(systemName: "film.stack")
+                    }
+                }
+
                 Button {
                     showGlobalSearch = true
                 } label: {
@@ -238,6 +247,11 @@ struct BrowserView: View {
                             Label("从相册上传", systemImage: "arrow.up.circle")
                         }
                         Divider()
+                    }
+                    Button {
+                        showMediaLibrary = true
+                    } label: {
+                        Label("媒体库海报墙", systemImage: "film.stack")
                     }
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -372,6 +386,9 @@ struct BrowserView: View {
         }
         .sheet(isPresented: $showGlobalSearch) {
             GlobalSearchView(server: server, startParent: normalizedPath)
+        }
+        .sheet(isPresented: $showMediaLibrary) {
+            MediaLibraryView(server: server)
         }
         .sheet(isPresented: $showMoveSheet) {
             DirectoryPickerSheet(server: server, initialPath: normalizedPath) { dstDir in

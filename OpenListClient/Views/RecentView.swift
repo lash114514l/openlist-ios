@@ -25,6 +25,30 @@ struct RecentView: View {
     @State private var galleryServer: ServerConfig?
     @State private var showClearConfirm: Bool = false
 
+    private var canClearCurrentSegment: Bool {
+        switch segment {
+        case .history: return !appState.history.isEmpty
+        case .favorites: return !appState.favorites.isEmpty
+        case .offline: return !OfflineManager.shared.files.isEmpty
+        }
+    }
+
+    private var clearDialogTitle: String {
+        switch segment {
+        case .history: return "确定清空全部最近观看记录？"
+        case .favorites: return "确定清空全部收藏？"
+        case .offline: return "确定清空全部离线缓存文件？"
+        }
+    }
+
+    private var clearActionTitle: String {
+        switch segment {
+        case .history: return "清空记录"
+        case .favorites: return "清空收藏"
+        case .offline: return "清空离线文件"
+        }
+    }
+
     var body: some View {
         ZStack {
             AmbientGlassBackground()
@@ -40,30 +64,19 @@ struct RecentView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 6)
 
-                if segment == .history {
+                switch segment {
+                case .history:
                     historySection
-                } else if segment == .favorites {
+                case .favorites:
                     favoritesSection
-                } else {
+                case .offline:
                     OfflineSectionView()
                 }
             }
         }
         .navigationTitle("最近与收藏")
         .toolbar {
-            if segment == .history && !appState.history.isEmpty {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("清空") {
-                        showClearConfirm = true
-                    }
-                }
-            } else if segment == .favorites && !appState.favorites.isEmpty {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("清空") {
-                        showClearConfirm = true
-                    }
-                }
-            } else if segment == .offline && !OfflineManager.shared.files.isEmpty {
+            if canClearCurrentSegment {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("清空") {
                         showClearConfirm = true
@@ -71,18 +84,12 @@ struct RecentView: View {
                 }
             }
         }
-        .confirmationDialog(
-            segment == .history ? "确定清空全部最近观看记录？" : (segment == .favorites ? "确定清空全部收藏？" : "确定清空全部离线缓存文件？"),
-            isPresented: $showClearConfirm,
-            titleVisibility: .visible
-        ) {
-            Button(segment == .history ? "清空记录" : (segment == .favorites ? "清空收藏" : "清空离线文件"), role: .destructive) {
-                if segment == .history {
-                    appState.clearHistory()
-                } else if segment == .favorites {
-                    appState.clearFavorites()
-                } else {
-                    OfflineManager.shared.clearAll()
+        .confirmationDialog(clearDialogTitle, isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button(clearActionTitle, role: .destructive) {
+                switch segment {
+                case .history: appState.clearHistory()
+                case .favorites: appState.clearFavorites()
+                case .offline: OfflineManager.shared.clearAll()
                 }
             }
             Button("取消", role: .cancel) {}

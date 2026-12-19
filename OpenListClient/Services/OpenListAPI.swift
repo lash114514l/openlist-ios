@@ -332,6 +332,72 @@ final class OpenListAPI {
         let _: OpenListEnvelope<EmptyData> = try await send(request, includeAuth: true)
     }
 
+    func fetchMediaStatus() async throws -> MediaLibraryStatus {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/public/media_status") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let env: OpenListEnvelope<MediaLibraryStatus> = try await send(request, includeAuth: false)
+        guard let data = env.data else {
+            throw OpenListAPIError.serverError(env.code, "媒体库状态为空")
+        }
+        return data
+    }
+
+    func listMedia(mediaType: String = "video", page: Int = 1, pageSize: Int = 40, keyword: String = "") async throws -> MediaListPageResponse {
+        guard let base = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/media/list"),
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        var items = [
+            URLQueryItem(name: "media_type", value: mediaType),
+            URLQueryItem(name: "page", value: String(max(1, page))),
+            URLQueryItem(name: "page_size", value: String(max(1, pageSize)))
+        ]
+        if !keyword.isEmpty {
+            items.append(URLQueryItem(name: "keyword", value: keyword))
+        }
+        comps.queryItems = items
+        guard let url = comps.url else { throw OpenListAPIError.invalidServerURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let env: OpenListEnvelope<MediaListPageResponse> = try await send(request, includeAuth: true)
+        if let data = env.data { return data }
+        return try JSONDecoder().decode(MediaListPageResponse.self, from: Data("{}".utf8))
+    }
+
+    func mediaStreamURL(itemID: UInt, episode: Int = 0) async throws -> MediaStreamURLResponse {
+        guard let base = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/media/stream_url"),
+              var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        comps.queryItems = [
+            URLQueryItem(name: "id", value: String(itemID)),
+            URLQueryItem(name: "episode", value: String(episode))
+        ]
+        guard let url = comps.url else { throw OpenListAPIError.invalidServerURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let env: OpenListEnvelope<MediaStreamURLResponse> = try await send(request, includeAuth: true)
+        guard let data = env.data else {
+            throw OpenListAPIError.serverError(env.code, "媒体流地址为空")
+        }
+        return data
+    }
+
+    func setMediaFavorite(itemID: UInt, episodeIndex: Int = 0, favorite: Bool) async throws {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/media/favorite") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct Body: Encodable { let item_id: UInt; let episode_index: Int; let favorite: Bool }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(item_id: itemID, episode_index: episodeIndex, favorite: favorite))
+        let _: OpenListEnvelope<EmptyData> = try await send(request, includeAuth: true)
+    }
+
     private func send<T: Decodable>(_ original: URLRequest, includeAuth: Bool) async throws -> OpenListEnvelope<T> {
         var request = original
         request.setValue("application/json", forHTTPHeaderField: "Accept")
