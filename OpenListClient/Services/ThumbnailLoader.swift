@@ -22,11 +22,35 @@ actor ThumbnailFailureTracker {
     }
 }
 
+actor InFlightThumbnailRegistry {
+    private var tasks: [String: Task<UIImage?, Never>] = [:]
+
+    func getOrCreate(key: String, work: @escaping () async -> UIImage?) async -> UIImage? {
+        if let existing = tasks[key] {
+            return await existing.value
+        }
+        let task = Task {
+            await work()
+        }
+        tasks[key] = task
+        let result = await task.value
+        tasks.removeValue(forKey: key)
+        return result
+    }
+}
+
+struct StoryboardFrame: Identifiable {
+    let id = UUID()
+    let timestamp: Double
+    let image: UIImage
+}
+
 final class ThumbnailLoader {
     static let shared = ThumbnailLoader()
 
     private let cache = DiskImageCache.shared
     private let failureTracker = ThumbnailFailureTracker()
+    private let inFlightRegistry = InFlightThumbnailRegistry()
     private let imageDownloadSemaphore = AsyncSemaphore(value: 6)
     private let videoExtractSemaphore = AsyncSemaphore(value: 2)
     private let session: URLSession
@@ -78,6 +102,36 @@ final class ThumbnailLoader {
         }
         if await failureTracker.isFailed(key) {
             return nil
+        }
+
+        // Coalesce concurrent requests for the exact same thumbnail key.
+        return await inFlightRegistry.getOrCreate(key: key) { [weak self] in
+            guard let self else { return nil }
+            return await self.performLoadThumbnail(
+                key: key,
+                serverBase: serverBase,
+                token: token,
+                path: path,
+                folderPassword: folderPassword,
+                object: object,
+                autoExtractVideoCover: autoExtractVideoCover,
+                videoThumbFraction: videoThumbFraction
+            )
+        }
+    }
+
+    private func performLoadThumbnail(
+        key: String,
+        serverBase: URL,
+        token: String?,
+        path: String,
+        folderPassword: String,
+        object: OpenListObject,
+        autoExtractVideoCover: Bool,
+        videoThumbFraction: Double
+    ) async -> UIImage? {
+        if let hit = cache.image(forKey: key) {
+            return hit
         }
 
         // 1. Try server-provided thumb URL first (works for local FFmpeg & cloud drives).
@@ -246,6 +300,52 @@ final class ThumbnailLoader {
             return resolved
         }
         return PathUtils.directDownloadURL(base: serverBase, path: path, sign: sign.isEmpty ? nil : sign)
+    }
+
+    func extractStoryboardFrames(
+        url: URL,
+        serverBase: URL,
+        token: String?,
+        fileExtension: String,
+        count: Int = 5
+    ) async -> [StoryboardFrame] {
+        guard url.isFileURL || Self.avExtractableVideoExtensions.contains(fileExtension.lowercased()) else {
+            return []
+        }
+        var options: [String: Any] = [:]
+        if !url.isFileURL, let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token]
+        }
+        let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
+        guard let duration = try? await asset.load(.duration) else { return [] }
+        let seconds = CMTimeGetSeconds(duration)
+        guard seconds.isFinite && seconds > 5 else { return [] }
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 360, height: 240)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+
+        let fractions: [Double] = count == 5 ? [0.10, 0.28, 0.48, 0.68, 0.86] : (0..<max(1, count)).map {
+            Double($0 + 1) / Double(max(1, count) + 1)
+        }
+
+        var frames: [StoryboardFrame] = []
+        for f in fractions {
+            if Task.isCancelled { break }
+            let ts = min(seconds - 0.5, max(0.5, seconds * f))
+            let cm = CMTime(seconds: ts, preferredTimescale: 600)
+            if let (cg, actual) = try? await generator.image(at: cm) {
+                let actualSec = CMTimeGetSeconds(actual)
+                frames.append(StoryboardFrame(
+                    timestamp: actualSec.isFinite ? actualSec : ts,
+                    image: UIImage(cgImage: cg)
+                ))
+            }
+        }
+        generator.cancelAllCGImageGeneration()
+        return frames
     }
 
     private func extractVideoFrame(url: URL, serverBase: URL, token: String?, fraction: Double) async -> UIImage? {

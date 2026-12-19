@@ -167,7 +167,14 @@ struct FileThumbnailView: View {
             VStack {
                 Spacer()
                 HStack(spacing: 6) {
-                    if progressRatio > 0.01 {
+                    if progressRatio >= 0.90 {
+                        Label("已看", systemImage: "checkmark")
+                            .font(.caption2.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .adaptiveGlassCapsule(tint: .green.opacity(0.68), interactive: false, clear: true)
+                    } else if progressRatio > 0.01 {
                         Text("\(Int(progressRatio * 100))%")
                             .font(.caption2.bold().monospacedDigit())
                             .foregroundColor(.white)

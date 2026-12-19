@@ -162,7 +162,10 @@ private final class VideoPlayerController: ObservableObject {
     @Published var durationSeconds: Double = 0
     @Published var bufferedRatio: Double = 0
     @Published var playbackRate: Float = 1.0
+    @Published var storyboardFrames: [StoryboardFrame] = []
+    @Published var isLoadingStoryboard: Bool = false
     private var subtitleCues: [SubtitleCue] = []
+    private var storyboardTask: Task<Void, Never>?
 
     var onVideoEnded: (() -> Void)?
 
@@ -205,6 +208,9 @@ private final class VideoPlayerController: ObservableObject {
         subtitleCues = []
         subtitleOffsetSeconds = 0
         resumedFromSeconds = nil
+        storyboardFrames = []
+        isLoadingStoryboard = false
+        storyboardTask?.cancel()
 
         guard let baseURL = server.baseURL else {
             isLoading = false
@@ -488,9 +494,30 @@ private final class VideoPlayerController: ObservableObject {
         bufferedRatio = 0
         appState?.recordHistory(server: server, path: itemPath, object: object)
         newPlayer.play()
+        if !isTranscode, let baseURL = server.baseURL {
+            isLoadingStoryboard = true
+            let token = appState?.token(for: server)
+            let ext = object.fileExtension
+            storyboardTask = Task { [weak self] in
+                let frames = await ThumbnailLoader.shared.extractStoryboardFrames(
+                    url: url,
+                    serverBase: baseURL,
+                    token: token,
+                    fileExtension: ext,
+                    count: 5
+                )
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    self?.storyboardFrames = frames
+                    self?.isLoadingStoryboard = false
+                }
+            }
+        }
     }
 
     private func teardownPlayerOnly(saveProgress: Bool) {
+        storyboardTask?.cancel()
+        storyboardTask = nil
         if saveProgress {
             persistProgressIfNeeded(force: true)
         }
@@ -705,6 +732,10 @@ struct VideoPlayerView: View {
                             episodeNavigationSection
                         }
 
+                        if controller.isLoadingStoryboard || !controller.storyboardFrames.isEmpty {
+                            storyboardSection
+                        }
+
                         if !controller.subtitleFiles.isEmpty {
                             subtitleControlSection
                         }
@@ -904,6 +935,57 @@ struct VideoPlayerView: View {
         }
         .padding(14)
         .specularCard(cornerRadius: 16)
+    }
+
+    private var storyboardSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("关键帧预览（点击跳转）", systemImage: "film.stack")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if controller.isLoadingStoryboard {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                }
+            }
+            if !controller.storyboardFrames.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(controller.storyboardFrames) { frame in
+                            Button {
+                                controller.seekTo(frame.timestamp)
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                showToast("已跳转至 \(Formatters.duration(frame.timestamp))")
+                            } label: {
+                                ZStack(alignment: .bottomTrailing) {
+                                    Image(uiImage: frame.image)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                        .frame(width: 126, height: 74)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Text(Formatters.duration(frame.timestamp))
+                                        .font(.caption2.bold().monospacedDigit())
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.black.opacity(0.62))
+                                        .clipShape(Capsule())
+                                        .padding(5)
+                                }
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(.white.opacity(0.22), lineWidth: 0.6)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .specularCard(cornerRadius: 20)
     }
 
     private var subtitleControlSection: some View {
