@@ -1,0 +1,226 @@
+import Foundation
+import SwiftUI
+
+@MainActor
+final class AppState: ObservableObject {
+    @Published var servers: [ServerConfig] = []
+    @Published var activeServerID: UUID?
+    @Published var history: [WatchHistoryItem] = []
+
+    // Preferences persisted in UserDefaults
+    @Published var layoutMode: BrowserLayoutMode {
+        didSet { UserDefaults.standard.set(layoutMode.rawValue, forKey: Keys.layoutMode) }
+    }
+    @Published var sortField: SortField {
+        didSet { UserDefaults.standard.set(sortField.rawValue, forKey: Keys.sortField) }
+    }
+    @Published var sortAscending: Bool {
+        didSet { UserDefaults.standard.set(sortAscending, forKey: Keys.sortAscending) }
+    }
+    @Published var autoExtractVideoCover: Bool {
+        didSet { UserDefaults.standard.set(autoExtractVideoCover, forKey: Keys.autoExtractVideoCover) }
+    }
+    @Published var preferredPlayer: ExternalPlayerApp {
+        didSet { UserDefaults.standard.set(preferredPlayer.rawValue, forKey: Keys.preferredPlayer) }
+    }
+    @Published var autoResumePlayback: Bool {
+        didSet { UserDefaults.standard.set(autoResumePlayback, forKey: Keys.autoResumePlayback) }
+    }
+
+    // Session-scoped folder passwords: serverID|path -> password
+    private var folderPasswords: [String: String] = [:]
+
+    private enum Keys {
+        static let servers = "openlist.servers.v1"
+        static let activeServerID = "openlist.activeServerID.v1"
+        static let history = "openlist.history.v1"
+        static let layoutMode = "openlist.layoutMode"
+        static let sortField = "openlist.sortField"
+        static let sortAscending = "openlist.sortAscending"
+        static let autoExtractVideoCover = "openlist.autoExtractVideoCover"
+        static let preferredPlayer = "openlist.preferredPlayer"
+        static let autoResumePlayback = "openlist.autoResumePlayback"
+    }
+
+    init() {
+        let ud = UserDefaults.standard
+        layoutMode = BrowserLayoutMode(rawValue: ud.string(forKey: Keys.layoutMode) ?? "") ?? .grid
+        sortField = SortField(rawValue: ud.string(forKey: Keys.sortField) ?? "") ?? .name
+        sortAscending = ud.object(forKey: Keys.sortAscending) as? Bool ?? true
+        autoExtractVideoCover = ud.object(forKey: Keys.autoExtractVideoCover) as? Bool ?? true
+        preferredPlayer = ExternalPlayerApp(rawValue: ud.string(forKey: Keys.preferredPlayer) ?? "") ?? .system
+        autoResumePlayback = ud.object(forKey: Keys.autoResumePlayback) as? Bool ?? true
+
+        if let data = ud.data(forKey: Keys.servers),
+           let decoded = try? JSONDecoder().decode([ServerConfig].self, from: data) {
+            servers = decoded
+        }
+        if let rawID = ud.string(forKey: Keys.activeServerID),
+           let uuid = UUID(uuidString: rawID),
+           servers.contains(where: { $0.id == uuid }) {
+            activeServerID = uuid
+        } else {
+            activeServerID = servers.first?.id
+        }
+        if let data = ud.data(forKey: Keys.history),
+           let decoded = try? JSONDecoder().decode([WatchHistoryItem].self, from: data) {
+            history = decoded
+        }
+    }
+
+    var activeServer: ServerConfig? {
+        guard let activeServerID else { return servers.first }
+        return servers.first(where: { $0.id == activeServerID }) ?? servers.first
+    }
+
+    func token(for server: ServerConfig) -> String? {
+        guard server.authMode != .guest else { return nil }
+        return KeychainStore.get(KeychainStore.tokenKey(serverID: server.id))
+    }
+
+    func api(for server: ServerConfig) -> OpenListAPI? {
+        guard let baseURL = server.baseURL else { return nil }
+        return OpenListAPI(baseURL: baseURL, token: token(for: server))
+    }
+
+    func saveServer(_ config: ServerConfig, token: String?, password: String?) {
+        if let idx = servers.firstIndex(where: { $0.id == config.id }) {
+            servers[idx] = config
+        } else {
+            servers.append(config)
+        }
+        if config.authMode == .guest {
+            KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
+            KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
+        } else {
+            if let token {
+                let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
+                } else {
+                    KeychainStore.set(trimmed, for: KeychainStore.tokenKey(serverID: config.id))
+                }
+            }
+            if let password {
+                if password.isEmpty {
+                    KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
+                } else {
+                    KeychainStore.set(password, for: KeychainStore.passwordKey(serverID: config.id))
+                }
+            }
+        }
+        activeServerID = config.id
+        persistServers()
+    }
+
+    func updateToken(_ token: String, for serverID: UUID) {
+        KeychainStore.set(token, for: KeychainStore.tokenKey(serverID: serverID))
+        objectWillChange.send()
+    }
+
+    func deleteServer(_ config: ServerConfig) {
+        servers.removeAll { $0.id == config.id }
+        KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
+        KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
+        if activeServerID == config.id {
+            activeServerID = servers.first?.id
+        }
+        persistServers()
+    }
+
+    func selectServer(_ config: ServerConfig) {
+        activeServerID = config.id
+        UserDefaults.standard.set(config.id.uuidString, forKey: Keys.activeServerID)
+    }
+
+    func savedPassword(for serverID: UUID) -> String? {
+        KeychainStore.get(KeychainStore.passwordKey(serverID: serverID))
+    }
+
+    func folderPassword(serverID: UUID, path: String) -> String {
+        let normalized = PathUtils.normalizePath(path)
+        if let exact = folderPasswords["\(serverID.uuidString)|\(normalized)"] {
+            return exact
+        }
+        var current = normalized
+        while current != "/" {
+            current = PathUtils.parentDirectory(of: current)
+            if let inherited = folderPasswords["\(serverID.uuidString)|\(current)"] {
+                return inherited
+            }
+        }
+        return ""
+    }
+
+    func setFolderPassword(_ password: String, serverID: UUID, path: String) {
+        let key = "\(serverID.uuidString)|\(PathUtils.normalizePath(path))"
+        if password.isEmpty {
+            folderPasswords.removeValue(forKey: key)
+        } else {
+            folderPasswords[key] = password
+        }
+    }
+
+    func recordHistory(
+        server: ServerConfig,
+        path: String,
+        object: OpenListObject,
+        positionSeconds: Double = 0,
+        durationSeconds: Double = 0
+    ) {
+        let normalized = PathUtils.normalizePath(path)
+        let id = "\(server.id.uuidString)|\(normalized)"
+        let existing = history.first(where: { $0.id == id })
+        let updated = WatchHistoryItem(
+            serverID: server.id,
+            serverName: server.displayName,
+            path: normalized,
+            name: object.name,
+            size: object.size,
+            isVideo: object.isVideo,
+            thumb: object.thumb.isEmpty ? (existing?.thumb ?? "") : object.thumb,
+            sign: object.sign.isEmpty ? (existing?.sign ?? "") : object.sign,
+            positionSeconds: positionSeconds > 0 ? positionSeconds : (existing?.positionSeconds ?? 0),
+            durationSeconds: durationSeconds > 0 ? durationSeconds : (existing?.durationSeconds ?? 0),
+            lastOpenedAt: Date()
+        )
+        history.removeAll { $0.id == id }
+        history.insert(updated, at: 0)
+        if history.count > 100 {
+            history = Array(history.prefix(100))
+        }
+        persistHistory()
+    }
+
+    func playbackProgress(serverID: UUID, path: String) -> WatchHistoryItem? {
+        let id = "\(serverID.uuidString)|\(PathUtils.normalizePath(path))"
+        return history.first(where: { $0.id == id })
+    }
+
+    func clearHistory() {
+        history.removeAll()
+        persistHistory()
+    }
+
+    func removeHistoryItem(_ item: WatchHistoryItem) {
+        history.removeAll { $0.id == item.id }
+        persistHistory()
+    }
+
+    private func persistServers() {
+        if let data = try? JSONEncoder().encode(servers) {
+            UserDefaults.standard.set(data, forKey: Keys.servers)
+        }
+        if let activeServerID {
+            UserDefaults.standard.set(activeServerID.uuidString, forKey: Keys.activeServerID)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Keys.activeServerID)
+        }
+    }
+
+    private func persistHistory() {
+        if let data = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(data, forKey: Keys.history)
+        }
+    }
+}

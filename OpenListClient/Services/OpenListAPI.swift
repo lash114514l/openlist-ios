@@ -1,0 +1,225 @@
+import Foundation
+import CryptoKit
+
+enum OpenListAPIError: LocalizedError {
+    case invalidServerURL
+    case network(Error)
+    case httpStatus(Int, String)
+    case serverError(Int, String)
+    case unauthorized(String)
+    case twoFactorRequired(String)
+    case passwordRequired(String)
+    case decoding(Error)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidServerURL:
+            return "服务器地址无效，请检查 http:// 或 https:// 地址。"
+        case .network(let err):
+            return "网络请求失败：\(err.localizedDescription)"
+        case .httpStatus(let code, let msg):
+            return msg.isEmpty ? "HTTP 错误 (\(code))" : "HTTP \(code)：\(msg)"
+        case .serverError(let code, let msg):
+            return msg.isEmpty ? "服务器返回错误 (\(code))" : "\(msg) (\(code))"
+        case .unauthorized(let msg):
+            return msg.isEmpty ? "未登录或 Token 已失效，请重新登录。" : msg
+        case .twoFactorRequired(let msg):
+            return msg.isEmpty ? "需要二步验证码 (2FA)。" : msg
+        case .passwordRequired:
+            return "该目录受密码保护，请输入访问密码。"
+        case .decoding(let err):
+            return "响应解析失败：\(err.localizedDescription)"
+        }
+    }
+}
+
+final class OpenListAPI {
+    private static let staticHashSalt = "https://github.com/alist-org/alist"
+
+    let baseURL: URL
+    private let token: String?
+    private let session: URLSession
+
+    init(baseURL: URL, token: String? = nil, session: URLSession? = nil) {
+        self.baseURL = baseURL
+        let trimmedToken = token?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.token = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.default
+            config.timeoutIntervalForRequest = 25
+            config.timeoutIntervalForResource = 60
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            self.session = URLSession(configuration: config)
+        }
+    }
+
+    static func staticHash(password: String) -> String {
+        let input = "\(password)-\(staticHashSalt)"
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func fetchPublicSettings() async throws -> [String: String] {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/public/settings") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let env: OpenListEnvelope<[String: String]> = try await send(request, includeAuth: false)
+        return env.data ?? [:]
+    }
+
+    func loginHash(username: String, password: String, otpCode: String = "") async throws -> String {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/auth/login/hash") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct LoginBody: Encodable {
+            let username: String
+            let password: String
+            let otp_code: String
+        }
+        let body = LoginBody(
+            username: username,
+            password: Self.staticHash(password: password),
+            otp_code: otpCode
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        let env: OpenListEnvelope<LoginTokenData> = try await send(request, includeAuth: false)
+        guard let token = env.data?.token, !token.isEmpty else {
+            throw OpenListAPIError.serverError(env.code, "登录响应缺少 token")
+        }
+        return token
+    }
+
+    func currentUser() async throws -> CurrentUserData {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/me") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let env: OpenListEnvelope<CurrentUserData> = try await send(request, includeAuth: true)
+        guard let data = env.data else {
+            throw OpenListAPIError.serverError(env.code, "用户信息为空")
+        }
+        return data
+    }
+
+    func listDirectory(path: String, password: String = "", refresh: Bool = false) async throws -> FsListResponse {
+        do {
+            return try await performListDirectory(path: path, password: password, refresh: refresh)
+        } catch OpenListAPIError.serverError(let code, let msg)
+            where refresh && code == 403 && msg.lowercased().contains("refresh") {
+            return try await performListDirectory(path: path, password: password, refresh: false)
+        }
+    }
+
+    private func performListDirectory(path: String, password: String, refresh: Bool) async throws -> FsListResponse {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/list") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct ListBody: Encodable {
+            let path: String
+            let password: String
+            let page: Int
+            let per_page: Int
+            let refresh: Bool
+        }
+        let body = ListBody(
+            path: PathUtils.normalizePath(path),
+            password: password,
+            page: 1,
+            per_page: 0,
+            refresh: refresh
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        do {
+            let env: OpenListEnvelope<FsListResponse> = try await send(request, includeAuth: true)
+            if let data = env.data {
+                return data
+            }
+            return try JSONDecoder().decode(FsListResponse.self, from: Data("{}".utf8))
+        } catch OpenListAPIError.serverError(let code, let msg)
+            where code == 403 && msg.lowercased().contains("password") {
+            throw OpenListAPIError.passwordRequired(path)
+        }
+    }
+
+    func getFile(path: String, password: String = "") async throws -> FsGetResponse {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/get") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct GetBody: Encodable {
+            let path: String
+            let password: String
+        }
+        let body = GetBody(
+            path: PathUtils.normalizePath(path),
+            password: password
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        do {
+            let env: OpenListEnvelope<FsGetResponse> = try await send(request, includeAuth: true)
+            guard let data = env.data else {
+                throw OpenListAPIError.serverError(env.code, "文件信息为空")
+            }
+            return data
+        } catch OpenListAPIError.serverError(let code, let msg)
+            where code == 403 && msg.lowercased().contains("password") {
+            throw OpenListAPIError.passwordRequired(path)
+        }
+    }
+
+    private func send<T: Decodable>(_ original: URLRequest, includeAuth: Bool) async throws -> OpenListEnvelope<T> {
+        var request = original
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if includeAuth, let token {
+            // OpenList expects the raw JWT/token in Authorization (NO "Bearer " prefix).
+            request.setValue(token, forHTTPHeaderField: "Authorization")
+        }
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw OpenListAPIError.network(error)
+        }
+
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let bodyText = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            if http.statusCode == 401 {
+                throw OpenListAPIError.unauthorized(bodyText)
+            }
+            throw OpenListAPIError.httpStatus(http.statusCode, bodyText)
+        }
+
+        let envelope: OpenListEnvelope<T>
+        do {
+            envelope = try JSONDecoder().decode(OpenListEnvelope<T>.self, from: data)
+        } catch {
+            throw OpenListAPIError.decoding(error)
+        }
+
+        if envelope.code == 200 {
+            return envelope
+        }
+        if envelope.code == 401 {
+            throw OpenListAPIError.unauthorized(envelope.message)
+        }
+        if envelope.code == 402 {
+            throw OpenListAPIError.twoFactorRequired(envelope.message)
+        }
+        throw OpenListAPIError.serverError(envelope.code, envelope.message)
+    }
+}

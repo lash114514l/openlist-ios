@@ -1,0 +1,270 @@
+import UIKit
+import AVFoundation
+import ImageIO
+
+actor ThumbnailFailureTracker {
+    private var failedKeys = Set<String>()
+
+    func isFailed(_ key: String) -> Bool {
+        failedKeys.contains(key)
+    }
+
+    func markFailed(_ key: String) {
+        failedKeys.insert(key)
+    }
+
+    func clearAll() {
+        failedKeys.removeAll()
+    }
+}
+
+final class ThumbnailLoader {
+    static let shared = ThumbnailLoader()
+
+    private let cache = DiskImageCache.shared
+    private let failureTracker = ThumbnailFailureTracker()
+    private let imageDownloadSemaphore = AsyncSemaphore(value: 6)
+    private let videoExtractSemaphore = AsyncSemaphore(value: 2)
+    private let session: URLSession
+
+    private static let avExtractableVideoExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "3gp"
+    ]
+
+    private init() {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.httpMaximumConnectionsPerHost = 6
+        session = URLSession(configuration: config)
+    }
+
+    static func cacheKey(serverID: UUID, path: String, object: OpenListObject) -> String {
+        let stamp = Int(object.modified.timeIntervalSince1970)
+        return "\(serverID.uuidString)|\(path)|\(object.size)|\(stamp)|\(object.thumb)"
+    }
+
+    func cachedImage(serverID: UUID, path: String, object: OpenListObject) -> UIImage? {
+        cache.image(forKey: Self.cacheKey(serverID: serverID, path: path, object: object))
+    }
+
+    func resetFailures() async {
+        await failureTracker.clearAll()
+    }
+
+    func loadThumbnail(
+        serverID: UUID,
+        serverBase: URL,
+        token: String?,
+        path: String,
+        folderPassword: String,
+        object: OpenListObject,
+        autoExtractVideoCover: Bool
+    ) async -> UIImage? {
+        let key = Self.cacheKey(serverID: serverID, path: path, object: object)
+        if let hit = cache.image(forKey: key) {
+            return hit
+        }
+        if await failureTracker.isFailed(key) {
+            return nil
+        }
+
+        // 1. Try server-provided thumb URL first (works for local FFmpeg & cloud drives).
+        if !object.thumb.isEmpty,
+           let thumbURL = PathUtils.resolveMediaURL(object.thumb, serverBase: serverBase) {
+            if let image = await fetchDownsampledImage(
+                url: thumbURL,
+                serverBase: serverBase,
+                token: token,
+                maxPixelSize: 640
+            ) {
+                cache.store(image, forKey: key)
+                return image
+            }
+        }
+
+        // 2. Fallback for images without server thumb (avoid huge RAW downloads while scrolling).
+        if object.isImage, object.size > 0, object.size <= 15 * 1024 * 1024 {
+            if let rawURL = await resolveStreamURL(
+                serverBase: serverBase,
+                token: token,
+                path: path,
+                folderPassword: folderPassword,
+                sign: object.sign
+            ),
+               let image = await fetchDownsampledImage(
+                url: rawURL,
+                serverBase: serverBase,
+                token: token,
+                maxPixelSize: 640
+               ) {
+                cache.store(image, forKey: key)
+                return image
+            }
+        }
+
+        // 3. Fallback for videos without server thumb: extract cover frame via AVAssetImageGenerator.
+        if object.isVideo,
+           autoExtractVideoCover,
+           Self.avExtractableVideoExtensions.contains(object.fileExtension) {
+            let extracted = await videoExtractSemaphore.withPermit { [weak self] () -> UIImage? in
+                guard let self, !Task.isCancelled else { return nil }
+                if let cachedAgain = self.cache.image(forKey: key) {
+                    return cachedAgain
+                }
+                guard let rawURL = await self.resolveStreamURL(
+                    serverBase: serverBase,
+                    token: token,
+                    path: path,
+                    folderPassword: folderPassword,
+                    sign: object.sign
+                ) else {
+                    return nil
+                }
+                return await self.extractVideoFrame(url: rawURL, serverBase: serverBase, token: token)
+            }
+            if let extracted {
+                cache.store(extracted, forKey: key)
+                return extracted
+            }
+        }
+
+        if !Task.isCancelled {
+            await failureTracker.markFailed(key)
+        }
+        return nil
+    }
+
+    func fetchFullImage(
+        serverBase: URL,
+        token: String?,
+        path: String,
+        folderPassword: String,
+        sign: String
+    ) async -> UIImage? {
+        guard let url = await resolveStreamURL(
+            serverBase: serverBase,
+            token: token,
+            path: path,
+            folderPassword: folderPassword,
+            sign: sign
+        ) else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 45
+        if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
+            request.setValue(token, forHTTPHeaderField: "Authorization")
+        }
+        do {
+            let (data, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return nil
+            }
+            return Self.downsample(data: data, maxPixelSize: 3200) ?? UIImage(data: data)
+        } catch {
+            return nil
+        }
+    }
+
+    private func fetchDownsampledImage(
+        url: URL,
+        serverBase: URL,
+        token: String?,
+        maxPixelSize: CGFloat
+    ) async -> UIImage? {
+        await imageDownloadSemaphore.withPermit {
+            guard !Task.isCancelled else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 18
+            if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
+                request.setValue(token, forHTTPHeaderField: "Authorization")
+            }
+            do {
+                let (data, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    return nil
+                }
+                guard !data.isEmpty else { return nil }
+                return Self.downsample(data: data, maxPixelSize: maxPixelSize)
+            } catch {
+                return nil
+            }
+        }
+    }
+
+    private func resolveStreamURL(
+        serverBase: URL,
+        token: String?,
+        path: String,
+        folderPassword: String,
+        sign: String
+    ) async -> URL? {
+        let api = OpenListAPI(baseURL: serverBase, token: token)
+        if let info = try? await api.getFile(path: path, password: folderPassword),
+           !info.rawURL.isEmpty,
+           let resolved = PathUtils.resolveMediaURL(info.rawURL, serverBase: serverBase) {
+            return resolved
+        }
+        return PathUtils.directDownloadURL(base: serverBase, path: path, sign: sign.isEmpty ? nil : sign)
+    }
+
+    private func extractVideoFrame(url: URL, serverBase: URL, token: String?) async -> UIImage? {
+        var options: [String: Any] = [:]
+        if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token]
+        }
+        let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 640, height: 640)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+
+        return await withTaskGroup(of: UIImage?.self) { group in
+            group.addTask {
+                do {
+                    let duration = try await asset.load(.duration)
+                    let seconds = CMTimeGetSeconds(duration)
+                    let targetSeconds: Double
+                    if seconds.isFinite && seconds > 2 {
+                        targetSeconds = min(max(seconds * 0.1, 1.0), 30.0)
+                    } else {
+                        targetSeconds = 0.5
+                    }
+                    let targetTime = CMTime(seconds: targetSeconds, preferredTimescale: 600)
+                    let (cgImage, _) = try await generator.image(at: targetTime)
+                    return UIImage(cgImage: cgImage)
+                } catch {
+                    return nil
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            generator.cancelAllCGImageGeneration()
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private static func downsample(data: Data, maxPixelSize: CGFloat) -> UIImage? {
+        let cfData = data as CFData
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(cfData, sourceOptions) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}

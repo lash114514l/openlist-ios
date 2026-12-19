@@ -1,0 +1,15 @@
+# Xcode / Build
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+build/
+*.ipa
+*.dSYM
+*.dSYM.zip
+
+# macOS / IDE
+.DS_Store
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+.swiftpm/
