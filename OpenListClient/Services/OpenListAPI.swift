@@ -250,6 +250,88 @@ final class OpenListAPI {
         return data
     }
 
+    func mkdir(path: String) async throws {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/mkdir") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct Body: Encodable { let path: String }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(path: PathUtils.normalizePath(path)))
+        let _: OpenListEnvelope<EmptyData> = try await send(request, includeAuth: true)
+    }
+
+    func rename(path: String, newName: String) async throws {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/rename") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct Body: Encodable { let path: String; let name: String }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(path: PathUtils.normalizePath(path), name: newName))
+        let _: OpenListEnvelope<EmptyData> = try await send(request, includeAuth: true)
+    }
+
+    func remove(dir: String, names: [String]) async throws {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/remove") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct Body: Encodable { let dir: String; let names: [String] }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(dir: PathUtils.normalizePath(dir), names: names))
+        let _: OpenListEnvelope<EmptyData> = try await send(request, includeAuth: true)
+    }
+
+    func move(srcDir: String, dstDir: String, names: [String]) async throws {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/move") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct Body: Encodable { let src_dir: String; let dst_dir: String; let names: [String] }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(
+            src_dir: PathUtils.normalizePath(srcDir),
+            dst_dir: PathUtils.normalizePath(dstDir),
+            names: names
+        ))
+        let _: OpenListEnvelope<EmptyData> = try await send(request, includeAuth: true)
+    }
+
+    func listSubdirectories(path: String, password: String = "") async throws -> [String] {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/dirs") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct Body: Encodable { let path: String; let password: String }
+        struct DirEntry: Decodable { let name: String }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(path: PathUtils.normalizePath(path), password: password))
+        let env: OpenListEnvelope<[DirEntry]> = try await send(request, includeAuth: true)
+        return (env.data ?? []).map(\.name)
+    }
+
+    func uploadFile(data: Data, remotePath: String, overwrite: Bool = true) async throws {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/put") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        let encodedPath = PathUtils.encodePathSegments(remotePath)
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 180
+        request.setValue(encodedPath, forHTTPHeaderField: "File-Path")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.setValue(overwrite ? "true" : "false", forHTTPHeaderField: "Overwrite")
+        request.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
+        request.httpBody = data
+        let _: OpenListEnvelope<EmptyData> = try await send(request, includeAuth: true)
+    }
+
     private func send<T: Decodable>(_ original: URLRequest, includeAuth: Bool) async throws -> OpenListEnvelope<T> {
         var request = original
         request.setValue("application/json", forHTTPHeaderField: "Accept")

@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import PhotosUI
+import UniformTypeIdentifiers
 
 struct GalleryPresentation: Identifiable {
     let id = UUID()
@@ -44,6 +46,17 @@ struct BrowserView: View {
     @State private var selectedIDs: Set<String> = []
     @State private var isBatchBusy: Bool = false
     @State private var pinchScaleAccumulator: CGFloat = 1.0
+    @State private var showNewFolderAlert: Bool = false
+    @State private var newFolderName: String = ""
+    @State private var renameTarget: OpenListObject?
+    @State private var renameText: String = ""
+    @State private var deleteTargets: [OpenListObject] = []
+    @State private var showDeleteConfirm: Bool = false
+    @State private var moveTargets: [OpenListObject] = []
+    @State private var showMoveSheet: Bool = false
+    @State private var showUploadPicker: Bool = false
+    @State private var uploadItems: [PhotosPickerItem] = []
+    @State private var uploadStatusText: String?
 
     private var normalizedPath: String { PathUtils.normalizePath(path) }
     private var isRootDirectory: Bool {
@@ -129,10 +142,33 @@ struct BrowserView: View {
                         isBusy: isBatchBusy,
                         onFavorite: batchFavoriteSelected,
                         onCopyLinks: { Task { await batchCopySelectedLinks() } },
-                        onSaveImages: { Task { await batchSaveSelectedImages() } }
+                        onSaveImages: { Task { await batchSaveSelectedImages() } },
+                        onMove: {
+                            moveTargets = selectedObjects
+                            showMoveSheet = true
+                        },
+                        onDelete: {
+                            deleteTargets = selectedObjects
+                            showDeleteConfirm = true
+                        }
                     )
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let uploadStatusText {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(uploadStatusText)
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .adaptiveGlassCapsule()
+                    .padding(.bottom, 24)
+                }
             }
 
             if isResolvingExternal {
@@ -189,6 +225,20 @@ struct BrowserView: View {
                 }
 
                 Menu {
+                    if canWrite {
+                        Button {
+                            newFolderName = ""
+                            showNewFolderAlert = true
+                        } label: {
+                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                        }
+                        Button {
+                            showUploadPicker = true
+                        } label: {
+                            Label("从相册上传", systemImage: "arrow.up.circle")
+                        }
+                        Divider()
+                    }
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             isSelectionMode = true
@@ -322,6 +372,60 @@ struct BrowserView: View {
         }
         .sheet(isPresented: $showGlobalSearch) {
             GlobalSearchView(server: server, startParent: normalizedPath)
+        }
+        .sheet(isPresented: $showMoveSheet) {
+            DirectoryPickerSheet(server: server, initialPath: normalizedPath) { dstDir in
+                let targets = moveTargets
+                moveTargets = []
+                Task { await performMove(items: targets, to: dstDir) }
+            }
+        }
+        .photosPicker(
+            isPresented: $showUploadPicker,
+            selection: $uploadItems,
+            maxSelectionCount: 10,
+            matching: .any(of: [.images, .videos])
+        )
+        .onChange(of: uploadItems) { newItems in
+            guard !newItems.isEmpty else { return }
+            let batch = newItems
+            uploadItems = []
+            Task { await performUploads(batch) }
+        }
+        .alert("新建文件夹", isPresented: $showNewFolderAlert) {
+            TextField("文件夹名称", text: $newFolderName)
+            Button("取消", role: .cancel) {}
+            Button("创建") {
+                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
+                Task { await performCreateFolder(name: name) }
+            }
+        }
+        .alert("重命名", isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        )) {
+            TextField("新名称", text: $renameText)
+            Button("取消", role: .cancel) { renameTarget = nil }
+            Button("确定") {
+                guard let target = renameTarget else { return }
+                let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                renameTarget = nil
+                guard !trimmed.isEmpty, trimmed != target.name else { return }
+                Task { await performRename(item: target, newName: trimmed) }
+            }
+        }
+        .confirmationDialog(
+            "确定从服务器永久删除选中的 \(deleteTargets.count) 项？",
+            isPresented: $showDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                let targets = deleteTargets
+                deleteTargets = []
+                Task { await performDelete(items: targets) }
+            }
+            Button("取消", role: .cancel) { deleteTargets = [] }
         }
         .fullScreenCover(item: $galleryPresentation) { presentation in
             ImageGalleryView(
@@ -801,6 +905,27 @@ struct BrowserView: View {
         } label: {
             Label("复制直链", systemImage: "doc.on.doc")
         }
+        if canWrite {
+            Divider()
+            Button {
+                renameText = item.name
+                renameTarget = item
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Button {
+                moveTargets = [item]
+                showMoveSheet = true
+            } label: {
+                Label("移动到...", systemImage: "folder")
+            }
+            Button(role: .destructive) {
+                deleteTargets = [item]
+                showDeleteConfirm = true
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
     }
 
     private func handleTap(item: OpenListObject) {
@@ -1000,6 +1125,84 @@ struct BrowserView: View {
             return resolved
         }
         return PathUtils.directDownloadURL(base: baseURL, path: itemPath, sign: item.sign.isEmpty ? nil : item.sign)
+    }
+
+    private func performCreateFolder(name: String) async {
+        guard let api = appState.api(for: server) else { return }
+        do {
+            try await api.mkdir(path: PathUtils.join(directory: normalizedPath, name: name))
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            await loadDirectory(forceRefresh: true)
+        } catch {
+            actionAlertMessage = "创建失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func performRename(item: OpenListObject, newName: String) async {
+        guard let api = appState.api(for: server) else { return }
+        do {
+            try await api.rename(path: PathUtils.join(directory: normalizedPath, name: item.name), newName: newName)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            await loadDirectory(forceRefresh: true)
+        } catch {
+            actionAlertMessage = "重命名失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func performDelete(items targets: [OpenListObject]) async {
+        guard let api = appState.api(for: server), !targets.isEmpty else { return }
+        isBatchBusy = true
+        defer { isBatchBusy = false }
+        do {
+            try await api.remove(dir: normalizedPath, names: targets.map(\.name))
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            isSelectionMode = false
+            selectedIDs.removeAll()
+            await loadDirectory(forceRefresh: true)
+        } catch {
+            actionAlertMessage = "删除失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func performMove(items targets: [OpenListObject], to dstDir: String) async {
+        guard let api = appState.api(for: server), !targets.isEmpty else { return }
+        guard PathUtils.normalizePath(dstDir) != normalizedPath else { return }
+        isBatchBusy = true
+        defer { isBatchBusy = false }
+        do {
+            try await api.move(srcDir: normalizedPath, dstDir: dstDir, names: targets.map(\.name))
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            isSelectionMode = false
+            selectedIDs.removeAll()
+            await loadDirectory(forceRefresh: true)
+        } catch {
+            actionAlertMessage = "移动失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func performUploads(_ pickerItems: [PhotosPickerItem]) async {
+        guard let api = appState.api(for: server) else { return }
+        var succeeded = 0
+        for (idx, item) in pickerItems.enumerated() {
+            uploadStatusText = "正在上传 \(idx + 1) / \(pickerItems.count)..."
+            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+            let stamp = Int(Date().timeIntervalSince1970)
+            let remoteName = "ios_\(stamp)_\(idx + 1).\(ext)"
+            let remotePath = PathUtils.join(directory: normalizedPath, name: remoteName)
+            do {
+                try await api.uploadFile(data: data, remotePath: remotePath, overwrite: true)
+                succeeded += 1
+            } catch {
+                actionAlertMessage = "部分文件上传失败：\(error.localizedDescription)"
+            }
+        }
+        uploadStatusText = nil
+        if succeeded > 0 {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            await loadDirectory(forceRefresh: true)
+            actionAlertMessage = "成功上传 \(succeeded) 个文件。"
+        }
     }
 
     private func shortDate(_ date: Date) -> String {
