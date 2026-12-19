@@ -628,230 +628,174 @@ struct VideoPlayerView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                ZStack {
-                    Color.black
+        GeometryReader { rootGeo in
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-                    if let player = controller.player {
-                        if useSystemPlayer {
-                            NativeAVPlayerView(player: player)
-                        } else {
-                            TheaterPlayerStage(
-                                player: player,
-                                title: currentObject?.name ?? "",
-                                isPlaying: controller.isPlaying,
-                                currentTime: controller.currentTimeSeconds,
-                                duration: controller.durationSeconds,
-                                bufferedRatio: controller.bufferedRatio,
-                                playbackRate: controller.playbackRate,
-                                subtitleText: controller.activeSubtitleText,
-                                subtitleFontScale: appState.subtitleFontScale,
-                                videoGravity: $videoGravity,
-                                isFullscreen: $isFullscreen,
-                                pipController: $pipController,
-                                onTogglePlay: { controller.togglePlayPause() },
-                                onSeekTo: { controller.seekTo($0) },
-                                onChangeRate: { controller.setPlaybackRate($0) },
-                                onSwitchToSystemPlayer: { useSystemPlayer = true }
-                            )
+                VStack(spacing: 0) {
+                    if !isFullscreen {
+                        portraitHeaderBar
+                    }
+
+                    ZStack {
+                        Color.black.ignoresSafeArea(edges: isFullscreen ? .all : [])
+
+                        if let player = controller.player {
+                            if useSystemPlayer {
+                                NativeAVPlayerView(player: player)
+                                    .ignoresSafeArea(edges: isFullscreen ? .all : [])
+                            } else {
+                                TheaterPlayerStage(
+                                    player: player,
+                                    title: currentObject?.name ?? "",
+                                    isPlaying: controller.isPlaying,
+                                    currentTime: controller.currentTimeSeconds,
+                                    duration: controller.durationSeconds,
+                                    bufferedRatio: controller.bufferedRatio,
+                                    playbackRate: controller.playbackRate,
+                                    subtitleText: controller.activeSubtitleText,
+                                    subtitleFontScale: appState.subtitleFontScale,
+                                    videoGravity: $videoGravity,
+                                    isFullscreen: $isFullscreen,
+                                    pipController: $pipController,
+                                    onTogglePlay: { controller.togglePlayPause() },
+                                    onSeekTo: { controller.seekTo($0) },
+                                    onChangeRate: { controller.setPlaybackRate($0) },
+                                    onSwitchToSystemPlayer: { useSystemPlayer = true }
+                                )
+                            }
                         }
-                    }
 
-                    // External SRT/VTT subtitle overlay (when using stock AVPlayerViewController)
-                    if useSystemPlayer, let subText = controller.activeSubtitleText, !subText.isEmpty {
-                        VStack {
-                            Spacer()
-                            Text(subText)
-                                .font(.system(size: 16 * appState.subtitleFontScale, weight: .semibold))
-                                .foregroundColor(.white)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(Color.black.opacity(0.68))
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .padding(.horizontal, 16)
-                                .padding(.bottom, 42)
+                        // External SRT/VTT subtitle overlay (when using stock AVPlayerViewController)
+                        if useSystemPlayer, let subText = controller.activeSubtitleText, !subText.isEmpty {
+                            VStack {
+                                Spacer()
+                                Text(subText)
+                                    .font(.system(size: 16 * appState.subtitleFontScale, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 5)
+                                    .background(Color.black.opacity(0.68))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .padding(.horizontal, 16)
+                                    .padding(.bottom, 42)
+                            }
+                            .allowsHitTesting(false)
                         }
-                        .allowsHitTesting(false)
-                    }
 
-                    if controller.isLoading || controller.isTryingTranscode {
-                        VStack(spacing: 10) {
-                            ProgressView()
-                                .tint(.white)
-                            Text(controller.isTryingTranscode ? "正在请求服务端转码..." : "正在缓冲...")
-                                .font(.caption)
-                                .foregroundColor(.white.opacity(0.85))
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 14)
-                        .adaptiveGlassRect(cornerRadius: 16, tint: .black.opacity(0.35), clear: true)
-                    }
-
-                    if let errorMessage = controller.errorMessage {
-                        playbackErrorOverlay(message: errorMessage)
-                    }
-
-                    if showResumePill, let resumed = controller.resumedFromSeconds {
-                        VStack {
-                            Spacer()
-                            HStack(spacing: 10) {
-                                Image(systemName: "clock.arrow.circlepath")
+                        if controller.isLoading || controller.isTryingTranscode {
+                            VStack(spacing: 10) {
+                                ProgressView()
+                                    .tint(.white)
+                                Text(controller.isTryingTranscode ? "正在请求服务端转码..." : "正在缓冲...")
                                     .font(.caption)
                                     .foregroundColor(.white.opacity(0.85))
-                                Text("已续播至 \(Formatters.duration(resumed))")
-                                    .font(.caption.weight(.medium).monospacedDigit())
-                                    .foregroundColor(.white)
-                                Button("从头播放") {
-                                    showResumePill = false
-                                    controller.restartFromBeginning()
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 14)
+                            .adaptiveGlassRect(cornerRadius: 16, tint: .black.opacity(0.35), clear: true)
+                        }
+
+                        if let errorMessage = controller.errorMessage {
+                            playbackErrorOverlay(message: errorMessage)
+                        }
+
+                        if showResumePill, let resumed = controller.resumedFromSeconds {
+                            VStack {
+                                Spacer()
+                                HStack(spacing: 10) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.caption)
+                                        .foregroundColor(.white.opacity(0.85))
+                                    Text("已续播至 \(Formatters.duration(resumed))")
+                                        .font(.caption.weight(.medium).monospacedDigit())
+                                        .foregroundColor(.white)
+                                    Button("从头播放") {
+                                        showResumePill = false
+                                        controller.restartFromBeginning()
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.cyan)
                                 }
-                                .font(.caption.bold())
-                                .foregroundColor(.cyan)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .adaptiveGlassCapsule(tint: .black.opacity(0.35), interactive: true, clear: true)
+                                .padding(.bottom, isFullscreen ? 58 : 54)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .adaptiveGlassCapsule(tint: .black.opacity(0.35), interactive: true, clear: true)
-                            .padding(.bottom, 54)
-                        }
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-                    }
-                }
-                .aspectRatio(isFullscreen ? nil : 16.0 / 9.0, contentMode: .fit)
-                .frame(maxWidth: .infinity, maxHeight: isFullscreen ? .infinity : nil)
-                .ignoresSafeArea(edges: isFullscreen ? .all : [])
-
-                if !isFullscreen {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        titleAndMetaSection
-
-                        if downloader.isDownloading {
-                            downloadProgressCard
-                        }
-
-                        if playlist.count > 1 {
-                            episodeNavigationSection
-                        }
-
-                        if controller.isLoadingStoryboard || !controller.storyboardFrames.isEmpty {
-                            storyboardSection
-                        }
-
-                        if !controller.subtitleFiles.isEmpty {
-                            subtitleControlSection
-                        }
-
-                        externalPlayerSection
-
-                        if !controller.relatedFiles.isEmpty {
-                            relatedFilesSection
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
                         }
                     }
-                    .padding(16)
-                }
-                .background(AmbientGlassBackground())
-                .adaptiveSoftScrollEdge()
-                }
-            }
-            .navigationTitle(controller.isUsingTranscode ? "转码播放中" : "视频播放")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(isFullscreen ? .hidden : .visible, for: .navigationBar)
-            .statusBarHidden(isFullscreen)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") {
-                        downloader.cancel()
-                        controller.teardown(saveProgress: true)
-                        dismiss()
-                    }
-                }
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button {
-                        guard let obj = currentObject else { return }
-                        let added = appState.toggleFavorite(server: server, path: currentPath, object: obj)
-                        showToast(added ? "已加入收藏" : "已取消收藏")
-                    } label: {
-                        Image(systemName: isFav ? "star.fill" : "star")
-                            .foregroundColor(isFav ? .yellow : .primary)
-                    }
+                    .frame(
+                        maxWidth: .infinity,
+                        minHeight: isFullscreen ? nil : rootGeo.size.width * 9.0 / 16.0,
+                        maxHeight: isFullscreen ? .infinity : rootGeo.size.width * 9.0 / 16.0
+                    )
 
-                    Menu {
-                        if let url = controller.streamURL {
-                            Button {
-                                UIPasteboard.general.string = url.absoluteString
-                                showToast("已复制直链")
-                            } label: {
-                                Label("复制播放直链", systemImage: "doc.on.doc")
-                            }
-                            Button {
-                                showShareSheet = true
-                            } label: {
-                                Label("分享链接", systemImage: "square.and.arrow.up")
-                            }
-                            if !controller.isUsingTranscode, let obj = currentObject {
-                                if let url = controller.streamURL, !url.isFileURL {
-                                    Button {
-                                        OfflineManager.shared.enqueue(
-                                            server: server,
-                                            path: currentPath,
-                                            object: obj,
-                                            remoteURL: url,
-                                            token: appState.token(for: server)
-                                        )
-                                        showToast("已加入离线下载队列")
-                                    } label: {
-                                        Label("下载离线缓存", systemImage: "arrow.down.circle.fill")
-                                    }
-                                    Button {
-                                        saveVideoToPhotos(url: url)
-                                    } label: {
-                                        Label("保存视频到相册", systemImage: "square.and.arrow.down")
-                                    }
-                                    .disabled(downloader.isDownloading)
+                    if !isFullscreen {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                titleAndMetaSection
+
+                                if downloader.isDownloading {
+                                    downloadProgressCard
+                                }
+
+                                if playlist.count > 1 {
+                                    episodeNavigationSection
+                                }
+
+                                if controller.isLoadingStoryboard || !controller.storyboardFrames.isEmpty {
+                                    storyboardSection
+                                }
+
+                                if !controller.subtitleFiles.isEmpty {
+                                    subtitleControlSection
+                                }
+
+                                externalPlayerSection
+
+                                if !controller.relatedFiles.isEmpty {
+                                    relatedFilesSection
                                 }
                             }
+                            .padding(16)
                         }
-                        Divider()
-                        Button {
-                            Task { await controller.tryTranscodeFallback() }
-                        } label: {
-                            Label("尝试服务端 HLS 转码", systemImage: "wand.and.stars")
-                        }
-                        Button {
-                            useSystemPlayer.toggle()
-                        } label: {
-                            Label(
-                                useSystemPlayer ? "切换为手势影院播放器" : "切换为系统原生播放器",
-                                systemImage: useSystemPlayer ? "hand.draw" : "rectangle.inset.filled"
-                            )
-                        }
-                        Button {
-                            controller.restartFromBeginning()
-                        } label: {
-                            Label("从头播放", systemImage: "backward.end.fill")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
+                        .background(AmbientGlassBackground())
+                        .adaptiveSoftScrollEdge()
                     }
                 }
-            }
-            .overlay(alignment: .bottom) {
+
                 if let toastMessage {
-                    Text(toastMessage)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .adaptiveGlassCapsule(tint: .black.opacity(0.35), clear: true)
-                        .padding(.bottom, 26)
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    VStack {
+                        Spacer()
+                        Text(toastMessage)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .adaptiveGlassCapsule(tint: .black.opacity(0.35), clear: true)
+                            .padding(.bottom, 26)
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    }
+                }
+            }
+            .onChange(of: rootGeo.size) { newSize in
+                guard UIDevice.current.userInterfaceIdiom == .phone,
+                      newSize.width > 0, newSize.height > 0 else { return }
+                let isLandscape = newSize.width > newSize.height
+                if isLandscape && !isFullscreen {
+                    isFullscreen = true
+                } else if !isLandscape && isFullscreen {
+                    isFullscreen = false
                 }
             }
         }
+        .statusBarHidden(isFullscreen)
+        .persistentSystemOverlays(isFullscreen ? .hidden : .automatic)
         .preferredColorScheme(.dark)
         .onAppear {
+            OrientationHelper.unlockAll()
             controller.configure(appState: appState)
             controller.onVideoEnded = {
                 if appState.autoPlayNext, currentIndex < playlist.count - 1 {
@@ -862,9 +806,7 @@ struct VideoPlayerView: View {
             Task { await loadCurrentVideo() }
         }
         .onDisappear {
-            if isFullscreen {
-                OrientationHelper.request(landscape: false)
-            }
+            OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
             downloader.cancel()
             controller.teardown(saveProgress: true)
         }
@@ -881,6 +823,107 @@ struct VideoPlayerView: View {
                 ActivityShareSheet(items: [url])
             }
         }
+    }
+
+    private var portraitHeaderBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
+                downloader.cancel()
+                controller.teardown(saveProgress: true)
+                dismiss()
+            } label: {
+                Text("关闭")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .adaptiveGlassCapsule(tint: .white.opacity(0.12), interactive: true, clear: true)
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            Text(controller.isUsingTranscode ? "转码播放中" : "视频播放")
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.white)
+
+            Spacer()
+
+            HStack(spacing: 8) {
+                Button {
+                    guard let obj = currentObject else { return }
+                    let added = appState.toggleFavorite(server: server, path: currentPath, object: obj)
+                    showToast(added ? "已加入收藏" : "已取消收藏")
+                } label: {
+                    Image(systemName: isFav ? "star.fill" : "star")
+                        .font(.body)
+                        .foregroundColor(isFav ? .yellow : .white)
+                }
+
+                Menu {
+                    if let url = controller.streamURL {
+                        Button {
+                            UIPasteboard.general.string = url.absoluteString
+                            showToast("已复制直链")
+                        } label: {
+                            Label("复制播放直链", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            showShareSheet = true
+                        } label: {
+                            Label("分享链接", systemImage: "square.and.arrow.up")
+                        }
+                        if !controller.isUsingTranscode, let obj = currentObject, !url.isFileURL {
+                            Button {
+                                OfflineManager.shared.enqueue(
+                                    server: server,
+                                    path: currentPath,
+                                    object: obj,
+                                    remoteURL: url,
+                                    token: appState.token(for: server)
+                                )
+                                showToast("已加入离线下载队列")
+                            } label: {
+                                Label("下载离线缓存", systemImage: "arrow.down.circle.fill")
+                            }
+                            Button {
+                                saveVideoToPhotos(url: url)
+                            } label: {
+                                Label("保存视频到相册", systemImage: "square.and.arrow.down")
+                            }
+                            .disabled(downloader.isDownloading)
+                        }
+                    }
+                    Divider()
+                    Button {
+                        Task { await controller.tryTranscodeFallback() }
+                    } label: {
+                        Label("尝试服务端 HLS 转码", systemImage: "wand.and.stars")
+                    }
+                    Button {
+                        useSystemPlayer.toggle()
+                    } label: {
+                        Label(
+                            useSystemPlayer ? "切换为手势影院播放器" : "切换为系统原生播放器",
+                            systemImage: useSystemPlayer ? "hand.draw" : "rectangle.inset.filled"
+                        )
+                    }
+                    Button {
+                        controller.restartFromBeginning()
+                    } label: {
+                        Label("从头播放", systemImage: "backward.end.fill")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.body)
+                        .foregroundColor(.white)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.black)
     }
 
     private var titleAndMetaSection: some View {

@@ -104,15 +104,58 @@ struct GesturePlayerLayerView: UIViewRepresentable {
 }
 
 enum OrientationHelper {
+    private static var unlockTask: Task<Void, Never>?
+
     @MainActor
-    static func request(landscape: Bool) {
+    static func request(landscape: Bool, allowAutoRotateAfter: Bool = false) {
+        unlockTask?.cancel()
+        let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
+        AppDelegate.orientationLock = mask
+
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            return
+        }
+
+        if let rootVC = scene.windows.first(where: \.isKeyWindow)?.rootViewController ?? scene.windows.first?.rootViewController {
+            notifyOrientationUpdate(rootVC)
+        }
+
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+
+        if allowAutoRotateAfter {
+            unlockTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard !Task.isCancelled else { return }
+                unlockAll()
+            }
+        }
+    }
+
+    @MainActor
+    static func unlockAll() {
+        unlockTask?.cancel()
+        AppDelegate.orientationLock = .allButUpsideDown
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first else {
             return
         }
-        let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        if let rootVC = scene.windows.first(where: \.isKeyWindow)?.rootViewController ?? scene.windows.first?.rootViewController {
+            notifyOrientationUpdate(rootVC)
+        }
+    }
+
+    @MainActor
+    private static func notifyOrientationUpdate(_ vc: UIViewController) {
+        vc.setNeedsUpdateOfSupportedInterfaceOrientations()
+        var cursor = vc.presentedViewController
+        while let current = cursor {
+            current.setNeedsUpdateOfSupportedInterfaceOrientations()
+            cursor = current.presentedViewController
+        }
     }
 }
 
@@ -171,127 +214,145 @@ struct TheaterPlayerStage: View {
     private let availableRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.black
+        ZStack {
+            // Video & gesture surface fills edge-to-edge even behind Dynamic Island / notch
+            GeometryReader { geo in
+                ZStack {
+                    Color.black
 
-                GesturePlayerLayerView(
-                    player: player,
-                    videoGravity: videoGravity,
-                    pipController: $pipController
-                )
-
-                // Gesture capture plane
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(
-                        SpatialTapGesture(count: 2)
-                            .onEnded { value in
-                                guard !isLocked else {
-                                    revealControlsTemporarily()
-                                    return
-                                }
-                                let relX = value.location.x / max(1, geo.size.width)
-                                if relX < 0.35 {
-                                    skip(by: -10)
-                                } else if relX > 0.65 {
-                                    skip(by: 10)
-                                } else {
-                                    onTogglePlay()
-                                    revealControlsTemporarily()
-                                }
-                            }
-                    )
-                    .simultaneousGesture(
-                        SpatialTapGesture(count: 1)
-                            .onEnded { _ in
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showControls.toggle()
-                                }
-                                if showControls {
-                                    scheduleAutoHide()
-                                }
-                            }
-                    )
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 12)
-                            .onChanged { value in
-                                guard !isLocked, !isSpeedBoosting else { return }
-                                handleDragChanged(value, size: geo.size)
-                            }
-                            .onEnded { _ in
-                                handleDragEnded()
-                            }
-                    )
-                    .simultaneousGesture(
-                        LongPressGesture(minimumDuration: 0.35)
-                            .onEnded { _ in
-                                guard !isLocked, isPlaying else { return }
-                                beginSpeedBoost()
-                            }
-                    )
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 0)
-                            .onEnded { _ in
-                                if isSpeedBoosting {
-                                    endSpeedBoost()
-                                }
-                            }
+                    GesturePlayerLayerView(
+                        player: player,
+                        videoGravity: videoGravity,
+                        pipController: $pipController
                     )
 
-                // Subtitle overlay (non-blocking)
-                if let subtitleText, !subtitleText.isEmpty {
+                    // Gesture capture plane
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            SpatialTapGesture(count: 2)
+                                .onEnded { value in
+                                    guard !isLocked else {
+                                        revealControlsTemporarily()
+                                        return
+                                    }
+                                    let relX = value.location.x / max(1, geo.size.width)
+                                    if relX < 0.35 {
+                                        skip(by: -10)
+                                    } else if relX > 0.65 {
+                                        skip(by: 10)
+                                    } else {
+                                        onTogglePlay()
+                                        revealControlsTemporarily()
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            SpatialTapGesture(count: 1)
+                                .onEnded { _ in
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showControls.toggle()
+                                    }
+                                    if showControls {
+                                        scheduleAutoHide()
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 12)
+                                .onChanged { value in
+                                    guard !isLocked, !isSpeedBoosting else { return }
+                                    handleDragChanged(value, size: geo.size)
+                                }
+                                .onEnded { _ in
+                                    handleDragEnded()
+                                }
+                        )
+                        .simultaneousGesture(
+                            LongPressGesture(minimumDuration: 0.35)
+                                .onEnded { _ in
+                                    guard !isLocked, isPlaying else { return }
+                                    beginSpeedBoost()
+                                }
+                        )
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 0)
+                                .onEnded { _ in
+                                    if isSpeedBoosting {
+                                        endSpeedBoost()
+                                    }
+                                }
+                        )
+                }
+            }
+            .ignoresSafeArea(edges: isFullscreen ? .all : [])
+
+            // Top/bottom scrims span edge-to-edge in fullscreen without clipping controls
+            if showControls && !isLocked {
+                VStack {
+                    LinearGradient(colors: [.black.opacity(0.68), .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: isFullscreen ? 86 : 56)
+                    Spacer()
+                    LinearGradient(colors: [.clear, .black.opacity(0.76)], startPoint: .top, endPoint: .bottom)
+                        .frame(height: isFullscreen ? 94 : 62)
+                }
+                .allowsHitTesting(false)
+                .ignoresSafeArea(edges: isFullscreen ? .all : [])
+                .transition(.opacity)
+            }
+
+            // Subtitle overlay respects safe area so text never clips under Home Indicator
+            if let subtitleText, !subtitleText.isEmpty {
+                VStack {
+                    Spacer()
+                    Text(subtitleText)
+                        .font(.system(size: 16 * subtitleFontScale, weight: .semibold))
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.68))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, showControls && !isLocked ? 66 : (isFullscreen ? 14 : 18))
+                }
+                .allowsHitTesting(false)
+            }
+
+            // Controls HUD stays cleanly inside safe area (away from notch / Dynamic Island / rounded corners)
+            if showControls {
+                if isLocked {
                     VStack {
                         Spacer()
-                        Text(subtitleText)
-                            .font(.system(size: 16 * subtitleFontScale, weight: .semibold))
-                            .foregroundColor(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.68))
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .padding(.horizontal, 18)
-                            .padding(.bottom, showControls && !isLocked ? 66 : 18)
-                    }
-                    .allowsHitTesting(false)
-                }
-
-                // Controls HUD
-                if showControls {
-                    if isLocked {
-                        VStack {
-                            Spacer()
-                            HStack {
-                                Button {
-                                    isLocked = false
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    scheduleAutoHide()
-                                } label: {
-                                    Image(systemName: "lock.fill")
-                                        .font(.body.weight(.semibold))
-                                        .foregroundColor(.yellow)
-                                        .frame(width: 40, height: 40)
-                                        .adaptiveGlassCircle(tint: .black.opacity(0.42), interactive: true, clear: true)
-                                }
-                                .padding(.leading, 14)
-                                Spacer()
+                        HStack {
+                            Button {
+                                isLocked = false
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                scheduleAutoHide()
+                            } label: {
+                                Image(systemName: "lock.fill")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundColor(.yellow)
+                                    .frame(width: 42, height: 42)
+                                    .adaptiveGlassCircle(tint: .black.opacity(0.42), interactive: true, clear: true)
                             }
+                            .padding(.leading, isFullscreen ? 16 : 14)
                             Spacer()
                         }
-                        .transition(.opacity)
-                    } else {
-                        controlsOverlay
-                            .transition(.opacity)
+                        Spacer()
                     }
+                    .transition(.opacity)
+                } else {
+                    controlsOverlay
+                        .transition(.opacity)
                 }
+            }
 
-                // Transient gesture HUD (brightness / volume / seek / skip / 2x)
-                if let hud {
-                    gestureHUDView(hud)
-                        .allowsHitTesting(false)
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-                }
+            // Transient gesture HUD (brightness / volume / seek / skip / 2x)
+            if let hud {
+                gestureHUDView(hud)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
         }
         .onAppear {
@@ -391,11 +452,8 @@ struct TheaterPlayerStage: View {
                         .adaptiveGlassCapsule(tint: .black.opacity(0.32), interactive: true, clear: true)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .background(
-                LinearGradient(colors: [.black.opacity(0.65), .clear], startPoint: .top, endPoint: .bottom)
-            )
+            .padding(.horizontal, isFullscreen ? 16 : 12)
+            .padding(.top, isFullscreen ? 10 : 10)
 
             Spacer()
 
@@ -502,11 +560,8 @@ struct TheaterPlayerStage: View {
                         .frame(width: 30, height: 30)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
-            .background(
-                LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom)
-            )
+            .padding(.horizontal, isFullscreen ? 16 : 12)
+            .padding(.bottom, isFullscreen ? 6 : 8)
         }
     }
 
@@ -652,10 +707,9 @@ struct TheaterPlayerStage: View {
     }
 
     private func toggleFullscreen() {
-        withAnimation(.easeInOut(duration: 0.25)) {
-            isFullscreen.toggle()
-        }
-        OrientationHelper.request(landscape: isFullscreen)
+        let next = !isFullscreen
+        isFullscreen = next
+        OrientationHelper.request(landscape: next, allowAutoRotateAfter: !next)
         scheduleAutoHide()
     }
 
