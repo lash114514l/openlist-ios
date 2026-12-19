@@ -154,6 +154,7 @@ struct ImageGalleryView: View {
         .preferredColorScheme(.dark)
         .statusBarHidden(!showHUD)
         .onAppear {
+            AppLogger.shared.info("Gallery", "ImageGalleryView appear dir=\(directoryPath) count=\(images.count) startIndex=\(startIndex) name=\(currentObject?.name ?? "nil")")
             recordCurrentImage()
             prefetchAdjacentImages()
         }
@@ -720,6 +721,7 @@ private struct GalleryImagePage: View {
             onImageLoaded(payload.image, payload.exif)
         } else if previewImage == nil {
             failed = true
+            AppLogger.shared.warn("Gallery", "Full image load failed path=\(path)")
         }
     }
 }

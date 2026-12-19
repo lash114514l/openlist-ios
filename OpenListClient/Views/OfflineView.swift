@@ -62,7 +62,6 @@ struct OfflineSectionView: View {
     @ObservedObject private var offline = OfflineManager.shared
     @State private var playingVideo: OfflineLocalVideoSheet?
     @State private var theaterVideo: VideoPresentation?
-    @State private var theaterServer: ServerConfig?
     @State private var viewingImage: OfflineLocalImageSheet?
     @State private var genericPreviewPresentation: GenericFilePreviewPresentation?
     @State private var shareURL: URL?
@@ -129,8 +128,8 @@ struct OfflineSectionView: View {
                                                 modified: record.downloadedAt,
                                                 type: OpenListFileKind.video.rawValue
                                             )
-                                            theaterServer = server
                                             theaterVideo = VideoPresentation(
+                                                server: server,
                                                 playlist: [obj],
                                                 startIndex: 0,
                                                 directoryPath: PathUtils.parentDirectory(of: record.path)
@@ -242,14 +241,12 @@ struct OfflineSectionView: View {
             sheet
         }
         .fullScreenCover(item: $theaterVideo) { pres in
-            if let server = theaterServer {
-                VideoPlayerView(
-                    server: server,
-                    directoryPath: pres.directoryPath,
-                    playlist: pres.playlist,
-                    startIndex: pres.startIndex
-                )
-            }
+            VideoPlayerView(
+                server: pres.server,
+                directoryPath: pres.directoryPath,
+                playlist: pres.playlist,
+                startIndex: pres.startIndex
+            )
         }
         .fullScreenCover(item: $genericPreviewPresentation) { pres in
             GenericFilePreviewDispatcher(presentation: pres)

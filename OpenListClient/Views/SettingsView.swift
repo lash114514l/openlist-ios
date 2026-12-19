@@ -244,6 +244,11 @@ struct SettingsView: View {
                     Text("iOS 16.0（iOS 26 启用液态玻璃）")
                         .foregroundColor(.secondary)
                 }
+                NavigationLink {
+                    LogViewerView()
+                } label: {
+                    Label("运行日志（诊断排查）", systemImage: "doc.text.magnifyingglass")
+                }
             } header: {
                 Text("关于")
             }

@@ -19,6 +19,7 @@ struct ContentView: View {
         }
         .onAppear {
             lockManager.syncLockWindow()
+            AppLogger.shared.info("App", "ContentView appear servers=\(appState.servers.count) history=\(appState.history.count) favorites=\(appState.favorites.count)")
         }
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .background {

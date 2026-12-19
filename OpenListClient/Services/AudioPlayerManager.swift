@@ -165,6 +165,7 @@ final class AudioPlayerManager: ObservableObject {
                 if observedItem.status == .failed {
                     self.isPlaying = false
                     self.errorMessage = observedItem.error?.localizedDescription ?? "音频加载失败"
+                    AppLogger.shared.error("Audio", "Item failed title=\(track.title) err=\(self.errorMessage ?? "unknown")")
                     self.updateNowPlaying()
                 }
             }
@@ -219,6 +220,7 @@ final class AudioPlayerManager: ObservableObject {
             }
         }
 
+        AppLogger.shared.info("Audio", "Start track title=\(track.title) url=\(AppLogger.safeURLString(track.url))")
         player = newPlayer
         currentTime = 0
         duration = 0

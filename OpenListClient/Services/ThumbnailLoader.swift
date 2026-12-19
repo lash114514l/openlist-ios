@@ -3,22 +3,28 @@ import AVFoundation
 import ImageIO
 
 actor ThumbnailFailureTracker {
-    private var failedKeys = Set<String>()
+    private var failedAt: [String: Date] = [:]
+    private let ttl: TimeInterval = 60
 
     func isFailed(_ key: String) -> Bool {
-        failedKeys.contains(key)
+        guard let date = failedAt[key] else { return false }
+        if Date().timeIntervalSince(date) > ttl {
+            failedAt.removeValue(forKey: key)
+            return false
+        }
+        return true
     }
 
     func markFailed(_ key: String) {
-        failedKeys.insert(key)
+        failedAt[key] = Date()
     }
 
     func clear(key: String) {
-        failedKeys.remove(key)
+        failedAt.removeValue(forKey: key)
     }
 
     func clearAll() {
-        failedKeys.removeAll()
+        failedAt.removeAll()
     }
 }
 
@@ -88,9 +94,14 @@ final class ThumbnailLoader {
         session = URLSession(configuration: config)
     }
 
+    /// Canonical key shared across BrowserView, RecentView (history/favorites), and Search
+    /// so entries with changing `lastOpenedAt`/`addedAt` timestamps still hit cached covers.
     static func cacheKey(serverID: UUID, path: String, object: OpenListObject) -> String {
-        let stamp = Int(object.modified.timeIntervalSince1970)
-        return "\(serverID.uuidString)|\(path)|\(object.size)|\(stamp)|\(object.thumb)"
+        let normalized = PathUtils.normalizePath(path)
+        if object.size > 0 {
+            return "\(serverID.uuidString)|\(normalized)|\(object.size)"
+        }
+        return "\(serverID.uuidString)|\(normalized)"
     }
 
     func memoryCachedImage(serverID: UUID, path: String, object: OpenListObject) -> UIImage? {
@@ -134,6 +145,7 @@ final class ThumbnailLoader {
             guard let self else { return nil }
             return await self.performLoadThumbnail(
                 key: key,
+                serverID: serverID,
                 serverBase: serverBase,
                 token: token,
                 path: path,
@@ -147,6 +159,7 @@ final class ThumbnailLoader {
 
     private func performLoadThumbnail(
         key: String,
+        serverID: UUID,
         serverBase: URL,
         token: String?,
         path: String,
@@ -157,6 +170,25 @@ final class ThumbnailLoader {
     ) async -> UIImage? {
         if let hit = cache.image(forKey: key) {
             return hit
+        }
+
+        // 0. If an offline local file exists, generate cover locally without touching the network.
+        let localFile = await MainActor.run {
+            OfflineManager.shared.localURL(serverID: serverID, path: path)
+        }
+        if let localFile {
+            if object.isImage, let data = try? Data(contentsOf: localFile),
+               let img = Self.downsample(data: data, maxPixelSize: 640) {
+                cache.store(img, forKey: key)
+                AppLogger.shared.debug("Thumb", "Offline image thumb ok path=\(path)")
+                return img
+            }
+            if object.isVideo, autoExtractVideoCover,
+               let img = await extractVideoFrame(url: localFile, serverBase: serverBase, token: nil, fraction: videoThumbFraction) {
+                cache.store(img, forKey: key)
+                AppLogger.shared.debug("Thumb", "Offline video frame ok path=\(path)")
+                return img
+            }
         }
 
         // 1. Try server-provided thumb URL first (works for local FFmpeg & cloud drives).
@@ -171,45 +203,66 @@ final class ThumbnailLoader {
                 cache.store(image, forKey: key)
                 return image
             }
+            AppLogger.shared.warn("Thumb", "Preset thumb failed path=\(path) url=\(AppLogger.safeURLString(thumbURL))")
         }
 
-        // 2. Fallback for images without server thumb (avoid huge RAW downloads while scrolling).
-        if object.isImage, object.size > 0, object.size <= 15 * 1024 * 1024 {
-            if let rawURL = await resolveStreamURL(
+        // 2. Fetch fresh metadata once (/api/fs/get) to recover expired/missing thumb URLs & get raw_url.
+        let freshInfo = await resolveFileInfo(
+            serverBase: serverBase,
+            token: token,
+            path: path,
+            folderPassword: folderPassword
+        )
+        if let freshThumb = freshInfo?.thumb,
+           !freshThumb.isEmpty,
+           freshThumb != object.thumb,
+           let thumbURL = PathUtils.resolveMediaURL(freshThumb, serverBase: serverBase) {
+            if let image = await fetchDownsampledImage(
+                url: thumbURL,
                 serverBase: serverBase,
                 token: token,
-                path: path,
-                folderPassword: folderPassword,
-                sign: object.sign
-            ),
-               let image = await fetchDownsampledImage(
+                maxPixelSize: 640
+            ) {
+                cache.store(image, forKey: key)
+                AppLogger.shared.debug("Thumb", "Fresh info.thumb ok path=\(path)")
+                return image
+            }
+            AppLogger.shared.warn("Thumb", "Fresh info.thumb failed path=\(path) url=\(AppLogger.safeURLString(thumbURL))")
+        }
+
+        let resolvedRawURL: URL? = {
+            if let raw = freshInfo?.rawURL, !raw.isEmpty,
+               let url = PathUtils.resolveMediaURL(raw, serverBase: serverBase) {
+                return url
+            }
+            let sign = (freshInfo?.sign.isEmpty == false) ? freshInfo?.sign : (object.sign.isEmpty ? nil : object.sign)
+            return PathUtils.directDownloadURL(base: serverBase, path: path, sign: sign)
+        }()
+
+        // 3. Fallback for images without server thumb (avoid huge RAW downloads while scrolling).
+        let effectiveSize = (freshInfo?.size ?? 0) > 0 ? (freshInfo?.size ?? object.size) : object.size
+        if object.isImage, effectiveSize > 0, effectiveSize <= 15 * 1024 * 1024, let rawURL = resolvedRawURL {
+            if let image = await fetchDownsampledImage(
                 url: rawURL,
                 serverBase: serverBase,
                 token: token,
                 maxPixelSize: 640
-               ) {
+            ) {
                 cache.store(image, forKey: key)
                 return image
             }
+            AppLogger.shared.warn("Thumb", "Image raw fallback failed path=\(path)")
         }
 
-        // 3. Fallback for videos without server thumb: extract cover frame via AVAssetImageGenerator.
+        // 4. Fallback for videos without server thumb: extract cover frame via AVAssetImageGenerator.
         if object.isVideo,
            autoExtractVideoCover,
-           Self.avExtractableVideoExtensions.contains(object.fileExtension) {
+           Self.avExtractableVideoExtensions.contains(object.fileExtension),
+           let rawURL = resolvedRawURL {
             let extracted = await videoExtractSemaphore.withPermit { [weak self] () -> UIImage? in
                 guard let self, !Task.isCancelled else { return nil }
                 if let cachedAgain = self.cache.image(forKey: key) {
                     return cachedAgain
-                }
-                guard let rawURL = await self.resolveStreamURL(
-                    serverBase: serverBase,
-                    token: token,
-                    path: path,
-                    folderPassword: folderPassword,
-                    sign: object.sign
-                ) else {
-                    return nil
                 }
                 return await self.extractVideoFrame(
                     url: rawURL,
@@ -220,8 +273,12 @@ final class ThumbnailLoader {
             }
             if let extracted {
                 cache.store(extracted, forKey: key)
+                AppLogger.shared.debug("Thumb", "Video frame extracted path=\(path)")
                 return extracted
             }
+            AppLogger.shared.warn("Thumb", "Video frame extract failed path=\(path) url=\(AppLogger.safeURLString(rawURL))")
+        } else if object.isVideo && !Self.avExtractableVideoExtensions.contains(object.fileExtension) {
+            AppLogger.shared.debug("Thumb", "No server thumb & non-AV ext=\(object.fileExtension) path=\(path)")
         }
 
         if !Task.isCancelled {
@@ -305,14 +362,31 @@ final class ThumbnailLoader {
             do {
                 let (data, response) = try await session.data(for: request)
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    AppLogger.shared.warn("Thumb", "HTTP \(http.statusCode) url=\(AppLogger.safeURLString(url))")
                     return nil
                 }
                 guard !data.isEmpty else { return nil }
                 return Self.downsample(data: data, maxPixelSize: maxPixelSize)
             } catch {
+                if (error as NSError).code != NSURLErrorCancelled {
+                    AppLogger.shared.warn("Thumb", "Fetch error \(error.localizedDescription) url=\(AppLogger.safeURLString(url))")
+                }
                 return nil
             }
         }
+    }
+
+    private func resolveFileInfo(
+        serverBase: URL,
+        token: String?,
+        path: String,
+        folderPassword: String
+    ) async -> (thumb: String, rawURL: String, sign: String, size: Int64)? {
+        let api = OpenListAPI(baseURL: serverBase, token: token)
+        guard let info = try? await api.getFile(path: path, password: folderPassword) else {
+            return nil
+        }
+        return (info.object.thumb, info.rawURL, info.object.sign, info.object.size)
     }
 
     private func resolveStreamURL(
@@ -322,8 +396,7 @@ final class ThumbnailLoader {
         folderPassword: String,
         sign: String
     ) async -> URL? {
-        let api = OpenListAPI(baseURL: serverBase, token: token)
-        if let info = try? await api.getFile(path: path, password: folderPassword),
+        if let info = await resolveFileInfo(serverBase: serverBase, token: token, path: path, folderPassword: folderPassword),
            !info.rawURL.isEmpty,
            let resolved = PathUtils.resolveMediaURL(info.rawURL, serverBase: serverBase) {
             return resolved

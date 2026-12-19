@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 
 struct GalleryPresentation: Identifiable {
     let id = UUID()
+    let server: ServerConfig
     let items: [OpenListObject]
     let startIndex: Int
     let directoryPath: String
@@ -13,6 +14,7 @@ struct GalleryPresentation: Identifiable {
 
 struct VideoPresentation: Identifiable {
     let id = UUID()
+    let server: ServerConfig
     let playlist: [OpenListObject]
     let startIndex: Int
     let directoryPath: String
@@ -458,7 +460,7 @@ struct BrowserView: View {
         }
         .fullScreenCover(item: $galleryPresentation) { presentation in
             ImageGalleryView(
-                server: server,
+                server: presentation.server,
                 directoryPath: presentation.directoryPath,
                 images: presentation.items,
                 startIndex: presentation.startIndex
@@ -466,7 +468,7 @@ struct BrowserView: View {
         }
         .fullScreenCover(item: $videoPresentation) { presentation in
             VideoPlayerView(
-                server: server,
+                server: presentation.server,
                 directoryPath: presentation.directoryPath,
                 playlist: presentation.playlist,
                 startIndex: presentation.startIndex
@@ -1106,6 +1108,7 @@ struct BrowserView: View {
         let galleryItems = filteredItems.filter(\.isImage)
         guard let idx = galleryItems.firstIndex(where: { $0.id == item.id }) else { return }
         galleryPresentation = GalleryPresentation(
+            server: server,
             items: galleryItems,
             startIndex: idx,
             directoryPath: path
@@ -1116,6 +1119,7 @@ struct BrowserView: View {
         let playlist = filteredItems.filter(\.isVideo)
         guard let idx = playlist.firstIndex(where: { $0.id == item.id }) else { return }
         videoPresentation = VideoPresentation(
+            server: server,
             playlist: playlist,
             startIndex: idx,
             directoryPath: path

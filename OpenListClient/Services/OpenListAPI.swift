@@ -596,15 +596,32 @@ final class OpenListAPI {
             request.setValue(token, forHTTPHeaderField: "Authorization")
         }
 
+        let method = request.httpMethod ?? "GET"
+        let endpoint = request.url?.path ?? ""
+        let start = Date()
+
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            if (error as NSError).code != NSURLErrorCancelled {
+                AppLogger.shared.error("API", "\(method) \(endpoint) failed in \(ms)ms: \(error.localizedDescription)")
+            }
             throw OpenListAPIError.network(error)
         }
 
-        return try parseEnvelope(data: data, response: response)
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        do {
+            let envelope: OpenListEnvelope<T> = try parseEnvelope(data: data, response: response)
+            AppLogger.shared.debug("API", "\(method) \(endpoint) -> code=\(envelope.code) (\(ms)ms)")
+            return envelope
+        } catch {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            AppLogger.shared.warn("API", "\(method) \(endpoint) -> http=\(status) err=\(error.localizedDescription) (\(ms)ms)")
+            throw error
+        }
     }
 
     private func parseEnvelope<T: Decodable>(data: Data, response: URLResponse) throws -> OpenListEnvelope<T> {

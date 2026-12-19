@@ -405,9 +405,9 @@ private struct MediaItemDetailSheet: View {
                 type: item.mediaType == "image" ? OpenListFileKind.image.rawValue : OpenListFileKind.video.rawValue
             )
             if item.mediaType == "image" {
-                galleryPresentation = GalleryPresentation(items: [obj], startIndex: 0, directoryPath: dir)
+                galleryPresentation = GalleryPresentation(server: server, items: [obj], startIndex: 0, directoryPath: dir)
             } else {
-                videoPresentation = VideoPresentation(playlist: [obj], startIndex: 0, directoryPath: dir)
+                videoPresentation = VideoPresentation(server: server, playlist: [obj], startIndex: 0, directoryPath: dir)
             }
         } catch {
             statusMessage = "获取播放地址失败：\(error.localizedDescription)"

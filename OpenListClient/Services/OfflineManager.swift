@@ -107,6 +107,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             totalBytes: object.size,
             errorMessage: nil
         ))
+        AppLogger.shared.info("Offline", "Enqueue name=\(object.name) path=\(normalized) url=\(AppLogger.safeURLString(remoteURL))")
         task.resume()
     }
 
@@ -211,6 +212,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     self.taskObjects.removeValue(forKey: meta.id)
                     self.activeDownloads.removeAll { $0.id == meta.id }
                     self.lastErrorMessage = "「\(meta.name)」下载失败（HTTP \(status)）"
+                    AppLogger.shared.error("Offline", "HTTP \(status) name=\(meta.name) path=\(meta.path)")
                 }
             }
             return
@@ -280,9 +282,11 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 self.files.removeAll { $0.id == record.id }
                 self.files.insert(record, at: 0)
                 self.saveIndex()
+                AppLogger.shared.info("Offline", "Download complete name=\(meta.name) bytes=\(size)")
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             case .failure(let error):
                 self.lastErrorMessage = "「\(meta.name)」写入离线目录失败：\(error.localizedDescription)"
+                AppLogger.shared.error("Offline", "Move failed name=\(meta.name): \(error.localizedDescription)")
             }
         }
     }
@@ -299,6 +303,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 self.activeDownloads.removeAll { $0.id == meta.id }
                 if !isCancelled {
                     self.lastErrorMessage = "「\(meta.name)」下载失败：\(error.localizedDescription)"
+                    AppLogger.shared.error("Offline", "Download error name=\(meta.name): \(error.localizedDescription)")
                 }
             }
         }

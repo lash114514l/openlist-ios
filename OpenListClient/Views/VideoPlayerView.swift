@@ -265,6 +265,7 @@ private final class VideoPlayerController: ObservableObject {
         if let localFileURL = OfflineManager.shared.localURL(serverID: server.id, path: itemPath) {
             provider = "离线缓存"
             streamURL = localFileURL
+            AppLogger.shared.info("Video", "Play offline file path=\(itemPath)")
             startPlayback(url: localFileURL, server: server, itemPath: itemPath, object: object, forceRestart: forceRestart, isTranscode: false)
             return
         }
@@ -275,6 +276,7 @@ private final class VideoPlayerController: ObservableObject {
         var fetchedProvider = ""
         var fetchedRelated: [OpenListObject] = []
         var fetchedSubs: [OpenListObject] = []
+        var enrichedObject = object
         if let api = appState?.api(for: server),
            let info = try? await api.getFile(path: itemPath, password: folderPassword) {
             guard gen == loadGeneration, !Task.isCancelled else { return }
@@ -283,6 +285,19 @@ private final class VideoPlayerController: ObservableObject {
             fetchedSubs = info.related.filter { file in
                 let ext = file.fileExtension
                 return ext == "srt" || ext == "vtt"
+            }
+            if !info.object.thumb.isEmpty || !info.object.sign.isEmpty || info.object.size > 0 {
+                enrichedObject = OpenListObject(
+                    name: object.name,
+                    size: info.object.size > 0 ? info.object.size : object.size,
+                    isDir: false,
+                    modified: info.object.modified > Date.distantPast ? info.object.modified : object.modified,
+                    created: object.created,
+                    sign: info.object.sign.isEmpty ? object.sign : info.object.sign,
+                    thumb: info.object.thumb.isEmpty ? object.thumb : info.object.thumb,
+                    type: object.type
+                )
+                currentObject = enrichedObject
             }
             if !info.rawURL.isEmpty {
                 resolvedURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
@@ -295,17 +310,19 @@ private final class VideoPlayerController: ObservableObject {
         subtitleFiles = fetchedSubs
 
         if resolvedURL == nil {
-            resolvedURL = PathUtils.directDownloadURL(base: baseURL, path: itemPath, sign: object.sign.isEmpty ? nil : object.sign)
+            resolvedURL = PathUtils.directDownloadURL(base: baseURL, path: itemPath, sign: enrichedObject.sign.isEmpty ? nil : enrichedObject.sign)
         }
 
         guard let url = resolvedURL else {
             isLoading = false
             errorMessage = "无法解析视频播放地址。"
+            AppLogger.shared.error("Video", "Failed to resolve URL path=\(itemPath)")
             return
         }
 
+        AppLogger.shared.info("Video", "Start playback path=\(itemPath) provider=\(fetchedProvider) url=\(AppLogger.safeURLString(url))")
         streamURL = url
-        startPlayback(url: url, server: server, itemPath: itemPath, object: object, forceRestart: forceRestart, isTranscode: false)
+        startPlayback(url: url, server: server, itemPath: itemPath, object: enrichedObject, forceRestart: forceRestart, isTranscode: false)
 
         if appState?.autoLoadSubtitles == true, let firstSub = subtitleFiles.first {
             subtitleTask = Task { [weak self] in
@@ -489,8 +506,11 @@ private final class VideoPlayerController: ObservableObject {
                 case .readyToPlay:
                     self.isLoading = false
                     self.errorMessage = nil
+                    AppLogger.shared.info("Video", "Item readyToPlay path=\(self.currentPath)")
                 case .failed:
                     self.isLoading = false
+                    let nsErr = observedItem.error as NSError?
+                    AppLogger.shared.error("Video", "Item failed path=\(self.currentPath) domain=\(nsErr?.domain ?? "nil") code=\(nsErr?.code ?? -1) desc=\(observedItem.error?.localizedDescription ?? "unknown")")
                     if !isTranscode,
                        !self.hasTriedTranscodeForCurrentItem,
                        self.appState?.autoTryTranscode == true {
@@ -875,6 +895,7 @@ struct VideoPlayerView: View {
         .persistentSystemOverlays(isFullscreen ? .hidden : .automatic)
         .preferredColorScheme(.dark)
         .onAppear {
+            AppLogger.shared.info("Video", "VideoPlayerView appear dir=\(directoryPath) count=\(playlist.count) startIndex=\(startIndex) name=\(currentObject?.name ?? "nil")")
             OrientationHelper.unlockAll()
             controller.configure(appState: appState)
             controller.onVideoEnded = {

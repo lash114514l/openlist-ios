@@ -21,9 +21,7 @@ struct RecentView: View {
 
     @State private var segment: RecentTabSegment = .history
     @State private var videoPresentation: VideoPresentation?
-    @State private var videoServer: ServerConfig?
     @State private var galleryPresentation: GalleryPresentation?
-    @State private var galleryServer: ServerConfig?
     @State private var genericPreviewPresentation: GenericFilePreviewPresentation?
     @State private var showClearConfirm: Bool = false
 
@@ -97,24 +95,20 @@ struct RecentView: View {
             Button("取消", role: .cancel) {}
         }
         .fullScreenCover(item: $videoPresentation) { pres in
-            if let server = videoServer {
-                VideoPlayerView(
-                    server: server,
-                    directoryPath: pres.directoryPath,
-                    playlist: pres.playlist,
-                    startIndex: pres.startIndex
-                )
-            }
+            VideoPlayerView(
+                server: pres.server,
+                directoryPath: pres.directoryPath,
+                playlist: pres.playlist,
+                startIndex: pres.startIndex
+            )
         }
         .fullScreenCover(item: $galleryPresentation) { pres in
-            if let server = galleryServer {
-                ImageGalleryView(
-                    server: server,
-                    directoryPath: pres.directoryPath,
-                    images: pres.items,
-                    startIndex: pres.startIndex
-                )
-            }
+            ImageGalleryView(
+                server: pres.server,
+                directoryPath: pres.directoryPath,
+                images: pres.items,
+                startIndex: pres.startIndex
+            )
         }
         .fullScreenCover(item: $genericPreviewPresentation) { pres in
             GenericFilePreviewDispatcher(presentation: pres)
@@ -177,14 +171,16 @@ struct RecentView: View {
         let matchedServer = appState.servers.first(where: { $0.id == item.serverID })
         let obj = item.toObject()
         return Button {
-            guard let server = matchedServer else { return }
+            guard let server = matchedServer else {
+                AppLogger.shared.warn("Recent", "Tap history ignored: server missing for \(item.serverID) path=\(item.path)")
+                return
+            }
             let dir = PathUtils.parentDirectory(of: item.path)
+            AppLogger.shared.info("Recent", "Open history item name=\(item.name) isVideo=\(item.isVideo) path=\(item.path) dir=\(dir) size=\(item.size) hasThumb=\(!item.thumb.isEmpty)")
             if item.isVideo {
-                videoServer = server
-                videoPresentation = VideoPresentation(playlist: [obj], startIndex: 0, directoryPath: dir)
+                videoPresentation = VideoPresentation(server: server, playlist: [obj], startIndex: 0, directoryPath: dir)
             } else {
-                galleryServer = server
-                galleryPresentation = GalleryPresentation(items: [obj], startIndex: 0, directoryPath: dir)
+                galleryPresentation = GalleryPresentation(server: server, items: [obj], startIndex: 0, directoryPath: dir)
             }
         } label: {
             HStack(spacing: 12) {
@@ -241,14 +237,16 @@ struct RecentView: View {
             }
         } else {
             Button {
-                guard let server = matchedServer else { return }
+                guard let server = matchedServer else {
+                    AppLogger.shared.warn("Recent", "Tap favorite ignored: server missing for \(item.serverID) path=\(item.path)")
+                    return
+                }
                 let dir = PathUtils.parentDirectory(of: item.path)
+                AppLogger.shared.info("Recent", "Open favorite item name=\(item.name) category=\(obj.category.rawValue) path=\(item.path) hasThumb=\(!item.thumb.isEmpty)")
                 if obj.isVideo {
-                    videoServer = server
-                    videoPresentation = VideoPresentation(playlist: [obj], startIndex: 0, directoryPath: dir)
+                    videoPresentation = VideoPresentation(server: server, playlist: [obj], startIndex: 0, directoryPath: dir)
                 } else if obj.isImage {
-                    galleryServer = server
-                    galleryPresentation = GalleryPresentation(items: [obj], startIndex: 0, directoryPath: dir)
+                    galleryPresentation = GalleryPresentation(server: server, items: [obj], startIndex: 0, directoryPath: dir)
                 } else if obj.isAudio {
                     Task {
                         if let local = OfflineManager.shared.localURL(serverID: server.id, path: item.path) {
@@ -339,16 +337,20 @@ struct RecentView: View {
     @ViewBuilder
     private func thumbnailCell(server: ServerConfig?, path: String, object: OpenListObject, progressRatio: Double) -> some View {
         if let server {
-            FileThumbnailView(
-                server: server,
-                path: path,
-                object: object,
-                cornerRadius: 8,
-                contentMode: .fill,
-                showBadges: false,
-                progressRatio: progressRatio
-            )
-            .frame(width: 78, height: 48)
+            Color.clear
+                .frame(width: 78, height: 48)
+                .overlay(
+                    FileThumbnailView(
+                        server: server,
+                        path: path,
+                        object: object,
+                        cornerRadius: 8,
+                        contentMode: .fill,
+                        showBadges: false,
+                        progressRatio: progressRatio
+                    )
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color(.secondarySystemBackground))
