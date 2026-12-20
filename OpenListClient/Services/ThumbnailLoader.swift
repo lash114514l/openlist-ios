@@ -78,9 +78,9 @@ final class ThumbnailLoader {
     private let failureTracker = ThumbnailFailureTracker()
     private let inFlightRegistry = InFlightThumbnailRegistry()
     private let inFlightFullImageRegistry = InFlightFullImageRegistry()
-    private let imageDownloadSemaphore = AsyncSemaphore(value: 6)
+    private let imageDownloadSemaphore = AsyncSemaphore(value: 8)
     private let cryptImageSemaphore = AsyncSemaphore(value: 3)
-    private let videoExtractSemaphore = AsyncSemaphore(value: 2)
+    private let videoExtractSemaphore = AsyncSemaphore(value: 4)
     private let session: URLSession
 
     private static let avExtractableVideoExtensions: Set<String> = [
@@ -137,7 +137,7 @@ final class ThumbnailLoader {
         cryptContext: CryptDirectContext? = nil
     ) async -> UIImage? {
         let key = Self.cacheKey(serverID: serverID, path: path, object: object)
-        if let hit = cache.image(forKey: key) {
+        if let hit = cache.memoryImage(forKey: key) {
             return hit
         }
         if await failureTracker.isFailed(key) {
@@ -197,7 +197,22 @@ final class ThumbnailLoader {
             }
         }
 
-        // 0.5. Try local Crypt direct decrypt from Google Drive first (zero VPS bytes).
+        // 1. Try server-provided preset thumb URL first (single tiny GET — far faster than full video/image range extraction).
+        if !object.thumb.isEmpty,
+           let thumbURL = PathUtils.resolveMediaURL(object.thumb, serverBase: serverBase) {
+            if let image = await fetchDownsampledImage(
+                url: thumbURL,
+                serverBase: serverBase,
+                token: token,
+                maxPixelSize: 480
+            ) {
+                cache.store(image, forKey: key)
+                return image
+            }
+            AppLogger.shared.warn("Thumb", "Preset thumb failed path=\(path) url=\(AppLogger.safeURLString(thumbURL))")
+        }
+
+        // 1.5. Direct Crypt decrypt from Google Drive (zero VPS video/image bytes).
         if let ctx = cryptContext {
             if object.isImage, object.size > 0, object.size <= 15 * 1024 * 1024 {
                 let cryptImg = await cryptImageSemaphore.withPermit { [weak self] () -> UIImage? in
@@ -215,7 +230,7 @@ final class ThumbnailLoader {
                     ) else {
                         return nil
                     }
-                    return Self.downsample(data: data, maxPixelSize: 640)
+                    return Self.downsample(data: data, maxPixelSize: 480)
                 }
                 if let cryptImg {
                     cache.store(cryptImg, forKey: key)
@@ -248,21 +263,39 @@ final class ThumbnailLoader {
                     return extracted
                 }
             }
+            // Do NOT fall back to /api/fs/get + /p/ VPS proxy for Crypt files with no preset thumb
+            // (avoids extra server requests and cloud bandwidth burn).
+            if object.thumb.isEmpty {
+                if !Task.isCancelled {
+                    await failureTracker.markFailed(key)
+                }
+                return nil
+            }
         }
 
-        // 1. Try server-provided thumb URL first (works for local FFmpeg & cloud drives).
-        if !object.thumb.isEmpty,
-           let thumbURL = PathUtils.resolveMediaURL(object.thumb, serverBase: serverBase) {
-            if let image = await fetchDownsampledImage(
-                url: thumbURL,
-                serverBase: serverBase,
-                token: token,
-                maxPixelSize: 640
-            ) {
-                cache.store(image, forKey: key)
-                return image
+        // 1.75. Non-Crypt video fast path: if we already have a signed URL and no preset thumb,
+        // extract the cover directly without spending an extra /api/fs/get round-trip first.
+        if object.isVideo,
+           object.thumb.isEmpty,
+           !object.sign.isEmpty,
+           autoExtractVideoCover,
+           Self.avExtractableVideoExtensions.contains(object.fileExtension),
+           let directURL = PathUtils.directDownloadURL(base: serverBase, path: path, sign: object.sign) {
+            let extracted = await videoExtractSemaphore.withPermit { [weak self] () -> UIImage? in
+                guard let self, !Task.isCancelled else { return nil }
+                if let cachedAgain = self.cache.image(forKey: key) { return cachedAgain }
+                return await self.extractVideoFrame(
+                    url: directURL,
+                    serverBase: serverBase,
+                    token: token,
+                    fraction: videoThumbFraction
+                )
             }
-            AppLogger.shared.warn("Thumb", "Preset thumb failed path=\(path) url=\(AppLogger.safeURLString(thumbURL))")
+            if let extracted {
+                cache.store(extracted, forKey: key)
+                AppLogger.shared.debug("Thumb", "Direct signed video frame ok path=\(path)")
+                return extracted
+            }
         }
 
         // 2. Fetch fresh metadata once (/api/fs/get) to recover expired/missing thumb URLs & get raw_url.
@@ -280,7 +313,7 @@ final class ThumbnailLoader {
                 url: thumbURL,
                 serverBase: serverBase,
                 token: token,
-                maxPixelSize: 640
+                maxPixelSize: 480
             ) {
                 cache.store(image, forKey: key)
                 AppLogger.shared.debug("Thumb", "Fresh info.thumb ok path=\(path)")
@@ -305,7 +338,7 @@ final class ThumbnailLoader {
                 url: rawURL,
                 serverBase: serverBase,
                 token: token,
-                maxPixelSize: 640
+                maxPixelSize: 480
             ) {
                 cache.store(image, forKey: key)
                 return image
@@ -317,6 +350,7 @@ final class ThumbnailLoader {
         if object.isVideo,
            autoExtractVideoCover,
            Self.avExtractableVideoExtensions.contains(object.fileExtension),
+           !(object.thumb.isEmpty && !object.sign.isEmpty),
            let rawURL = resolvedRawURL {
             let extracted = await videoExtractSemaphore.withPermit { [weak self] () -> UIImage? in
                 guard let self, !Task.isCancelled else { return nil }
@@ -539,16 +573,19 @@ final class ThumbnailLoader {
             _ = await OpenListAPI.warmUpByteRangeIfNeeded(url: url, serverBase: serverBase, token: token, maxAttempts: 2)
             guard !Task.isCancelled else { return nil }
         }
-        var options: [String: Any] = [:]
+        var options: [String: Any] = [
+            AVURLAssetPreferPreciseDurationAndTimingKey: false
+        ]
         if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
             options["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token]
         }
-        let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
+        let asset = AVURLAsset(url: url, options: options)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 640, height: 640)
-        generator.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
+        generator.maximumSize = CGSize(width: 480, height: 480)
+        // Grab the nearest keyframe immediately rather than decoding 50-150 extra P/B frames.
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
         let clampedFraction = min(max(fraction, 0.05), 0.8)
 
         return await withTaskGroup(of: UIImage?.self) { group in
@@ -558,7 +595,9 @@ final class ThumbnailLoader {
                     let seconds = CMTimeGetSeconds(duration)
                     let targetSeconds: Double
                     if seconds.isFinite && seconds > 2 {
-                        targetSeconds = min(max(seconds * clampedFraction, 1.0), max(seconds - 1.0, 1.0))
+                        let rawTarget = min(max(seconds * clampedFraction, 1.0), max(seconds - 1.0, 1.0))
+                        // For default 10% covers on long movies, stay within the first 12s to avoid deep HTTP seeks.
+                        targetSeconds = (clampedFraction <= 0.12) ? min(rawTarget, 12.0) : rawTarget
                     } else {
                         targetSeconds = 0.5
                     }
@@ -570,7 +609,7 @@ final class ThumbnailLoader {
                 }
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
                 return nil
             }
             let first = await group.next() ?? nil
