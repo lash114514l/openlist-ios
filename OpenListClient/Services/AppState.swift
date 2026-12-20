@@ -394,8 +394,15 @@ final class AppState: ObservableObject {
             .max(by: { $0.normalizedMountPath.count < $1.normalizedMountPath.count })
     }
 
+    func matchingCryptRemoteProfile(serverID: UUID, path: String) -> CryptProfile? {
+        cryptProfiles
+            .filter { $0.isEnabled && $0.serverID == serverID && $0.remoteRelativePath(for: path) != nil }
+            .max(by: { $0.normalizedRemotePath.count < $1.normalizedRemotePath.count })
+    }
+
     func cryptContext(for server: ServerConfig, path: String) -> CryptDirectContext? {
-        guard let profile = matchingCryptProfile(serverID: server.id, path: path) else { return nil }
+        guard let profile = matchingCryptProfile(serverID: server.id, path: path)
+                ?? matchingCryptRemoteProfile(serverID: server.id, path: path) else { return nil }
         let pw = cryptPassword(for: profile.id)
         let salt = cryptSalt(for: profile.id)
         return CryptDirectContext(

@@ -31,6 +31,20 @@ struct CryptProfile: Identifiable, Codable, Equatable, Hashable {
         guard target.hasPrefix(prefix) else { return nil }
         return String(target.dropFirst(prefix.count))
     }
+
+    /// Returns the relative path under `remotePath` if `fullPath` belongs to the underlying
+    /// raw encrypted directory (e.g. `/gdrive/encrypted/...`).
+    func remoteRelativePath(for fullPath: String) -> String? {
+        let remote = normalizedRemotePath
+        let target = PathUtils.normalizePath(fullPath)
+        guard remote != "/" else {
+            return target == "/" ? "" : String(target.dropFirst())
+        }
+        if target == remote { return "" }
+        let prefix = remote + "/"
+        guard target.hasPrefix(prefix) else { return nil }
+        return String(target.dropFirst(prefix.count))
+    }
 }
 
 struct AdminStorageSummary: Decodable, Identifiable {

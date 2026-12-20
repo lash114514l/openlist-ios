@@ -289,7 +289,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         }).value else {
             throw NSError(domain: "CryptProxy", code: 10, userInfo: [NSLocalizedDescriptionKey: "密钥派生失败"])
         }
-        guard let encPath = engine.encryptedRemotePath(forVirtualPath: virtualPath) else {
+        guard let encPath = engine.resolveEncryptedRemotePath(forPath: virtualPath) else {
             throw NSError(domain: "CryptProxy", code: 11, userInfo: [NSLocalizedDescriptionKey: "加密路径映射失败"])
         }
 
@@ -339,7 +339,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         guard let engine = await Task.detached(priority: .userInitiated, operation: {
             RcloneCryptEngine.engine(for: profile, password: password, salt: salt)
         }).value,
-              let encPath = engine.encryptedRemotePath(forVirtualPath: virtualPath) else {
+              let encPath = engine.resolveEncryptedRemotePath(forPath: virtualPath) else {
             throw NSError(domain: "CryptProxy", code: 10, userInfo: [NSLocalizedDescriptionKey: "Crypt 初始化失败"])
         }
         let session = CryptFileSession(
@@ -382,7 +382,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         guard let engine = await Task.detached(priority: .userInitiated, operation: {
             RcloneCryptEngine.engine(for: profile, password: password, salt: salt)
         }).value,
-              let encPath = engine.encryptedRemotePath(forVirtualPath: virtualPath) else {
+              let encPath = engine.resolveEncryptedRemotePath(forPath: virtualPath) else {
             throw NSError(domain: "CryptProxy", code: 10, userInfo: [NSLocalizedDescriptionKey: "Crypt 初始化失败"])
         }
         let session = CryptFileSession(

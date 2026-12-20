@@ -42,6 +42,17 @@ int rclone_crypt_encrypt_segment(
     char *out_buf, size_t out_cap
 );
 
+/// Decrypts a single encrypted filename/directory segment using base32hex/base64url + AES-256-EME + PKCS#7 unpad.
+/// `encoding_mode`: 0 = base32hex (lowercase, no padding), 1 = base64url (no padding).
+/// Returns plaintext byte length (>= 0) on success, or -1 on invalid input / bad padding / buffer too small.
+int rclone_crypt_decrypt_segment(
+    const uint8_t name_key[32],
+    const uint8_t name_tweak[16],
+    const char *encoded,
+    int encoding_mode,
+    uint8_t *out_buf, size_t out_cap
+);
+
 /// Decrypts a single rclone Crypt data block using XSalsa20-Poly1305.
 /// `ct_len` must be between 17 and 65552 bytes (16-byte tag + 1..65536 plaintext bytes).
 /// Writes `ct_len - 16` plaintext bytes to `out_pt`.

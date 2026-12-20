@@ -484,7 +484,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         }).value else {
             throw NSError(domain: "CryptOffline", code: 1, userInfo: [NSLocalizedDescriptionKey: "密钥派生失败"])
         }
-        guard let encPath = engine.encryptedRemotePath(forVirtualPath: virtualPath) else {
+        guard let encPath = engine.resolveEncryptedRemotePath(forPath: virtualPath) else {
             throw NSError(domain: "CryptOffline", code: 2, userInfo: [NSLocalizedDescriptionKey: "加密路径映射失败"])
         }
         let api = OpenListAPI(baseURL: baseURL, token: adminToken)

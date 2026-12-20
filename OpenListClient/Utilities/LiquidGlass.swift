@@ -38,6 +38,7 @@ struct AmbientGlassBackground: View {
                 endRadius: 440
             )
         }
+        .drawingGroup(opaque: true)
         .ignoresSafeArea()
     }
 }

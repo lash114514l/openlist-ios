@@ -24,8 +24,26 @@ struct OpenListObject: Decodable, Identifiable, Hashable {
     let sign: String
     let thumb: String
     let type: Int
+    /// Original server-side name when `name` was decrypted on-device for a raw rclone Crypt remote path.
+    var rawName: String? = nil
 
-    var id: String { "\(isDir ? "D" : "F")|\(name)" }
+    var wireName: String { rawName ?? name }
+    var id: String { "\(isDir ? "D" : "F")|\(rawName ?? name)" }
+
+    func withDecryptedName(_ displayName: String) -> OpenListObject {
+        guard displayName != name else { return self }
+        return OpenListObject(
+            name: displayName,
+            size: size,
+            isDir: isDir,
+            modified: modified,
+            created: created,
+            sign: sign,
+            thumb: thumb,
+            type: type,
+            rawName: rawName ?? name
+        )
+    }
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -46,7 +64,8 @@ struct OpenListObject: Decodable, Identifiable, Hashable {
         created: Date = .distantPast,
         sign: String = "",
         thumb: String = "",
-        type: Int = 0
+        type: Int = 0,
+        rawName: String? = nil
     ) {
         self.name = name
         self.size = size
@@ -56,6 +75,7 @@ struct OpenListObject: Decodable, Identifiable, Hashable {
         self.sign = sign
         self.thumb = thumb
         self.type = type
+        self.rawName = rawName
     }
 
     init(from decoder: Decoder) throws {

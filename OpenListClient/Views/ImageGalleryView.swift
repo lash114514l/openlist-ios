@@ -48,7 +48,7 @@ struct ImageGalleryView: View {
 
     private var currentPath: String {
         guard let obj = currentObject else { return directoryPath }
-        return PathUtils.join(directory: directoryPath, name: obj.name)
+        return PathUtils.join(directory: directoryPath, name: obj.wireName)
     }
 
     private var dismissProgress: CGFloat {
@@ -63,7 +63,7 @@ struct ImageGalleryView: View {
 
             TabView(selection: $currentIndex) {
                 ForEach(Array(images.enumerated()), id: \.offset) { index, item in
-                    let itemPath = PathUtils.join(directory: directoryPath, name: item.name)
+                    let itemPath = PathUtils.join(directory: directoryPath, name: item.wireName)
                     GalleryImagePage(
                         server: server,
                         path: itemPath,
@@ -273,7 +273,7 @@ struct ImageGalleryView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Array(images.enumerated()), id: \.offset) { idx, item in
-                        let p = PathUtils.join(directory: directoryPath, name: item.name)
+                        let p = PathUtils.join(directory: directoryPath, name: item.wireName)
                         let active = (idx == currentIndex)
                         Button {
                             withAnimation(.easeInOut(duration: 0.2)) {
@@ -511,14 +511,14 @@ struct ImageGalleryView: View {
         let token = appState.token(for: server)
         let pwd = appState.folderPassword(serverID: server.id, path: directoryPath)
         let neighbors = [currentIndex - 1, currentIndex + 1].filter { images.indices.contains($0) }
-        let keepPaths = Set(neighbors.map { PathUtils.join(directory: directoryPath, name: images[$0].name) })
+        let keepPaths = Set(neighbors.map { PathUtils.join(directory: directoryPath, name: images[$0].wireName) })
         for (existingPath, task) in prefetchTasks where !keepPaths.contains(existingPath) {
             task.cancel()
             prefetchTasks.removeValue(forKey: existingPath)
         }
         for idx in neighbors {
             let item = images[idx]
-            let p = PathUtils.join(directory: directoryPath, name: item.name)
+            let p = PathUtils.join(directory: directoryPath, name: item.wireName)
             guard currentImageCache[p] == nil, prefetchTasks[p] == nil else { continue }
             let cryptCtx = appState.cryptContext(for: server, path: p)
             prefetchTasks[p] = Task(priority: .utility) {

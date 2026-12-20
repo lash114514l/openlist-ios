@@ -222,7 +222,7 @@ private final class AetherPlayerController: ObservableObject {
         engine.stop()
         releaseCryptSession()
 
-        let itemPath = PathUtils.join(directory: directoryPath, name: object.name)
+        let itemPath = PathUtils.join(directory: directoryPath, name: object.wireName)
         currentServer = server
         currentPath = itemPath
         currentObject = object
@@ -300,7 +300,8 @@ private final class AetherPlayerController: ObservableObject {
                 created: object.created,
                 sign: info.object.sign.isEmpty ? object.sign : info.object.sign,
                 thumb: info.object.thumb.isEmpty ? object.thumb : info.object.thumb,
-                type: object.type
+                type: object.type,
+                rawName: object.rawName
             )
             currentObject = enriched
         }
@@ -325,7 +326,7 @@ private final class AetherPlayerController: ObservableObject {
                 return subBase == baseName || subBase.hasPrefix(baseName + ".")
             }
             for sub in matched.prefix(4) {
-                let subPath = PathUtils.join(directory: directoryPath, name: sub.name)
+                let subPath = PathUtils.join(directory: directoryPath, name: sub.wireName)
                 if let subURL = PathUtils.directDownloadURL(base: baseURL, path: subPath, sign: sub.sign.isEmpty ? nil : sub.sign) {
                     var subHeaders: [String: String]? = nil
                     if let token, !token.isEmpty, PathUtils.isSameOrigin(subURL, baseURL) {
@@ -357,7 +358,7 @@ private final class AetherPlayerController: ObservableObject {
            let encEngine = await Task.detached(priority: .userInitiated, operation: {
                RcloneCryptEngine.engine(for: ctx.profile, password: ctx.password, salt: ctx.salt)
            }).value,
-           let encPath = encEngine.encryptedRemotePath(forVirtualPath: itemPath) {
+           let encPath = encEngine.resolveEncryptedRemotePath(forPath: itemPath) {
             do {
                 let session = CryptFileSession(
                     id: UUID().uuidString,
@@ -595,7 +596,7 @@ struct AetherVideoPlayerView: View {
 
     private var currentPath: String {
         guard let obj = currentObject else { return directoryPath }
-        return PathUtils.join(directory: directoryPath, name: obj.name)
+        return PathUtils.join(directory: directoryPath, name: obj.wireName)
     }
 
     private var isFav: Bool {
@@ -1260,6 +1261,7 @@ private struct AetherSubtitleOverlay: View {
     let fontScale: Double
 
     private var activeCues: [SubtitleCue] {
+        guard !cues.isEmpty else { return [] }
         let t = clock.sourceTime
         return cues.filter { t >= $0.startTime && t <= $0.endTime }
     }

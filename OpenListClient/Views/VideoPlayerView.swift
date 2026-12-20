@@ -250,7 +250,7 @@ private final class VideoPlayerController: ObservableObject {
         currentServer = server
         currentDirectory = directoryPath
         currentObject = object
-        let itemPath = PathUtils.join(directory: directoryPath, name: object.name)
+        let itemPath = PathUtils.join(directory: directoryPath, name: object.wireName)
         currentPath = itemPath
 
         isLoading = true
@@ -314,7 +314,8 @@ private final class VideoPlayerController: ObservableObject {
                     created: object.created,
                     sign: info.object.sign.isEmpty ? object.sign : info.object.sign,
                     thumb: info.object.thumb.isEmpty ? object.thumb : info.object.thumb,
-                    type: object.type
+                    type: object.type,
+                    rawName: object.rawName
                 )
                 currentObject = enrichedObject
             }
@@ -458,7 +459,7 @@ private final class VideoPlayerController: ObservableObject {
             return
         }
         let gen = loadGeneration
-        let subPath = PathUtils.join(directory: currentDirectory, name: subtitle.name)
+        let subPath = PathUtils.join(directory: currentDirectory, name: subtitle.wireName)
         let folderPwd = appState?.folderPassword(serverID: server.id, path: currentDirectory) ?? ""
         var subURL: URL?
         if let info = try? await api.getFile(path: subPath, password: folderPwd),
@@ -875,7 +876,7 @@ private struct AVVideoPlayerView: View {
 
     private var currentPath: String {
         guard let obj = currentObject else { return directoryPath }
-        return PathUtils.join(directory: directoryPath, name: obj.name)
+        return PathUtils.join(directory: directoryPath, name: obj.wireName)
     }
 
     private var isFav: Bool {
@@ -1475,7 +1476,7 @@ private struct AVVideoPlayerView: View {
                         if let base = server.baseURL,
                            let url = PathUtils.directDownloadURL(
                             base: base,
-                            path: PathUtils.join(directory: directoryPath, name: related.name),
+                            path: PathUtils.join(directory: directoryPath, name: related.wireName),
                             sign: related.sign.isEmpty ? nil : related.sign
                            ) {
                             UIPasteboard.general.string = url.absoluteString

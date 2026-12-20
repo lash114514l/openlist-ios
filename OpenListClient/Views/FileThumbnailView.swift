@@ -79,7 +79,6 @@ struct FileThumbnailView: View {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
-                    .transition(.opacity.animation(.easeInOut(duration: 0.22)))
             }
 
             if showBadges && object.isVideo {
@@ -88,7 +87,6 @@ struct FileThumbnailView: View {
                 formatCornerPill
             }
         }
-        .clipped()
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .onAppear {
             if image == nil {
@@ -181,23 +179,16 @@ struct FileThumbnailView: View {
                             endPoint: .bottomTrailing
                         )
                     )
-                    .shadow(color: Color.accentColor.opacity(0.28), radius: 8, x: 0, y: 4)
             }
         } else if object.isVideo {
             ZStack {
                 LinearGradient(
                     colors: [
-                        Color(red: 0.08, green: 0.14, blue: 0.26),
+                        Color(red: 0.09, green: 0.17, blue: 0.30),
                         Color(red: 0.05, green: 0.08, blue: 0.15)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
-                )
-                RadialGradient(
-                    colors: [Color(red: 0.14, green: 0.55, blue: 0.95).opacity(0.22), .clear],
-                    center: .topTrailing,
-                    startRadius: 5,
-                    endRadius: 120
                 )
                 if isLoading {
                     ProgressView()
@@ -254,9 +245,9 @@ struct FileThumbnailView: View {
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(.white)
                 .offset(x: 1.5)
-                .frame(width: 42, height: 42)
-                .adaptiveGlassCircle(tint: .black.opacity(0.22), interactive: false, clear: true)
-                .shadow(color: .black.opacity(0.28), radius: 8, x: 0, y: 3)
+                .frame(width: 40, height: 40)
+                .background(Color.black.opacity(0.42), in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.26), lineWidth: 0.6))
 
             VStack {
                 Spacer()
@@ -267,14 +258,14 @@ struct FileThumbnailView: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .adaptiveGlassCapsule(tint: .green.opacity(0.68), interactive: false, clear: true)
+                            .background(Color.green.opacity(0.82), in: Capsule())
                     } else if progressRatio > 0.01 {
                         Text("\(Int(progressRatio * 100))%")
                             .font(.caption2.bold().monospacedDigit())
                             .foregroundColor(.white)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .adaptiveGlassCapsule(tint: .accentColor.opacity(0.65), interactive: false, clear: true)
+                            .background(Color.accentColor.opacity(0.84), in: Capsule())
                     }
                     Spacer()
                     let ext = object.fileExtension.uppercased()
@@ -284,7 +275,7 @@ struct FileThumbnailView: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .adaptiveGlassCapsule(tint: .black.opacity(0.35), interactive: false, clear: true)
+                            .background(Color.black.opacity(0.54), in: Capsule())
                     }
                 }
                 .padding(.horizontal, 8)

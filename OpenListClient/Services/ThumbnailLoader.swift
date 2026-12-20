@@ -79,6 +79,7 @@ final class ThumbnailLoader {
     private let inFlightRegistry = InFlightThumbnailRegistry()
     private let inFlightFullImageRegistry = InFlightFullImageRegistry()
     private let imageDownloadSemaphore = AsyncSemaphore(value: 6)
+    private let cryptImageSemaphore = AsyncSemaphore(value: 3)
     private let videoExtractSemaphore = AsyncSemaphore(value: 2)
     private let session: URLSession
 
@@ -197,20 +198,27 @@ final class ThumbnailLoader {
         // 0.5. Try local Crypt direct decrypt from Google Drive first (zero VPS bytes).
         if let ctx = cryptContext {
             if object.isImage, object.size > 0, object.size <= 15 * 1024 * 1024 {
-                if let data = try? await CryptLocalProxyServer.shared.fetchDecryptedData(
-                    server: ctx.server,
-                    adminToken: ctx.adminToken,
-                    virtualPath: path,
-                    filename: object.name,
-                    profile: ctx.profile,
-                    password: ctx.password,
-                    salt: ctx.salt,
-                    maxBytes: 15 * 1024 * 1024
-                ),
-                   let img = Self.downsample(data: data, maxPixelSize: 640) {
-                    cache.store(img, forKey: key)
+                let cryptImg = await cryptImageSemaphore.withPermit { [weak self] () -> UIImage? in
+                    guard let self, !Task.isCancelled else { return nil }
+                    if let cachedAgain = self.cache.image(forKey: key) { return cachedAgain }
+                    guard let data = try? await CryptLocalProxyServer.shared.fetchDecryptedData(
+                        server: ctx.server,
+                        adminToken: ctx.adminToken,
+                        virtualPath: path,
+                        filename: object.name,
+                        profile: ctx.profile,
+                        password: ctx.password,
+                        salt: ctx.salt,
+                        maxBytes: 15 * 1024 * 1024
+                    ) else {
+                        return nil
+                    }
+                    return Self.downsample(data: data, maxPixelSize: 640)
+                }
+                if let cryptImg {
+                    cache.store(cryptImg, forKey: key)
                     AppLogger.shared.debug("Thumb", "Crypt direct image thumb ok path=\(path)")
-                    return img
+                    return cryptImg
                 }
             } else if object.isVideo,
                       autoExtractVideoCover,

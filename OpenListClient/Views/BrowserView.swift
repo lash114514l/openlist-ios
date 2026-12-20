@@ -29,6 +29,15 @@ struct BrowserView: View {
     let path: String
 
     @State private var items: [OpenListObject] = []
+    @State private var cachedFilteredItems: [OpenListObject] = []
+    @State private var videoCount: Int = 0
+    @State private var imageCount: Int = 0
+    @State private var audioCount: Int = 0
+    @State private var documentCount: Int = 0
+    @State private var archiveCount: Int = 0
+    @State private var folderCount: Int = 0
+    @State private var decryptedTitle: String?
+    @State private var decryptedBreadcrumb: String?
     @State private var provider: String = ""
     @State private var headerMarkdown: String = ""
     @State private var readmeMarkdown: String = ""
@@ -73,37 +82,54 @@ struct BrowserView: View {
         if isRootDirectory {
             return server.displayName
         }
-        return (normalizedPath as NSString).lastPathComponent
+        return decryptedTitle ?? (normalizedPath as NSString).lastPathComponent
     }
 
-    private var filteredItems: [OpenListObject] {
+    private var filteredItems: [OpenListObject] { cachedFilteredItems }
+
+    private var selectedObjects: [OpenListObject] {
+        cachedFilteredItems.filter { selectedIDs.contains($0.id) }
+    }
+
+    private func recomputeFilteredItems() {
+        var vc = 0, ic = 0, ac = 0, dc = 0, arc = 0, fc = 0
+        for obj in items {
+            if obj.isVideo { vc += 1 }
+            if obj.isImage { ic += 1 }
+            if obj.isAudio { ac += 1 }
+            if obj.isDocumentLike { dc += 1 }
+            if obj.isArchive { arc += 1 }
+            if obj.isFolder { fc += 1 }
+        }
+        videoCount = vc
+        imageCount = ic
+        audioCount = ac
+        documentCount = dc
+        archiveCount = arc
+        folderCount = fc
+
         var result = items
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !q.isEmpty {
             result = result.filter { $0.name.lowercased().contains(q) }
         }
         switch filter {
-        case .all:
-            break
-        case .video:
-            result = result.filter { $0.isVideo }
-        case .image:
-            result = result.filter { $0.isImage }
-        case .audio:
-            result = result.filter { $0.isAudio }
-        case .document:
-            result = result.filter { $0.isDocumentLike }
-        case .archive:
-            result = result.filter { $0.isArchive }
-        case .folder:
-            result = result.filter { $0.isFolder }
+        case .all: break
+        case .video: result = result.filter(\.isVideo)
+        case .image: result = result.filter(\.isImage)
+        case .audio: result = result.filter(\.isAudio)
+        case .document: result = result.filter(\.isDocumentLike)
+        case .archive: result = result.filter(\.isArchive)
+        case .folder: result = result.filter(\.isFolder)
         }
+        let sortField = appState.sortField
+        let ascending = appState.sortAscending
         result.sort { lhs, rhs in
             if lhs.isFolder != rhs.isFolder {
                 return lhs.isFolder
             }
             let ordered: Bool
-            switch appState.sortField {
+            switch sortField {
             case .name:
                 ordered = lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             case .modified:
@@ -119,26 +145,15 @@ struct BrowserView: View {
                     ordered = lhs.size < rhs.size
                 }
             }
-            return appState.sortAscending ? ordered : !ordered
+            return ascending ? ordered : !ordered
         }
-        return result
+        cachedFilteredItems = result
     }
-
-    private var videoCount: Int { items.filter(\.isVideo).count }
-    private var imageCount: Int { items.filter(\.isImage).count }
-    private var audioCount: Int { items.filter(\.isAudio).count }
-    private var documentCount: Int { items.filter(\.isDocumentLike).count }
-    private var archiveCount: Int { items.filter(\.isArchive).count }
-    private var folderCount: Int { items.filter(\.isFolder).count }
 
     private var gridColumns: [GridItem] {
         let count = max(2, min(4, appState.gridColumnCount))
         let spacing: CGFloat = appState.compactMediaWall ? 4 : (count >= 4 ? 8 : 12)
         return Array(repeating: GridItem(.flexible(), spacing: spacing), count: count)
-    }
-
-    private var selectedObjects: [OpenListObject] {
-        filteredItems.filter { selectedIDs.contains($0.id) }
     }
 
     var body: some View {
@@ -379,6 +394,10 @@ struct BrowserView: View {
                 await loadDirectory(forceRefresh: false)
             }
         }
+        .onChange(of: searchText) { _, _ in recomputeFilteredItems() }
+        .onChange(of: filter) { _, _ in recomputeFilteredItems() }
+        .onChange(of: appState.sortField) { _, _ in recomputeFilteredItems() }
+        .onChange(of: appState.sortAscending) { _, _ in recomputeFilteredItems() }
         .sheet(isPresented: $showPasswordSheet) {
             PasswordPromptSheet(
                 path: path,
@@ -552,7 +571,7 @@ struct BrowserView: View {
                         }
                         .padding(.horizontal, appState.compactMediaWall ? 4 : 14)
                         .simultaneousGesture(
-                            MagnificationGesture()
+                            MagnificationGesture(minimumScaleDelta: 0.08)
                                 .onChanged { value in
                                     let ratio = value / max(0.01, pinchScaleAccumulator)
                                     if ratio > 1.28 && appState.gridColumnCount > 2 {
@@ -574,10 +593,11 @@ struct BrowserView: View {
                                 }
                         )
                     } else {
+                        let lastID = cachedFilteredItems.last?.id
                         LazyVStack(spacing: 0) {
-                            ForEach(Array(filteredItems.enumerated()), id: \.element.id) { index, item in
+                            ForEach(cachedFilteredItems) { item in
                                 listRow(for: item)
-                                if index < filteredItems.count - 1 {
+                                if item.id != lastID {
                                     Divider().padding(.leading, 80)
                                 }
                             }
@@ -627,7 +647,7 @@ struct BrowserView: View {
                 Image(systemName: "folder")
                     .font(.caption2)
                     .foregroundColor(.accentColor)
-                Text(normalizedPath)
+                Text(decryptedBreadcrumb ?? normalizedPath)
                     .font(.caption2.monospaced())
                     .foregroundColor(.secondary)
             }
@@ -698,7 +718,7 @@ struct BrowserView: View {
 
     @ViewBuilder
     private func gridCell(for item: OpenListObject) -> some View {
-        let itemPath = PathUtils.join(directory: path, name: item.name)
+        let itemPath = PathUtils.join(directory: path, name: item.wireName)
         let progress = appState.playbackProgress(serverID: server.id, path: itemPath)?.progressRatio ?? 0
         let isSelected = selectedIDs.contains(item.id)
 
@@ -830,7 +850,7 @@ struct BrowserView: View {
 
     @ViewBuilder
     private func listRow(for item: OpenListObject) -> some View {
-        let itemPath = PathUtils.join(directory: path, name: item.name)
+        let itemPath = PathUtils.join(directory: path, name: item.wireName)
         let progress = appState.playbackProgress(serverID: server.id, path: itemPath)?.progressRatio ?? 0
         let isSelected = selectedIDs.contains(item.id)
 
@@ -1014,7 +1034,7 @@ struct BrowserView: View {
     }
 
     private func handleTap(item: OpenListObject) {
-        let itemPath = PathUtils.join(directory: path, name: item.name)
+        let itemPath = PathUtils.join(directory: path, name: item.wireName)
         if item.isImage {
             openImageInGallery(item)
         } else if item.isVideo {
@@ -1042,7 +1062,7 @@ struct BrowserView: View {
         let lower = max(0, targetIdx - 20)
         let upper = min(allAudios.count, targetIdx + 21)
         let windowAudios = Array(allAudios[lower..<upper])
-        let targetPath = PathUtils.join(directory: path, name: target.name)
+        let targetPath = PathUtils.join(directory: path, name: target.wireName)
         let token = appState.token(for: server)
         let folderPassword = appState.folderPassword(serverID: server.id, path: path)
         let serverID = server.id
@@ -1057,7 +1077,7 @@ struct BrowserView: View {
             for (idx, obj) in windowAudios.enumerated() {
                 group.addTask {
                     await semaphore.withPermit {
-                        let p = PathUtils.join(directory: dirPath, name: obj.name)
+                        let p = PathUtils.join(directory: dirPath, name: obj.wireName)
                         var resolvedURL: URL?
                         if let local = await OfflineManager.shared.localURL(serverID: serverID, path: p) {
                             resolvedURL = local
@@ -1188,6 +1208,36 @@ struct BrowserView: View {
         return PathUtils.directDownloadURL(base: baseURL, path: itemPath, sign: item.sign.isEmpty ? nil : item.sign)
     }
 
+    private func decryptRawItemsIfNeeded(_ raw: [OpenListObject]) async -> [OpenListObject] {
+        guard let profile = appState.matchingCryptRemoteProfile(serverID: server.id, path: path) else {
+            decryptedTitle = nil
+            decryptedBreadcrumb = nil
+            return raw
+        }
+        let pw = appState.cryptPassword(for: profile.id)
+        let salt = appState.cryptSalt(for: profile.id)
+        let currentPath = normalizedPath
+        let result = await Task.detached(priority: .userInitiated) { () -> ([OpenListObject], String?, String?) in
+            guard let engine = RcloneCryptEngine.engine(for: profile, password: pw, salt: salt) else {
+                return (raw, nil, nil)
+            }
+            let decryptedItems = raw.map { obj in
+                let dec = engine.decryptedObjectName(for: obj.name, isDir: obj.isDir)
+                return obj.withDecryptedName(dec)
+            }
+            let title = engine.decryptedLastComponent(forRemotePath: currentPath)
+            var crumb: String? = nil
+            if let rel = profile.remoteRelativePath(for: currentPath), !rel.isEmpty {
+                let decParts = rel.split(separator: "/").map { engine.decryptedObjectName(for: String($0), isDir: true) }
+                crumb = PathUtils.join(directory: profile.normalizedRemotePath, name: decParts.joined(separator: "/")) + "（端侧解密）"
+            }
+            return (decryptedItems, title, crumb)
+        }.value
+        decryptedTitle = result.1
+        decryptedBreadcrumb = result.2
+        return result.0
+    }
+
     private func loadDirectory(forceRefresh: Bool) async {
         guard let api = appState.api(for: server) else {
             errorMessage = "服务器地址无效。"
@@ -1203,7 +1253,8 @@ struct BrowserView: View {
         do {
             let folderPassword = appState.folderPassword(serverID: server.id, path: path)
             let response = try await api.listDirectory(path: path, password: folderPassword, refresh: forceRefresh)
-            items = response.content
+            items = await decryptRawItemsIfNeeded(response.content)
+            recomputeFilteredItems()
             serverTotalCount = response.total
             headerMarkdown = response.header.trimmingCharacters(in: .whitespacesAndNewlines)
             readmeMarkdown = response.readme.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1225,7 +1276,8 @@ struct BrowserView: View {
                         password: appState.folderPassword(serverID: server.id, path: path),
                         refresh: forceRefresh
                     ) {
-                        items = resp.content
+                        items = await decryptRawItemsIfNeeded(resp.content)
+                        recomputeFilteredItems()
                         serverTotalCount = resp.total
                         headerMarkdown = resp.header.trimmingCharacters(in: .whitespacesAndNewlines)
                         readmeMarkdown = resp.readme.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1253,7 +1305,7 @@ struct BrowserView: View {
     private func batchFavoriteSelected() {
         var addedCount = 0
         for item in selectedObjects {
-            let itemPath = PathUtils.join(directory: path, name: item.name)
+            let itemPath = PathUtils.join(directory: path, name: item.wireName)
             if !appState.isFavorite(serverID: server.id, path: itemPath, isFolder: item.isFolder) {
                 appState.toggleFavorite(server: server, path: itemPath, object: item)
                 addedCount += 1
@@ -1268,7 +1320,7 @@ struct BrowserView: View {
         defer { isBatchBusy = false }
         var lines: [String] = []
         for item in selectedObjects where !item.isFolder {
-            let itemPath = PathUtils.join(directory: path, name: item.name)
+            let itemPath = PathUtils.join(directory: path, name: item.wireName)
             if let url = await resolveDirectURLQuietly(item: item, itemPath: itemPath) {
                 lines.append(url.absoluteString)
             }
@@ -1301,7 +1353,7 @@ struct BrowserView: View {
         var saved = 0
         var failed = 0
         for item in images {
-            let itemPath = PathUtils.join(directory: path, name: item.name)
+            let itemPath = PathUtils.join(directory: path, name: item.wireName)
             guard let img = await ThumbnailLoader.shared.fetchFullImage(
                 serverBase: baseURL,
                 token: token,
@@ -1366,7 +1418,7 @@ struct BrowserView: View {
     private func performRename(item: OpenListObject, newName: String) async {
         guard let api = appState.api(for: server) else { return }
         do {
-            try await api.rename(path: PathUtils.join(directory: normalizedPath, name: item.name), newName: newName)
+            try await api.rename(path: PathUtils.join(directory: normalizedPath, name: item.wireName), newName: newName)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             await loadDirectory(forceRefresh: true)
         } catch {
@@ -1379,7 +1431,7 @@ struct BrowserView: View {
         isBatchBusy = true
         defer { isBatchBusy = false }
         do {
-            try await api.remove(dir: normalizedPath, names: targets.map(\.name))
+            try await api.remove(dir: normalizedPath, names: targets.map(\.wireName))
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             isSelectionMode = false
             selectedIDs.removeAll()
@@ -1395,7 +1447,7 @@ struct BrowserView: View {
         isBatchBusy = true
         defer { isBatchBusy = false }
         do {
-            try await api.move(srcDir: normalizedPath, dstDir: dstDir, names: targets.map(\.name))
+            try await api.move(srcDir: normalizedPath, dstDir: dstDir, names: targets.map(\.wireName))
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             isSelectionMode = false
             selectedIDs.removeAll()

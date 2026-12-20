@@ -89,6 +89,54 @@ final class RcloneCryptEngine: @unchecked Sendable {
         return String(decoding: out.prefix(Int(n)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
+    func decryptSegment(_ segment: String) -> String? {
+        guard !segment.isEmpty else { return "" }
+        let encodingMode: Int32 = (profile.filenameEncoding.lowercased() == "base64") ? 1 : 0
+        var out = [UInt8](repeating: 0, count: 2048)
+        let n = segment.withCString { cStr in
+            rclone_crypt_decrypt_segment(nameKey, nameTweak, cStr, encodingMode, &out, out.count)
+        }
+        guard n > 0 else { return nil }
+        let slice = out.prefix(Int(n))
+        return String(bytes: slice, encoding: .utf8)
+    }
+
+    /// Decrypts a single directory entry name when browsing the raw encrypted remote folder.
+    /// Falls back to the original segment if it does not match the Crypt encoding/padding.
+    func decryptedObjectName(for segment: String, isDir: Bool) -> String {
+        let mode = profile.filenameEncryption.lowercased()
+        if mode == "off" {
+            guard !isDir else { return segment }
+            let suffix = profile.encryptedSuffix.isEmpty ? ".bin" : profile.encryptedSuffix
+            if segment.hasSuffix(suffix), segment.count > suffix.count {
+                return String(segment.dropLast(suffix.count))
+            }
+            return segment
+        }
+        if mode == "standard" {
+            if isDir && !profile.directoryNameEncryption { return segment }
+            return decryptSegment(segment) ?? segment
+        }
+        return segment
+    }
+
+    /// Returns a human-readable decrypted display label for a raw encrypted remote path's last segment.
+    func decryptedLastComponent(forRemotePath remotePath: String) -> String? {
+        guard let rel = profile.remoteRelativePath(for: remotePath), !rel.isEmpty else { return nil }
+        let last = rel.split(separator: "/").last.map(String.init) ?? ""
+        guard !last.isEmpty else { return nil }
+        return decryptedObjectName(for: last, isDir: true)
+    }
+
+    /// Resolves either a virtual Crypt mount path (maps -> encrypted remote path) OR an already-raw
+    /// encrypted remote path (returns normalized as-is) for `/api/fs/link`.
+    func resolveEncryptedRemotePath(forPath path: String) -> String? {
+        if profile.remoteRelativePath(for: path) != nil {
+            return PathUtils.normalizePath(path)
+        }
+        return encryptedRemotePath(forVirtualPath: path)
+    }
+
     /// Maps a plaintext virtual path (e.g. `/vault/a/b/video.mp4`) to the encrypted underlying
     /// path (e.g. `/gdrive/encrypted/<encA>/<encB>/<encVideo>`).
     func encryptedRemotePath(forVirtualPath virtualPath: String) -> String? {
