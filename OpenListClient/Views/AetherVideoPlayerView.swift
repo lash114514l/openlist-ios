@@ -43,7 +43,7 @@ private final class AetherPlayerController: ObservableObject {
     @Published var activeAudioTrackIndex: Int?
     @Published var subtitleTracks: [TrackInfo] = []
     @Published var activeSubtitleTrackIndex: Int?
-    @Published var subtitleCues: [AetherEngine.SubtitleCue] = []
+    @Published var subtitleCues: [SubtitleCue] = []
     @Published var sourceLabel: String = ""
     @Published var remoteShareURL: URL?
     @Published var resumedFromSeconds: Double?
@@ -1256,10 +1256,10 @@ private struct AetherTransportBar: View {
 
 private struct AetherSubtitleOverlay: View {
     @ObservedObject var clock: PlaybackClock
-    let cues: [AetherEngine.SubtitleCue]
+    let cues: [SubtitleCue]
     let fontScale: Double
 
-    private var activeCues: [AetherEngine.SubtitleCue] {
+    private var activeCues: [SubtitleCue] {
         let t = clock.sourceTime
         return cues.filter { t >= $0.startTime && t <= $0.endTime }
     }

@@ -217,7 +217,7 @@ private final class VideoPlayerController: ObservableObject {
     @Published var playbackRate: Float = 1.0
     @Published var storyboardFrames: [StoryboardFrame] = []
     @Published var isLoadingStoryboard: Bool = false
-    private var subtitleCues: [SubtitleCue] = []
+    private var subtitleCues: [LocalSubtitleCue] = []
     private var storyboardTask: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
     private var loadGeneration: Int = 0

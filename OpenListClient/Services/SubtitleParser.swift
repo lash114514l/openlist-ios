@@ -1,6 +1,6 @@
 import Foundation
 
-struct SubtitleCue: Identifiable, Equatable {
+struct LocalSubtitleCue: Identifiable, Equatable {
     let id: Int
     let start: Double
     let end: Double
@@ -8,7 +8,7 @@ struct SubtitleCue: Identifiable, Equatable {
 }
 
 enum SubtitleParser {
-    static func parse(data: Data) -> [SubtitleCue] {
+    static func parse(data: Data) -> [LocalSubtitleCue] {
         guard let raw = decodeText(data) else { return [] }
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -16,7 +16,7 @@ enum SubtitleParser {
             .replacingOccurrences(of: "\u{FEFF}", with: "")
 
         let blocks = normalized.components(separatedBy: "\n\n")
-        var cues: [SubtitleCue] = []
+        var cues: [LocalSubtitleCue] = []
         var nextID = 0
 
         for block in blocks {
@@ -51,7 +51,7 @@ enum SubtitleParser {
                 .filter { !$0.isEmpty }
             guard !textLines.isEmpty else { continue }
 
-            cues.append(SubtitleCue(
+            cues.append(LocalSubtitleCue(
                 id: nextID,
                 start: start,
                 end: end,
@@ -63,7 +63,7 @@ enum SubtitleParser {
         return cues.sorted { $0.start < $1.start }
     }
 
-    static func activeCue(in cues: [SubtitleCue], at time: Double) -> String? {
+    static func activeCue(in cues: [LocalSubtitleCue], at time: Double) -> String? {
         guard !cues.isEmpty else { return nil }
         var low = 0
         var high = cues.count - 1
