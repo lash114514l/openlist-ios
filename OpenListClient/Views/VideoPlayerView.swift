@@ -789,12 +789,57 @@ private final class VideoPlayerController: ObservableObject {
 
 struct VideoPlayerView: View {
     @EnvironmentObject private var appState: AppState
+
+    let server: ServerConfig
+    let directoryPath: String
+    let playlist: [OpenListObject]
+    let startIndex: Int
+
+    @State private var overrideUseAether: Bool?
+
+    private var useAether: Bool {
+        if let overrideUseAether { return overrideUseAether }
+        let idx = max(0, min(startIndex, max(0, playlist.count - 1)))
+        let ext = playlist.indices.contains(idx) ? playlist[idx].fileExtension : ""
+        return appState.builtInPlayerEngine.shouldUseAether(forExtension: ext)
+    }
+
+    var body: some View {
+        Group {
+            if useAether {
+                AetherVideoPlayerView(
+                    server: server,
+                    directoryPath: directoryPath,
+                    playlist: playlist,
+                    startIndex: startIndex,
+                    onSwitchToAVPlayer: {
+                        overrideUseAether = false
+                    }
+                )
+            } else {
+                AVVideoPlayerView(
+                    server: server,
+                    directoryPath: directoryPath,
+                    playlist: playlist,
+                    startIndex: startIndex,
+                    onSwitchToAether: {
+                        overrideUseAether = true
+                    }
+                )
+            }
+        }
+    }
+}
+
+private struct AVVideoPlayerView: View {
+    @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
 
     let server: ServerConfig
     let directoryPath: String
     let playlist: [OpenListObject]
     let startIndex: Int
+    var onSwitchToAether: (() -> Void)? = nil
 
     @StateObject private var controller = VideoPlayerController()
     @StateObject private var downloader = VideoDownloadSaver()
@@ -808,11 +853,18 @@ struct VideoPlayerView: View {
     @State private var useSystemPlayer: Bool = false
     @State private var pipController: AVPictureInPictureController?
 
-    init(server: ServerConfig, directoryPath: String, playlist: [OpenListObject], startIndex: Int) {
+    init(
+        server: ServerConfig,
+        directoryPath: String,
+        playlist: [OpenListObject],
+        startIndex: Int,
+        onSwitchToAether: (() -> Void)? = nil
+    ) {
         self.server = server
         self.directoryPath = directoryPath
         self.playlist = playlist
         self.startIndex = startIndex
+        self.onSwitchToAether = onSwitchToAether
         _currentIndex = State(initialValue: max(0, min(startIndex, max(0, playlist.count - 1))))
     }
 
@@ -1121,6 +1173,14 @@ struct VideoPlayerView: View {
                         }
                     }
                     Divider()
+                    if let onSwitchToAether {
+                        Button {
+                            controller.teardown(saveProgress: true)
+                            onSwitchToAether()
+                        } label: {
+                            Label("切换为 AetherEngine 增强引擎", systemImage: "bolt.shield.fill")
+                        }
+                    }
                     Button {
                         Task { await controller.tryTranscodeFallback() }
                     } label: {
@@ -1444,11 +1504,19 @@ struct VideoPlayerView: View {
                 .padding(.horizontal, 20)
             AdaptiveGlassContainer(spacing: 8) {
                 HStack(spacing: 8) {
+                    if let onSwitchToAether {
+                        Button("Aether 引擎") {
+                            controller.teardown(saveProgress: true)
+                            onSwitchToAether()
+                        }
+                        .adaptiveGlassButton(prominent: true)
+                        .controlSize(.small)
+                    }
                     if !controller.isUsingTranscode {
                         Button("云端转码") {
                             Task { await controller.tryTranscodeFallback() }
                         }
-                        .adaptiveGlassButton(prominent: true)
+                        .adaptiveGlassButton(prominent: onSwitchToAether == nil)
                         .controlSize(.small)
                     }
                     if let url = controller.remoteShareURL ?? controller.streamURL {

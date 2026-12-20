@@ -2,12 +2,16 @@ name: OpenListClient
 options:
   bundleIdPrefix: com.openlistclient
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.4"
   xcodeVersion: "16.0"
   createIntermediateGroups: true
+packages:
+  AetherEngine:
+    url: https://github.com/superuser404notfound/AetherEngine
+    from: 7.84.0
 settings:
   base:
-    MARKETING_VERSION: "1.4.0"
+    MARKETING_VERSION: "1.5.0"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -18,11 +22,14 @@ targets:
   OpenListClient:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "17.4"
     sources:
       - path: OpenListClient
         excludes:
           - "Resources/Info.plist"
+    dependencies:
+      - package: AetherEngine
+        product: AetherEngine
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.openlistclient.app
@@ -36,4 +43,4 @@ targets:
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
         ENABLE_BITCODE: NO
-        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.4"

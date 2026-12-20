@@ -43,18 +43,33 @@ jobs:
         run: |
           xcodegen generate --spec project.yml
 
+      - name: Cache SwiftPM packages (AetherEngine / FFmpeg)
+        uses: actions/cache@v4
+        with:
+          path: build/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
+
       - name: Resolve version metadata
         id: meta
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="1.4.0"
+            VERSION="1.5.0"
           fi
           BUILD="${GITHUB_RUN_NUMBER}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "build=${BUILD}" >> "${GITHUB_OUTPUT}"
           echo "Building OpenListClient ${VERSION} (${BUILD})"
+
+      - name: Resolve Swift package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project OpenListClient.xcodeproj \
+            -scheme OpenListClient \
+            -clonedSourcePackagesDirPath build/SourcePackages
 
       - name: Build Release (unsigned iOS device)
         run: |
@@ -65,6 +80,7 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
+            -clonedSourcePackagesDirPath build/SourcePackages \
             MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
             CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build }}" \
             CODE_SIGNING_ALLOWED=NO \

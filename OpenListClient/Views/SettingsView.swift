@@ -112,6 +112,11 @@ struct SettingsView: View {
                         Text(playerApp.displayName).tag(playerApp)
                     }
                 }
+                Picker("内置播放引擎", selection: $appState.builtInPlayerEngine) {
+                    ForEach(BuiltInPlayerEngine.allCases) { engine in
+                        Text(engine.displayName).tag(engine)
+                    }
+                }
                 Toggle("自动续播上次进度", isOn: $appState.autoResumePlayback)
                 Toggle("自动连播下一集", isOn: $appState.autoPlayNext)
                 Toggle("播失败时自动尝试服务端转码", isOn: $appState.autoTryTranscode)
@@ -131,7 +136,7 @@ struct SettingsView: View {
             } header: {
                 Text("播放与画廊")
             } footer: {
-                Text("内置 AVPlayer 支持 MP4 / MOV / M4V / HLS 硬解、画中画、倍速与外挂 SRT/VTT 字幕；播放不支持的格式时将自动请求 OpenList v4 的 /api/fs/transcode/play 转码接口（若服务端已开启）。")
+                Text("AetherEngine 基于 FFmpeg 解复用 + VideoToolbox 硬解 + AVPlayer 呈现，支持 MKV / AVI / FLV / TS / AV1 / HDR10 / HDR10+ / 杜比视界 / Atmos / ASS / PGS 字幕，保留原生画中画与 AirPlay，并可通过 IOReader 直接对接 Crypt 解密流。播放页菜单内可随时一键切换回系统 AVPlayer。")
             }
 
             Section {

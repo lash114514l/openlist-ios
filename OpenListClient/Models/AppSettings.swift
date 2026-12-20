@@ -47,6 +47,34 @@ enum SortField: String, CaseIterable, Identifiable {
     }
 }
 
+enum BuiltInPlayerEngine: String, CaseIterable, Identifiable {
+    case aether
+    case auto
+    case avPlayer
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .aether: return "AetherEngine 增强引擎（推荐）"
+        case .auto: return "智能切换（常规 AVPlayer / 其他 Aether）"
+        case .avPlayer: return "系统原生 AVPlayer"
+        }
+    }
+
+    private static let nativePreferredExtensions: Set<String> = [
+        "mp4", "m4v", "mov", "m3u8"
+    ]
+
+    func shouldUseAether(forExtension ext: String) -> Bool {
+        switch self {
+        case .aether: return true
+        case .avPlayer: return false
+        case .auto: return !Self.nativePreferredExtensions.contains(ext.lowercased())
+        }
+    }
+}
+
 enum ExternalPlayerApp: String, CaseIterable, Identifiable {
     case system
     case infuse
@@ -58,7 +86,7 @@ enum ExternalPlayerApp: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var displayName: String {
         switch self {
-        case .system: return "内置播放器 (AVPlayer)"
+        case .system: return "内置播放器（Aether / AVPlayer）"
         case .infuse: return "Infuse"
         case .vlc: return "VLC"
         case .senplayer: return "SenPlayer"

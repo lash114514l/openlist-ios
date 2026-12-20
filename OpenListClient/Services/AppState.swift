@@ -37,6 +37,9 @@ final class AppState: ObservableObject {
     @Published var preferredPlayer: ExternalPlayerApp {
         didSet { UserDefaults.standard.set(preferredPlayer.rawValue, forKey: Keys.preferredPlayer) }
     }
+    @Published var builtInPlayerEngine: BuiltInPlayerEngine {
+        didSet { UserDefaults.standard.set(builtInPlayerEngine.rawValue, forKey: Keys.builtInPlayerEngine) }
+    }
     @Published var autoResumePlayback: Bool {
         didSet { UserDefaults.standard.set(autoResumePlayback, forKey: Keys.autoResumePlayback) }
     }
@@ -86,6 +89,7 @@ final class AppState: ObservableObject {
         static let autoExtractVideoCover = "openlist.autoExtractVideoCover"
         static let videoThumbFraction = "openlist.videoThumbFraction"
         static let preferredPlayer = "openlist.preferredPlayer"
+        static let builtInPlayerEngine = "openlist.builtInPlayerEngine"
         static let autoResumePlayback = "openlist.autoResumePlayback"
         static let autoPlayNext = "openlist.autoPlayNext"
         static let autoTryTranscode = "openlist.autoTryTranscode"
@@ -108,6 +112,7 @@ final class AppState: ObservableObject {
         let savedFraction = ud.double(forKey: Keys.videoThumbFraction)
         videoThumbFraction = savedFraction > 0 ? savedFraction : 0.1
         preferredPlayer = ExternalPlayerApp(rawValue: ud.string(forKey: Keys.preferredPlayer) ?? "") ?? .system
+        builtInPlayerEngine = BuiltInPlayerEngine(rawValue: ud.string(forKey: Keys.builtInPlayerEngine) ?? "") ?? .aether
         autoResumePlayback = ud.object(forKey: Keys.autoResumePlayback) as? Bool ?? true
         autoPlayNext = ud.object(forKey: Keys.autoPlayNext) as? Bool ?? true
         autoTryTranscode = ud.object(forKey: Keys.autoTryTranscode) as? Bool ?? true
