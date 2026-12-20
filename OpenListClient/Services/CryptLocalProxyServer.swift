@@ -2,10 +2,57 @@ import Foundation
 import Network
 import UniformTypeIdentifiers
 
+/// Short-lived cache for `/api/fs/link` responses so thumbnail/gallery/video transitions avoid
+/// redundant VPS calls while automatically refreshing on 401/403 or after 10 minutes.
+actor DirectLinkCache {
+    static let shared = DirectLinkCache()
+
+    private struct Entry {
+        let response: DirectLinkResponse
+        let expiresAt: Date
+    }
+
+    private var entries: [String: Entry] = [:]
+    private let ttl: TimeInterval = 600
+
+    func get(key: String) -> DirectLinkResponse? {
+        guard let entry = entries[key] else { return nil }
+        if Date() >= entry.expiresAt {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        return entry.response
+    }
+
+    func set(_ response: DirectLinkResponse, forKey key: String) {
+        entries[key] = Entry(response: response, expiresAt: Date().addingTimeInterval(ttl))
+        if entries.count > 256 {
+            let now = Date()
+            entries = entries.filter { $0.value.expiresAt > now }
+        }
+    }
+
+    func remove(key: String) {
+        entries.removeValue(forKey: key)
+    }
+}
+
 /// Actor backing one encrypted file on Google Drive (or any Range-capable upstream returned
-/// by OpenList admin `POST /api/fs/link`), with lazy header inspection, ephemeral Bearer token
-/// refresh, and a bounded in-memory decrypted block cache.
+/// by OpenList admin `POST /api/fs/link`), with shared HTTP/2 connection pooling, adaptive
+/// sequential read-ahead prefetching, transient retry backoff, and a 16 MB decrypted block cache.
 actor CryptFileSession {
+    /// Shared HTTP/2 + TLS 1.3 connection pool across all encrypted files & thumbnails.
+    static let sharedUpstreamSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 300
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.waitsForConnectivity = true
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+
     struct Metadata: Sendable {
         let encryptedSize: Int64
         let plaintextSize: Int64
@@ -27,6 +74,9 @@ actor CryptFileSession {
     private var blockCache: [UInt64: Data] = [:]
     private var cacheOrder: [UInt64] = []
     private let maxCachedBlocks = 256 // ~16 MB plaintext cache
+    private var lastFetchedEndBlock: UInt64?
+    private var sequentialStreak: Int = 0
+    private var linkCacheKey: String { "\(serverBase.absoluteString)|\(remoteEncryptedPath)" }
 
     init(
         id: String,
@@ -42,20 +92,25 @@ actor CryptFileSession {
         self.adminToken = adminToken
         self.remoteEncryptedPath = remoteEncryptedPath
         self.engine = engine
-
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 600
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.httpSession = URLSession(configuration: cfg)
+        self.httpSession = Self.sharedUpstreamSession
     }
 
     func ensureMetadata(forceRefreshLink: Bool = false) async throws -> Metadata {
         if let existing = metadata, !forceRefreshLink {
             return existing
         }
-        let api = OpenListAPI(baseURL: serverBase, token: adminToken)
-        let link = try await api.fetchDirectLink(path: remoteEncryptedPath)
+        let link: DirectLinkResponse
+        if !forceRefreshLink, let cached = await DirectLinkCache.shared.get(key: linkCacheKey) {
+            link = cached
+        } else {
+            if forceRefreshLink {
+                await DirectLinkCache.shared.remove(key: linkCacheKey)
+            }
+            let api = OpenListAPI(baseURL: serverBase, token: adminToken)
+            let fetched = try await api.fetchDirectLink(path: remoteEncryptedPath)
+            await DirectLinkCache.shared.set(fetched, forKey: linkCacheKey)
+            link = fetched
+        }
         guard let directURL = URL(string: link.url), !link.url.isEmpty else {
             throw NSError(domain: "CryptProxy", code: 1, userInfo: [NSLocalizedDescriptionKey: "直链为空"])
         }
@@ -74,16 +129,58 @@ actor CryptFileSession {
             return existing
         }
 
-        // Fetch header (32B) + optional first block check for exact encrypted size.
-        var req = URLRequest(url: directURL)
-        req.timeoutInterval = 20
-        req.setValue("bytes=0-\(RcloneCryptEngine.fileHeaderSize - 1)", forHTTPHeaderField: "Range")
-        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        // Single-RTT warmup: fetch 32B header + up to 4 initial encrypted blocks (256 KiB)
+        // so opening a video decrypts block 0..3 immediately with zero extra Google Drive round-trip.
+        let initialEnd = RcloneCryptEngine.fileHeaderSize + 4 * RcloneCryptEngine.blockSize - 1
+        var data = Data()
+        var httpResp: HTTPURLResponse?
+        var authRetried = false
+        var activeURL = directURL
+        var activeHeaders = headers
 
-        let (data, resp) = try await httpSession.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-            throw OpenListAPIError.httpStatus(code, "直连加密文件头失败")
+        for attempt in 1...3 {
+            var req = URLRequest(url: activeURL)
+            req.timeoutInterval = 20
+            req.setValue("bytes=0-\(initialEnd)", forHTTPHeaderField: "Range")
+            for (k, v) in activeHeaders { req.setValue(v, forHTTPHeaderField: k) }
+
+            do {
+                let (d, resp) = try await httpSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse else {
+                    throw OpenListAPIError.httpStatus(-1, "直连响应异常")
+                }
+                if (http.statusCode == 401 || http.statusCode == 403), !authRetried, !forceRefreshLink {
+                    authRetried = true
+                    await DirectLinkCache.shared.remove(key: linkCacheKey)
+                    let api = OpenListAPI(baseURL: serverBase, token: adminToken)
+                    let fresh = try await api.fetchDirectLink(path: remoteEncryptedPath)
+                    await DirectLinkCache.shared.set(fresh, forKey: linkCacheKey)
+                    if let u = URL(string: fresh.url), !fresh.url.isEmpty {
+                        activeURL = u
+                        activeHeaders = fresh.flatHeaders
+                        continue
+                    }
+                }
+                if (http.statusCode == 429 || http.statusCode == 500 || http.statusCode == 502 || http.statusCode == 503 || http.statusCode == 504), attempt < 3 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 200_000_000)
+                    continue
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    throw OpenListAPIError.httpStatus(http.statusCode, "直连加密文件头失败")
+                }
+                data = d
+                httpResp = http
+                break
+            } catch {
+                if attempt < 3, Self.isTransientNetworkError(error), !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 200_000_000)
+                    continue
+                }
+                throw error
+            }
+        }
+        guard let http = httpResp else {
+            throw OpenListAPIError.httpStatus(-1, "直连加密文件头失败")
         }
         guard data.count >= RcloneCryptEngine.fileHeaderSize, engine.checkMagic(data) else {
             throw NSError(domain: "CryptProxy", code: 2, userInfo: [NSLocalizedDescriptionKey: "不是有效的 RCLONE 加密文件头"])
@@ -100,17 +197,45 @@ actor CryptFileSession {
             encryptedSize: encTotal,
             plaintextSize: ptTotal,
             headerNonce: nonce,
-            directURL: directURL,
-            headers: headers,
+            directURL: activeURL,
+            headers: activeHeaders,
             mimeType: mime
         )
         metadata = meta
-        AppLogger.shared.info("Crypt", "Ready name=\(displayName) host=\(directURL.host ?? "?") ptSize=\(ptTotal)")
+
+        // Decrypt and cache any initial blocks already returned alongside the 32B header.
+        if data.count > RcloneCryptEngine.fileHeaderSize {
+            var offset = RcloneCryptEngine.fileHeaderSize
+            var blockIdx: UInt64 = 0
+            while offset < data.count {
+                let remaining = data.count - offset
+                let ctLen = min(RcloneCryptEngine.blockSize, remaining)
+                guard ctLen > RcloneCryptEngine.blockHeaderSize else { break }
+                // Only cache full blocks or the true final block of the file.
+                let isLastFileBlock = Int64(offset + ctLen) >= encTotal
+                if ctLen == RcloneCryptEngine.blockSize || isLastFileBlock {
+                    let slice = data[offset..<(offset + ctLen)]
+                    if let pt = engine.decryptBlock(headerNonce: nonce, blockIndex: blockIdx, ciphertext: slice) {
+                        storeBlock(pt, for: blockIdx)
+                        lastFetchedEndBlock = blockIdx
+                    } else {
+                        break
+                    }
+                    offset += ctLen
+                    blockIdx += 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        AppLogger.shared.info("Crypt", "Ready name=\(displayName) host=\(activeURL.host ?? "?") ptSize=\(ptTotal) prewarmed=\(blockCache.count)")
         return meta
     }
 
     /// Reads and decrypts plaintext bytes in `[start, endInclusive]` directly from upstream.
-    /// Fetches contiguous encrypted blocks in a single HTTP Range request per batch.
+    /// Uses adaptive sequential read-ahead (256 KiB -> 1 MiB -> 2 MiB) so streaming callers like
+    /// `AetherEngine`'s `AVIO` make 16x-32x fewer HTTPS Range round-trips to Google Drive.
     func readDecryptedRange(start: Int64, endInclusive: Int64) async throws -> Data {
         let meta = try await ensureMetadata()
         guard meta.plaintextSize > 0 else { return Data() }
@@ -120,8 +245,11 @@ actor CryptFileSession {
 
         let firstBlock = UInt64(safeStart / Int64(RcloneCryptEngine.blockDataSize))
         let lastBlock = UInt64(safeEnd / Int64(RcloneCryptEngine.blockDataSize))
+        let totalFileBlocks = UInt64((meta.plaintextSize + Int64(RcloneCryptEngine.blockDataSize) - 1) / Int64(RcloneCryptEngine.blockDataSize))
+        let maxFileBlock = totalFileBlocks > 0 ? totalFileBlocks - 1 : 0
+        let isSmallStreamRead = (lastBlock - firstBlock + 1) <= 4
 
-        // Fetch any missing contiguous block range in one Range request.
+        // Fetch any missing contiguous block range in one Range request (with read-ahead for small stream reads).
         var missingStart: UInt64?
         for b in firstBlock...lastBlock {
             if blockCache[b] == nil {
@@ -132,7 +260,35 @@ actor CryptFileSession {
             }
         }
         if let ms = missingStart {
-            try await fetchAndCacheBlocks(from: ms, to: lastBlock)
+            var fetchEnd = lastBlock
+            if isSmallStreamRead {
+                let isSequential = (lastFetchedEndBlock != nil && ms == lastFetchedEndBlock! + 1)
+                    || (lastFetchedEndBlock != nil && ms > lastFetchedEndBlock! && ms <= lastFetchedEndBlock! + 2)
+                if isSequential {
+                    sequentialStreak = min(4, sequentialStreak + 1)
+                } else {
+                    sequentialStreak = 0
+                }
+                let aheadBlocks: UInt64
+                switch sequentialStreak {
+                case 0: aheadBlocks = 4   // 256 KiB on cold/random seek
+                case 1: aheadBlocks = 16  // 1 MiB
+                default: aheadBlocks = 32 // 2 MiB on sustained sequential playback
+                }
+                let targetEnd = min(maxFileBlock, ms + aheadBlocks - 1)
+                if targetEnd > fetchEnd {
+                    // Never overshoot across already-cached blocks.
+                    var extended = fetchEnd
+                    var probe = fetchEnd + 1
+                    while probe <= targetEnd && blockCache[probe] == nil {
+                        extended = probe
+                        if probe == targetEnd { break }
+                        probe += 1
+                    }
+                    fetchEnd = extended
+                }
+            }
+            try await fetchAndCacheBlocks(from: ms, to: fetchEnd)
         }
 
         var result = Data()
@@ -159,30 +315,48 @@ actor CryptFileSession {
             throw NSError(domain: "CryptProxy", code: 4, userInfo: [NSLocalizedDescriptionKey: "请求块超出文件范围"])
         }
 
-        var attempt = 0
+        var authRetried = false
         var ctData = Data()
-        while attempt < 2 {
-            attempt += 1
+        var succeeded = false
+        for attempt in 1...3 {
             var req = URLRequest(url: meta.directURL)
-            req.timeoutInterval = 45
+            req.timeoutInterval = 35
             req.setValue("bytes=\(encStart)-\(encEndExcl - 1)", forHTTPHeaderField: "Range")
             for (k, v) in meta.headers { req.setValue(v, forHTTPHeaderField: k) }
 
-            let (data, resp) = try await httpSession.data(for: req)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
-            if (status == 401 || status == 403) && attempt == 1 {
-                AppLogger.shared.warn("Crypt", "Direct link HTTP \(status); refreshing token via /api/fs/link")
-                meta = try await ensureMetadata(forceRefreshLink: true)
-                continue
+            do {
+                let (data, resp) = try await httpSession.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                if (status == 401 || status == 403) && !authRetried {
+                    authRetried = true
+                    AppLogger.shared.warn("Crypt", "Direct link HTTP \(status); refreshing token via /api/fs/link")
+                    meta = try await ensureMetadata(forceRefreshLink: true)
+                    continue
+                }
+                if (status == 429 || status == 500 || status == 502 || status == 503 || status == 504), attempt < 3 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 250_000_000)
+                    continue
+                }
+                guard status == 206 || status == 200 else {
+                    throw OpenListAPIError.httpStatus(status, "直连拉取密文块失败")
+                }
+                if status == 200 && encStart > 0 {
+                    throw NSError(domain: "CryptProxy", code: 6, userInfo: [NSLocalizedDescriptionKey: "上游未返回 206 Range"])
+                }
+                ctData = data
+                succeeded = true
+                break
+            } catch {
+                if attempt < 3, Self.isTransientNetworkError(error), !Task.isCancelled {
+                    AppLogger.shared.warn("Crypt", "Transient block error, retry \(attempt)/2: \(error.localizedDescription)")
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 250_000_000)
+                    continue
+                }
+                throw error
             }
-            guard status == 206 || status == 200 else {
-                throw OpenListAPIError.httpStatus(status, "直连拉取密文块失败")
-            }
-            if status == 200 && encStart > 0 {
-                throw NSError(domain: "CryptProxy", code: 6, userInfo: [NSLocalizedDescriptionKey: "上游未返回 206 Range"])
-            }
-            ctData = data
-            break
+        }
+        guard succeeded else {
+            throw OpenListAPIError.httpStatus(-1, "直连拉取密文块重试耗尽")
         }
 
         var offset = 0
@@ -191,13 +365,24 @@ actor CryptFileSession {
             guard expectedCT > RcloneCryptEngine.blockHeaderSize else {
                 throw NSError(domain: "CryptProxy", code: 7, userInfo: [NSLocalizedDescriptionKey: "密文块长度不足"])
             }
-            let slice = ctData.subdata(in: offset..<(offset + expectedCT))
+            let slice = ctData[offset..<(offset + expectedCT)]
             guard let pt = engine.decryptBlock(headerNonce: meta.headerNonce, blockIndex: b, ciphertext: slice) else {
                 throw NSError(domain: "CryptProxy", code: 8, userInfo: [NSLocalizedDescriptionKey: "XSalsa20-Poly1305 解密校验失败（密钥或密文异常）"])
             }
             storeBlock(pt, for: b)
             offset += expectedCT
         }
+        lastFetchedEndBlock = endBlock
+    }
+
+    private static func isTransientNetworkError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        return nsErr.domain == NSURLErrorDomain && (
+            nsErr.code == NSURLErrorNetworkConnectionLost
+            || nsErr.code == NSURLErrorTimedOut
+            || nsErr.code == NSURLErrorCannotConnectToHost
+            || nsErr.code == NSURLErrorDNSLookupFailed
+        )
     }
 
     private func storeBlock(_ data: Data, for index: UInt64) {
@@ -212,9 +397,11 @@ actor CryptFileSession {
     }
 
     func invalidate() {
-        httpSession.invalidateAndCancel()
+        // Do NOT invalidate the shared pooled HTTP/2 session; just release cached blocks.
         blockCache.removeAll()
         cacheOrder.removeAll()
+        lastFetchedEndBlock = nil
+        sequentialStreak = 0
     }
 
     private static func parseTotalSize(from http: HTTPURLResponse, fallbackCount: Int64) -> Int64 {

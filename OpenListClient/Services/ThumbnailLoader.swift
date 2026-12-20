@@ -89,9 +89,11 @@ final class ThumbnailLoader {
 
     private init() {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
-        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 25
+        config.httpMaximumConnectionsPerHost = 10
+        config.waitsForConnectivity = true
+        config.urlCache = nil
         session = URLSession(configuration: config)
     }
 

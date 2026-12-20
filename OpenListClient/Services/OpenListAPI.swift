@@ -41,9 +41,12 @@ final class OpenListAPI {
 
     private static let defaultSession: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 60
+        config.httpMaximumConnectionsPerHost = 10
+        config.waitsForConnectivity = true
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
         return URLSession(configuration: config)
     }()
 
@@ -51,7 +54,10 @@ final class OpenListAPI {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 3600
+        config.httpMaximumConnectionsPerHost = 4
+        config.waitsForConnectivity = true
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
         return URLSession(configuration: config)
     }()
 
@@ -677,18 +683,50 @@ final class OpenListAPI {
 
         let method = request.httpMethod ?? "GET"
         let endpoint = request.url?.path ?? ""
+        let canRetry = method == "GET"
+            || endpoint == "/api/fs/list"
+            || endpoint == "/api/fs/get"
+            || endpoint == "/api/fs/link"
+            || endpoint == "/api/fs/search"
+            || endpoint.hasPrefix("/api/public/")
+        let maxAttempts = canRetry ? 2 : 1
         let start = Date()
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            let ms = Int(Date().timeIntervalSince(start) * 1000)
-            if (error as NSError).code != NSURLErrorCancelled {
-                AppLogger.shared.error("API", "\(method) \(endpoint) failed in \(ms)ms: \(error.localizedDescription)")
+        var data = Data()
+        var response: URLResponse?
+        for attempt in 1...maxAttempts {
+            do {
+                let (d, r) = try await session.data(for: request)
+                let status = (r as? HTTPURLResponse)?.statusCode ?? 200
+                if canRetry && attempt < maxAttempts && (status == 502 || status == 503 || status == 504 || status == 429) {
+                    AppLogger.shared.warn("API", "\(method) \(endpoint) HTTP \(status), retrying (\(attempt)/\(maxAttempts - 1))")
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    continue
+                }
+                data = d
+                response = r
+                break
+            } catch {
+                let nsErr = error as NSError
+                let isTransient = nsErr.domain == NSURLErrorDomain && (
+                    nsErr.code == NSURLErrorTimedOut
+                    || nsErr.code == NSURLErrorNetworkConnectionLost
+                    || nsErr.code == NSURLErrorCannotConnectToHost
+                )
+                if canRetry && attempt < maxAttempts && isTransient && !Task.isCancelled {
+                    AppLogger.shared.warn("API", "\(method) \(endpoint) transient error, retrying: \(error.localizedDescription)")
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    continue
+                }
+                let ms = Int(Date().timeIntervalSince(start) * 1000)
+                if nsErr.code != NSURLErrorCancelled {
+                    AppLogger.shared.error("API", "\(method) \(endpoint) failed in \(ms)ms: \(error.localizedDescription)")
+                }
+                throw OpenListAPIError.network(error)
             }
-            throw OpenListAPIError.network(error)
+        }
+        guard let response else {
+            throw OpenListAPIError.network(URLError(.unknown))
         }
 
         let ms = Int(Date().timeIntervalSince(start) * 1000)

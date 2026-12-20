@@ -79,22 +79,22 @@ struct OfflineSectionView: View {
             } else {
                 List {
                     if !offline.activeDownloads.isEmpty {
-                        Section("正在下载") {
+                        Section {
                             ForEach(offline.activeDownloads) { task in
                                 HStack(spacing: 12) {
                                     Image(systemName: task.isVideo ? "film" : "photo")
-                                        .foregroundColor(.cyan)
+                                        .foregroundColor(task.isPaused ? .orange : .cyan)
                                         .frame(width: 28)
                                     VStack(alignment: .leading, spacing: 5) {
                                         Text(task.name)
                                             .font(.subheadline.weight(.medium))
                                             .lineLimit(1)
                                         ProgressView(value: task.progress)
-                                            .tint(.cyan)
+                                            .tint(task.isPaused ? .orange : .cyan)
                                         HStack {
                                             if let status = task.errorMessage, !status.isEmpty {
                                                 Text(status)
-                                                    .foregroundColor(.cyan)
+                                                    .foregroundColor(task.isPaused ? .orange : .cyan)
                                             } else {
                                                 Text(Formatters.byteCount(task.bytesWritten))
                                                 if task.totalBytes > 0 {
@@ -108,12 +108,40 @@ struct OfflineSectionView: View {
                                         .foregroundColor(.secondary)
                                     }
                                     Button {
+                                        if task.isPaused {
+                                            offline.resumeDownload(id: task.id)
+                                        } else {
+                                            offline.pauseDownload(id: task.id)
+                                        }
+                                    } label: {
+                                        Image(systemName: task.isPaused ? "play.circle.fill" : "pause.circle.fill")
+                                            .font(.title3)
+                                            .foregroundColor(task.isPaused ? .green : .cyan)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    Button {
                                         offline.cancelDownload(id: task.id)
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
+                                            .font(.title3)
                                             .foregroundColor(.secondary)
                                     }
                                     .buttonStyle(.borderless)
+                                }
+                            }
+                        } header: {
+                            HStack {
+                                Text("下载任务（\(offline.activeDownloads.count)）")
+                                Spacer()
+                                let hasActive = offline.activeDownloads.contains(where: { !$0.isPaused })
+                                let hasPaused = offline.activeDownloads.contains(where: \.isPaused)
+                                if hasActive {
+                                    Button("全部暂停") { offline.pauseAll() }
+                                        .font(.caption)
+                                }
+                                if hasPaused {
+                                    Button("全部继续") { offline.resumeAll() }
+                                        .font(.caption)
                                 }
                             }
                         }
