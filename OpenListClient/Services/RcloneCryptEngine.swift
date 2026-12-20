@@ -157,4 +157,74 @@ final class RcloneCryptEngine: @unchecked Sendable {
         }
         return rc == 0 ? pt : nil
     }
+
+    /// Streams and decrypts an already-downloaded rclone Crypt file from disk to disk
+    /// using constant ~128 KB RAM (64 KiB blocks + autoreleasepool).
+    /// Returns plaintext bytes written on success.
+    /// If `shouldStop()` returns `true` (e.g. background task expiration or cancel),
+    /// throws `CancellationError` and removes the partial destination file.
+    func decryptFile(
+        from encryptedURL: URL,
+        to destinationURL: URL,
+        shouldStop: () -> Bool = { false },
+        onProgress: ((Int64, Int64) -> Void)? = nil
+    ) throws -> Int64 {
+        let fm = FileManager.default
+        let attrs = try fm.attributesOfItem(atPath: encryptedURL.path)
+        let encSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard let expectedPT = decryptedSize(encryptedSize: encSize) else {
+            throw NSError(domain: "CryptDecrypt", code: 1, userInfo: [NSLocalizedDescriptionKey: "加密文件大小异常 (\(encSize))"])
+        }
+
+        let reader = try FileHandle(forReadingFrom: encryptedURL)
+        defer { try? reader.close() }
+
+        guard let header = try reader.read(upToCount: Self.fileHeaderSize),
+              header.count == Self.fileHeaderSize,
+              checkMagic(header) else {
+            throw NSError(domain: "CryptDecrypt", code: 2, userInfo: [NSLocalizedDescriptionKey: "不是有效的 RCLONE 加密文件头"])
+        }
+        let headerNonce = Data(header[8..<32])
+
+        try? fm.removeItem(at: destinationURL)
+        fm.createFile(atPath: destinationURL.path, contents: nil)
+        let writer = try FileHandle(forWritingTo: destinationURL)
+        var completed = false
+        defer {
+            try? writer.close()
+            if !completed {
+                try? fm.removeItem(at: destinationURL)
+            }
+        }
+
+        var blockIndex: UInt64 = 0
+        var written: Int64 = 0
+        while true {
+            if shouldStop() || Task.isCancelled {
+                throw CancellationError()
+            }
+            var eof = false
+            try autoreleasepool {
+                guard let chunk = try reader.read(upToCount: Self.blockSize), !chunk.isEmpty else {
+                    eof = true
+                    return
+                }
+                guard let pt = decryptBlock(headerNonce: headerNonce, blockIndex: blockIndex, ciphertext: chunk) else {
+                    throw NSError(domain: "CryptDecrypt", code: 3, userInfo: [NSLocalizedDescriptionKey: "第 #\(blockIndex) 块解密校验失败（密钥或密文异常）"])
+                }
+                try writer.write(contentsOf: pt)
+                written += Int64(pt.count)
+                blockIndex += 1
+            }
+            if eof { break }
+            onProgress?(written, expectedPT)
+        }
+
+        guard written == expectedPT else {
+            throw NSError(domain: "CryptDecrypt", code: 4, userInfo: [NSLocalizedDescriptionKey: "解密长度不一致 (\(written)/\(expectedPT))"])
+        }
+        completed = true
+        onProgress?(written, expectedPT)
+        return written
+    }
 }

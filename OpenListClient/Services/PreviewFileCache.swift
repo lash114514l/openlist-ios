@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import UIKit
 
 final class PreviewFileCache {
     static let shared = PreviewFileCache()
@@ -138,6 +139,7 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
     private var originalFilename: String = ""
     private var completion: ((Result<URL, Error>) -> Void)?
     private let progressThrottle = ProgressThrottle(minInterval: 0.12)
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     func fetch(
         key: String,
@@ -171,6 +173,11 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
         }
         let t = s.downloadTask(with: req)
         task = t
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "OpenListPreviewDownload") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundTask()
+            }
+        }
         t.resume()
     }
 
@@ -182,6 +189,13 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
         session = nil
         isDownloading = false
         completion = nil
+        endBackgroundTask()
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
     }
 
     nonisolated func urlSession(
@@ -280,6 +294,7 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
         session = nil
         isDownloading = false
         completion = nil
+        endBackgroundTask()
         cb?(result)
     }
 }

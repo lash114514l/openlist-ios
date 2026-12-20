@@ -14,6 +14,7 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
     private var task: URLSessionDownloadTask?
     private var completion: ((Result<Void, Error>) -> Void)?
     private let progressThrottle = ProgressThrottle(minInterval: 0.12)
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     func start(
         url: URL,
@@ -38,6 +39,11 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         let t = s.downloadTask(with: req)
         t.taskDescription = fileExtension.isEmpty ? "mp4" : fileExtension
         task = t
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "OpenListSaveVideo") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundTask()
+            }
+        }
         t.resume()
     }
 
@@ -51,6 +57,13 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         progress = 0
         statusText = nil
         completion = nil
+        endBackgroundTask()
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
     }
 
     nonisolated func urlSession(
@@ -171,6 +184,7 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         isDownloading = false
         statusText = nil
         completion = nil
+        endBackgroundTask()
         cb?(result)
     }
 }

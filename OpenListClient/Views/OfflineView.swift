@@ -92,9 +92,14 @@ struct OfflineSectionView: View {
                                         ProgressView(value: task.progress)
                                             .tint(.cyan)
                                         HStack {
-                                            Text(Formatters.byteCount(task.bytesWritten))
-                                            if task.totalBytes > 0 {
-                                                Text("/ \(Formatters.byteCount(task.totalBytes))")
+                                            if let status = task.errorMessage, !status.isEmpty {
+                                                Text(status)
+                                                    .foregroundColor(.cyan)
+                                            } else {
+                                                Text(Formatters.byteCount(task.bytesWritten))
+                                                if task.totalBytes > 0 {
+                                                    Text("/ \(Formatters.byteCount(task.totalBytes))")
+                                                }
                                             }
                                             Spacer()
                                             Text("\(Int(task.progress * 100))%")
