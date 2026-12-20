@@ -201,6 +201,20 @@ struct SettingsView: View {
 
             Section {
                 Toggle("面容 ID / 密码应用锁", isOn: $lockManager.isEnabled)
+                NavigationLink {
+                    CryptSettingsView()
+                } label: {
+                    HStack {
+                        Label("加密盘直连本地解密", systemImage: "lock.open.fill")
+                        Spacer()
+                        let count = appState.cryptProfiles.filter(\.isEnabled).count
+                        if count > 0 {
+                            Text("\(count) 个已启用")
+                                .font(.caption)
+                                .foregroundColor(.green)
+                        }
+                    }
+                }
                 HStack {
                     Text("离线媒体缓存")
                     Spacer()

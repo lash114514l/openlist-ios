@@ -1,12 +1,21 @@
 import Foundation
 import SwiftUI
 
+struct CryptDirectContext: Sendable {
+    let server: ServerConfig
+    let adminToken: String?
+    let profile: CryptProfile
+    let password: String
+    let salt: String
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var servers: [ServerConfig] = []
     @Published var activeServerID: UUID?
     @Published var history: [WatchHistoryItem] = []
     @Published var favorites: [FavoriteItem] = []
+    @Published var cryptProfiles: [CryptProfile] = []
     @Published var thumbRefreshVersion: Int = 0
 
     // Preferences persisted in UserDefaults
@@ -70,6 +79,7 @@ final class AppState: ObservableObject {
         static let activeServerID = "openlist.activeServerID.v1"
         static let history = "openlist.history.v1"
         static let favorites = "openlist.favorites.v1"
+        static let cryptProfiles = "openlist.cryptProfiles.v1"
         static let layoutMode = "openlist.layoutMode"
         static let sortField = "openlist.sortField"
         static let sortAscending = "openlist.sortAscending"
@@ -133,6 +143,10 @@ final class AppState: ObservableObject {
            let decoded = try? JSONDecoder().decode([FavoriteItem].self, from: data) {
             favorites = decoded
         }
+        if let data = ud.data(forKey: Keys.cryptProfiles),
+           let decoded = try? JSONDecoder().decode([CryptProfile].self, from: data) {
+            cryptProfiles = decoded
+        }
     }
 
     var activeServer: ServerConfig? {
@@ -192,6 +206,13 @@ final class AppState: ObservableObject {
         servers.removeAll { $0.id == config.id }
         KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
         KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
+        let removedProfiles = cryptProfiles.filter { $0.serverID == config.id }
+        for p in removedProfiles {
+            KeychainStore.delete(KeychainStore.cryptPasswordKey(profileID: p.id))
+            KeychainStore.delete(KeychainStore.cryptSaltKey(profileID: p.id))
+        }
+        cryptProfiles.removeAll { $0.serverID == config.id }
+        persistCryptProfiles()
         let prefix = "\(config.id.uuidString)|"
         folderPasswords = folderPasswords.filter { !$0.key.hasPrefix(prefix) }
         if activeServerID == config.id {
@@ -322,8 +343,73 @@ final class AppState: ObservableObject {
         persistFavorites()
     }
 
+    func saveCryptProfile(_ profile: CryptProfile, password: String?, salt: String?) {
+        if let idx = cryptProfiles.firstIndex(where: { $0.id == profile.id }) {
+            cryptProfiles[idx] = profile
+        } else {
+            cryptProfiles.append(profile)
+        }
+        if let password {
+            if password.isEmpty {
+                KeychainStore.delete(KeychainStore.cryptPasswordKey(profileID: profile.id))
+            } else {
+                KeychainStore.set(password, for: KeychainStore.cryptPasswordKey(profileID: profile.id))
+            }
+        }
+        if let salt {
+            if salt.isEmpty {
+                KeychainStore.delete(KeychainStore.cryptSaltKey(profileID: profile.id))
+            } else {
+                KeychainStore.set(salt, for: KeychainStore.cryptSaltKey(profileID: profile.id))
+            }
+        }
+        RcloneCryptEngine.clearCache()
+        persistCryptProfiles()
+    }
+
+    func deleteCryptProfile(_ profile: CryptProfile) {
+        cryptProfiles.removeAll { $0.id == profile.id }
+        KeychainStore.delete(KeychainStore.cryptPasswordKey(profileID: profile.id))
+        KeychainStore.delete(KeychainStore.cryptSaltKey(profileID: profile.id))
+        RcloneCryptEngine.clearCache()
+        persistCryptProfiles()
+    }
+
+    func cryptPassword(for profileID: UUID) -> String {
+        KeychainStore.get(KeychainStore.cryptPasswordKey(profileID: profileID)) ?? ""
+    }
+
+    func cryptSalt(for profileID: UUID) -> String {
+        KeychainStore.get(KeychainStore.cryptSaltKey(profileID: profileID)) ?? ""
+    }
+
+    func matchingCryptProfile(serverID: UUID, path: String) -> CryptProfile? {
+        cryptProfiles
+            .filter { $0.isEnabled && $0.serverID == serverID && $0.relativePath(for: path) != nil }
+            .max(by: { $0.normalizedMountPath.count < $1.normalizedMountPath.count })
+    }
+
+    func cryptContext(for server: ServerConfig, path: String) -> CryptDirectContext? {
+        guard let profile = matchingCryptProfile(serverID: server.id, path: path) else { return nil }
+        let pw = cryptPassword(for: profile.id)
+        let salt = cryptSalt(for: profile.id)
+        return CryptDirectContext(
+            server: server,
+            adminToken: token(for: server),
+            profile: profile,
+            password: pw,
+            salt: salt
+        )
+    }
+
     func bumpThumbRefreshVersion() {
         thumbRefreshVersion += 1
+    }
+
+    private func persistCryptProfiles() {
+        if let data = try? JSONEncoder().encode(cryptProfiles) {
+            UserDefaults.standard.set(data, forKey: Keys.cryptProfiles)
+        }
     }
 
     private func persistServers() {

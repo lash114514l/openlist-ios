@@ -130,7 +130,8 @@ final class ThumbnailLoader {
         folderPassword: String,
         object: OpenListObject,
         autoExtractVideoCover: Bool,
-        videoThumbFraction: Double = 0.1
+        videoThumbFraction: Double = 0.1,
+        cryptContext: CryptDirectContext? = nil
     ) async -> UIImage? {
         let key = Self.cacheKey(serverID: serverID, path: path, object: object)
         if let hit = cache.image(forKey: key) {
@@ -152,7 +153,8 @@ final class ThumbnailLoader {
                 folderPassword: folderPassword,
                 object: object,
                 autoExtractVideoCover: autoExtractVideoCover,
-                videoThumbFraction: videoThumbFraction
+                videoThumbFraction: videoThumbFraction,
+                cryptContext: cryptContext
             )
         }
     }
@@ -166,7 +168,8 @@ final class ThumbnailLoader {
         folderPassword: String,
         object: OpenListObject,
         autoExtractVideoCover: Bool,
-        videoThumbFraction: Double
+        videoThumbFraction: Double,
+        cryptContext: CryptDirectContext?
     ) async -> UIImage? {
         if let hit = cache.image(forKey: key) {
             return hit
@@ -188,6 +191,52 @@ final class ThumbnailLoader {
                 cache.store(img, forKey: key)
                 AppLogger.shared.debug("Thumb", "Offline video frame ok path=\(path)")
                 return img
+            }
+        }
+
+        // 0.5. Try local Crypt direct decrypt from Google Drive first (zero VPS bytes).
+        if let ctx = cryptContext {
+            if object.isImage, object.size > 0, object.size <= 15 * 1024 * 1024 {
+                if let data = try? await CryptLocalProxyServer.shared.fetchDecryptedData(
+                    server: ctx.server,
+                    adminToken: ctx.adminToken,
+                    virtualPath: path,
+                    filename: object.name,
+                    profile: ctx.profile,
+                    password: ctx.password,
+                    salt: ctx.salt,
+                    maxBytes: 15 * 1024 * 1024
+                ),
+                   let img = Self.downsample(data: data, maxPixelSize: 640) {
+                    cache.store(img, forKey: key)
+                    AppLogger.shared.debug("Thumb", "Crypt direct image thumb ok path=\(path)")
+                    return img
+                }
+            } else if object.isVideo,
+                      autoExtractVideoCover,
+                      Self.avExtractableVideoExtensions.contains(object.fileExtension) {
+                let extracted = await videoExtractSemaphore.withPermit { [weak self] () -> UIImage? in
+                    guard let self, !Task.isCancelled else { return nil }
+                    if let cachedAgain = self.cache.image(forKey: key) { return cachedAgain }
+                    guard let (localURL, sid) = try? await CryptLocalProxyServer.shared.preparePlaybackURL(
+                        server: ctx.server,
+                        adminToken: ctx.adminToken,
+                        virtualPath: path,
+                        filename: object.name,
+                        profile: ctx.profile,
+                        password: ctx.password,
+                        salt: ctx.salt
+                    ) else {
+                        return nil
+                    }
+                    defer { CryptLocalProxyServer.shared.releaseSession(id: sid) }
+                    return await self.extractVideoFrame(url: localURL, serverBase: localURL, token: nil, fraction: videoThumbFraction)
+                }
+                if let extracted {
+                    cache.store(extracted, forKey: key)
+                    AppLogger.shared.debug("Thumb", "Crypt direct video frame ok path=\(path)")
+                    return extracted
+                }
             }
         }
 
@@ -292,14 +341,16 @@ final class ThumbnailLoader {
         token: String?,
         path: String,
         folderPassword: String,
-        sign: String
+        sign: String,
+        cryptContext: CryptDirectContext? = nil
     ) async -> UIImage? {
         await fetchFullImagePayload(
             serverBase: serverBase,
             token: token,
             path: path,
             folderPassword: folderPassword,
-            sign: sign
+            sign: sign,
+            cryptContext: cryptContext
         )?.image
     }
 
@@ -308,11 +359,34 @@ final class ThumbnailLoader {
         token: String?,
         path: String,
         folderPassword: String,
-        sign: String
+        sign: String,
+        cryptContext: CryptDirectContext? = nil
     ) async -> (image: UIImage, exif: PhotoEXIFInfo)? {
         let dedupKey = "\(serverBase.absoluteString)|\(path)|\(sign)"
         return await inFlightFullImageRegistry.getOrCreate(key: dedupKey) { [weak self] in
             guard let self else { return nil }
+            if let ctx = cryptContext {
+                if let data = try? await CryptLocalProxyServer.shared.fetchDecryptedData(
+                    server: ctx.server,
+                    adminToken: ctx.adminToken,
+                    virtualPath: path,
+                    filename: (path as NSString).lastPathComponent,
+                    profile: ctx.profile,
+                    password: ctx.password,
+                    salt: ctx.salt,
+                    maxBytes: 40 * 1024 * 1024
+                ) {
+                    let exif = ImageMetadataParser.parse(data: data)
+                    if Self.isAnimatedGIF(data: data), let animated = Self.decodeAnimatedGIF(data: data) {
+                        AppLogger.shared.info("Crypt", "Direct full GIF ok path=\(path)")
+                        return (animated, exif)
+                    }
+                    if let img = Self.downsample(data: data, maxPixelSize: 3200) ?? UIImage(data: data) {
+                        AppLogger.shared.info("Crypt", "Direct full image ok path=\(path) bytes=\(data.count)")
+                        return (img, exif)
+                    }
+                }
+            }
             guard let url = await self.resolveStreamURL(
                 serverBase: serverBase,
                 token: token,
@@ -451,7 +525,7 @@ final class ThumbnailLoader {
     }
 
     private func extractVideoFrame(url: URL, serverBase: URL, token: String?, fraction: Double) async -> UIImage? {
-        if !url.isFileURL {
+        if !url.isFileURL && url.host != "127.0.0.1" {
             _ = await OpenListAPI.warmUpByteRangeIfNeeded(url: url, serverBase: serverBase, token: token, maxAttempts: 2)
             guard !Task.isCancelled else { return nil }
         }

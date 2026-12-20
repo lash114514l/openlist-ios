@@ -42,6 +42,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     private var urlSession: URLSession!
     private var taskMap: [Int: (id: String, serverID: UUID, serverName: String, path: String, name: String, ext: String, isVideo: Bool, isImage: Bool)] = [:]
     private var taskObjects: [String: URLSessionDownloadTask] = [:]
+    private var cryptTasks: [String: Task<Void, Never>] = [:]
 
     private override init() {
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -111,7 +112,110 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         task.resume()
     }
 
+    func enqueueCryptDirect(
+        server: ServerConfig,
+        path: String,
+        object: OpenListObject,
+        cryptContext: CryptDirectContext
+    ) {
+        let normalized = PathUtils.normalizePath(path)
+        let key = "\(server.id.uuidString)|\(normalized)"
+        guard !isDownloaded(serverID: server.id, path: normalized),
+              !activeDownloads.contains(where: { $0.id == key }) else {
+            return
+        }
+        let ext = object.fileExtension.isEmpty ? (object.isVideo ? "mp4" : "bin") : object.fileExtension
+        let filename = Self.hashedFilename(id: key, ext: ext)
+        let dest = baseDirectory.appendingPathComponent(filename)
+        activeDownloads.append(ActiveDownloadTask(
+            id: key,
+            name: object.name,
+            isVideo: object.isVideo,
+            progress: 0,
+            bytesWritten: 0,
+            totalBytes: object.size,
+            errorMessage: nil
+        ))
+        AppLogger.shared.info("Offline", "Enqueue Crypt direct name=\(object.name) path=\(normalized)")
+
+        let serverID = server.id
+        let serverName = server.displayName
+        let objName = object.name
+        let isVideo = object.isVideo
+        let isImage = object.isImage
+        let throttle = ProgressThrottle(minInterval: 0.15)
+        let task = Task { [weak self] in
+            do {
+                let bytes = try await CryptLocalProxyServer.shared.downloadDecryptedToFile(
+                    server: cryptContext.server,
+                    adminToken: cryptContext.adminToken,
+                    virtualPath: normalized,
+                    filename: objName,
+                    destinationURL: dest,
+                    profile: cryptContext.profile,
+                    password: cryptContext.password,
+                    salt: cryptContext.salt,
+                    onProgress: { written, total in
+                        let force = total > 0 && written >= total
+                        guard throttle.shouldEmit(taskID: 1, force: force) else { return }
+                        Task { @MainActor [weak self] in
+                            guard let self,
+                                  let idx = self.activeDownloads.firstIndex(where: { $0.id == key }) else { return }
+                            self.activeDownloads[idx].bytesWritten = written
+                            if total > 0 {
+                                self.activeDownloads[idx].totalBytes = total
+                                self.activeDownloads[idx].progress = min(1.0, max(0.0, Double(written) / Double(total)))
+                            }
+                        }
+                    }
+                )
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: dest)
+                    return
+                }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.cryptTasks.removeValue(forKey: key)
+                    self.activeDownloads.removeAll { $0.id == key }
+                    let record = OfflineFileRecord(
+                        serverID: serverID,
+                        serverName: serverName,
+                        path: normalized,
+                        name: objName,
+                        fileExtension: ext,
+                        localFileName: filename,
+                        isVideo: isVideo,
+                        isImage: isImage,
+                        sizeBytes: bytes,
+                        downloadedAt: Date()
+                    )
+                    self.files.removeAll { $0.id == record.id }
+                    self.files.insert(record, at: 0)
+                    self.saveIndex()
+                    AppLogger.shared.info("Offline", "Crypt direct complete name=\(objName) bytes=\(bytes)")
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: dest)
+                let cancelled = Task.isCancelled || (error is CancellationError)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.cryptTasks.removeValue(forKey: key)
+                    self.activeDownloads.removeAll { $0.id == key }
+                    if !cancelled {
+                        self.lastErrorMessage = "「\(objName)」直连解密下载失败：\(error.localizedDescription)"
+                        AppLogger.shared.error("Offline", "Crypt direct error name=\(objName): \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+        cryptTasks[key] = task
+    }
+
     func cancelDownload(id: String) {
+        if let ct = cryptTasks.removeValue(forKey: id) {
+            ct.cancel()
+        }
         if let task = taskObjects.removeValue(forKey: id) {
             progressThrottle.clear(taskID: task.taskIdentifier)
             task.cancel()
@@ -129,6 +233,10 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     func clearAll() {
+        for ct in cryptTasks.values {
+            ct.cancel()
+        }
+        cryptTasks.removeAll()
         for task in taskObjects.values {
             task.cancel()
         }

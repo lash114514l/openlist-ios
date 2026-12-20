@@ -45,4 +45,6 @@ enum KeychainStore {
 
     static func tokenKey(serverID: UUID) -> String { "token.\(serverID.uuidString)" }
     static func passwordKey(serverID: UUID) -> String { "password.\(serverID.uuidString)" }
+    static func cryptPasswordKey(profileID: UUID) -> String { "crypt.pw.\(profileID.uuidString)" }
+    static func cryptSaltKey(profileID: UUID) -> String { "crypt.salt.\(profileID.uuidString)" }
 }

@@ -1127,6 +1127,17 @@ struct BrowserView: View {
     }
 
     private func enqueueOfflineDownload(item: OpenListObject, itemPath: String) async {
+        if let ctx = appState.cryptContext(for: server, path: itemPath) {
+            OfflineManager.shared.enqueueCryptDirect(
+                server: server,
+                path: itemPath,
+                object: item,
+                cryptContext: ctx
+            )
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            actionAlertMessage = "已加入直连本地解密下载队列，可在「最近与收藏 → 离线」查看进度。"
+            return
+        }
         guard let url = await resolveDirectURL(item: item, itemPath: itemPath) else {
             actionAlertMessage = "无法获取下载地址。"
             return
@@ -1296,7 +1307,8 @@ struct BrowserView: View {
                 token: token,
                 path: itemPath,
                 folderPassword: pwd,
-                sign: item.sign
+                sign: item.sign,
+                cryptContext: appState.cryptContext(for: server, path: itemPath)
             ) else {
                 failed += 1
                 continue

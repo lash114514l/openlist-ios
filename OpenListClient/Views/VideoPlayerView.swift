@@ -186,6 +186,7 @@ private final class VideoPlayerController: ObservableObject {
     private var hasRetriedRangeProbe: Bool = false
     @Published var errorMessage: String?
     @Published var streamURL: URL?
+    @Published var remoteShareURL: URL?
     @Published var provider: String = ""
     @Published var relatedFiles: [OpenListObject] = []
     @Published var resumedFromSeconds: Double?
@@ -206,6 +207,7 @@ private final class VideoPlayerController: ObservableObject {
     private var storyboardTask: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
     private var loadGeneration: Int = 0
+    private var activeCryptSessionID: String?
 
     var onVideoEnded: (() -> Void)?
 
@@ -245,6 +247,7 @@ private final class VideoPlayerController: ObservableObject {
         hasRetriedRangeProbe = false
         errorMessage = nil
         streamURL = nil
+        remoteShareURL = nil
         relatedFiles = []
         subtitleFiles = []
         selectedSubtitle = nil
@@ -313,6 +316,39 @@ private final class VideoPlayerController: ObservableObject {
 
         if resolvedURL == nil {
             resolvedURL = PathUtils.directDownloadURL(base: baseURL, path: itemPath, sign: enrichedObject.sign.isEmpty ? nil : enrichedObject.sign)
+        }
+        remoteShareURL = resolvedURL
+
+        // Prefer on-device rclone Crypt direct decrypt (bypasses VPS/Cloudflare video traffic!)
+        if let ctx = appState?.cryptContext(for: server, path: itemPath) {
+            do {
+                let (loopbackURL, sid) = try await CryptLocalProxyServer.shared.preparePlaybackURL(
+                    server: ctx.server,
+                    adminToken: ctx.adminToken,
+                    virtualPath: itemPath,
+                    filename: enrichedObject.name,
+                    profile: ctx.profile,
+                    password: ctx.password,
+                    salt: ctx.salt
+                )
+                guard gen == loadGeneration, !Task.isCancelled else {
+                    CryptLocalProxyServer.shared.releaseSession(id: sid)
+                    return
+                }
+                activeCryptSessionID = sid
+                provider = "Crypt 直连本地解密"
+                streamURL = loopbackURL
+                AppLogger.shared.info("Video", "Start Crypt direct playback path=\(itemPath)")
+                startPlayback(url: loopbackURL, server: server, itemPath: itemPath, object: enrichedObject, forceRestart: forceRestart, isTranscode: false)
+                if appState?.autoLoadSubtitles == true, let firstSub = subtitleFiles.first {
+                    subtitleTask = Task { [weak self] in
+                        await self?.selectSubtitle(firstSub)
+                    }
+                }
+                return
+            } catch {
+                AppLogger.shared.warn("Crypt", "Direct decrypt unavailable, falling back to server proxy: \(error.localizedDescription)")
+            }
         }
 
         guard let url = resolvedURL else {
@@ -535,6 +571,7 @@ private final class VideoPlayerController: ObservableObject {
                     // Retry once after warming up Byte-Range if AVPlayer hit -11850 on a cold Crypt/proxy stream.
                     if !isTranscode,
                        !self.hasRetriedRangeProbe,
+                       url.host != "127.0.0.1",
                        nsErr?.domain == AVFoundationErrorDomain,
                        nsErr?.code == -11850,
                        let baseURL = server.baseURL {
@@ -641,7 +678,7 @@ private final class VideoPlayerController: ObservableObject {
         if playbackRate != 1.0 {
             newPlayer.rate = playbackRate
         }
-        if !isTranscode, let baseURL = server.baseURL {
+        if !isTranscode, url.host != "127.0.0.1", let baseURL = server.baseURL {
             isLoadingStoryboard = true
             let token = appState?.token(for: server)
             let ext = object.fileExtension
@@ -690,6 +727,10 @@ private final class VideoPlayerController: ObservableObject {
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
+        if let sid = activeCryptSessionID {
+            CryptLocalProxyServer.shared.releaseSession(id: sid)
+            activeCryptSessionID = nil
+        }
     }
 
     private func updateSubtitleText() {
@@ -978,7 +1019,7 @@ struct VideoPlayerView: View {
             }
         }
         .sheet(isPresented: $showShareSheet) {
-            if let url = controller.streamURL {
+            if let url = controller.remoteShareURL ?? controller.streamURL {
                 ActivityShareSheet(items: [url])
             }
         }
@@ -1022,9 +1063,9 @@ struct VideoPlayerView: View {
                 }
 
                 Menu {
-                    if let url = controller.streamURL {
+                    if let shareURL = controller.remoteShareURL ?? controller.streamURL {
                         Button {
-                            UIPasteboard.general.string = url.absoluteString
+                            UIPasteboard.general.string = shareURL.absoluteString
                             showToast("已复制直链")
                         } label: {
                             Label("复制播放直链", systemImage: "doc.on.doc")
@@ -1034,21 +1075,31 @@ struct VideoPlayerView: View {
                         } label: {
                             Label("分享链接", systemImage: "square.and.arrow.up")
                         }
-                        if !controller.isUsingTranscode, let obj = currentObject, !url.isFileURL {
+                        if !controller.isUsingTranscode, let obj = currentObject, !shareURL.isFileURL {
                             Button {
-                                OfflineManager.shared.enqueue(
-                                    server: server,
-                                    path: currentPath,
-                                    object: obj,
-                                    remoteURL: url,
-                                    token: appState.token(for: server)
-                                )
-                                showToast("已加入离线下载队列")
+                                if let ctx = appState.cryptContext(for: server, path: currentPath) {
+                                    OfflineManager.shared.enqueueCryptDirect(
+                                        server: server,
+                                        path: currentPath,
+                                        object: obj,
+                                        cryptContext: ctx
+                                    )
+                                    showToast("已加入直连解密下载队列")
+                                } else {
+                                    OfflineManager.shared.enqueue(
+                                        server: server,
+                                        path: currentPath,
+                                        object: obj,
+                                        remoteURL: shareURL,
+                                        token: appState.token(for: server)
+                                    )
+                                    showToast("已加入离线下载队列")
+                                }
                             } label: {
                                 Label("下载离线缓存", systemImage: "arrow.down.circle.fill")
                             }
                             Button {
-                                saveVideoToPhotos(url: url)
+                                saveVideoToPhotos(url: shareURL)
                             } label: {
                                 Label("保存视频到相册", systemImage: "square.and.arrow.down")
                             }
@@ -1304,7 +1355,7 @@ struct VideoPlayerView: View {
                     HStack(spacing: 8) {
                         ForEach(ExternalPlayerApp.allCases.filter { $0 != .system }) { playerApp in
                             Button {
-                                guard let url = controller.streamURL else {
+                                guard let url = controller.remoteShareURL ?? controller.streamURL else {
                                     showToast("直链尚未就绪")
                                     return
                                 }
@@ -1386,7 +1437,7 @@ struct VideoPlayerView: View {
                         .adaptiveGlassButton(prominent: true)
                         .controlSize(.small)
                     }
-                    if let url = controller.streamURL {
+                    if let url = controller.remoteShareURL ?? controller.streamURL {
                         Button("Infuse") {
                             _ = ExternalPlayerLauncher.open(.infuse, streamURL: url)
                         }

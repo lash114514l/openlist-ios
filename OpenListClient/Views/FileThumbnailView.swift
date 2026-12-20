@@ -362,7 +362,8 @@ struct FileThumbnailView: View {
             folderPassword: appState.folderPassword(serverID: server.id, path: PathUtils.parentDirectory(of: path)),
             object: object,
             autoExtractVideoCover: appState.autoExtractVideoCover,
-            videoThumbFraction: appState.videoThumbFraction
+            videoThumbFraction: appState.videoThumbFraction,
+            cryptContext: appState.cryptContext(for: server, path: path)
         )
         guard !Task.isCancelled else { return }
         if let loaded {

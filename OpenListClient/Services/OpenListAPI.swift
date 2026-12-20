@@ -558,6 +558,32 @@ final class OpenListAPI {
         return (buffer, truncated)
     }
 
+    func fetchAdminStorages() async throws -> [AdminStorageSummary] {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/admin/storage/list") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let env: OpenListEnvelope<AdminStorageListResponse> = try await send(request, includeAuth: true)
+        return env.data?.content ?? []
+    }
+
+    func fetchDirectLink(path: String) async throws -> DirectLinkResponse {
+        guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/fs/link") else {
+            throw OpenListAPIError.invalidServerURL
+        }
+        struct Body: Encodable { let path: String }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Body(path: PathUtils.normalizePath(path)))
+        let env: OpenListEnvelope<DirectLinkResponse> = try await send(request, includeAuth: true)
+        guard let data = env.data else {
+            throw OpenListAPIError.serverError(env.code, "直链响应为空")
+        }
+        return data
+    }
+
     func fetchArchiveExtensions() async throws -> [String] {
         guard let url = PathUtils.apiURL(base: baseURL, endpoint: "/api/public/archive_extensions") else {
             throw OpenListAPIError.invalidServerURL

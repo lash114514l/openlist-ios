@@ -520,13 +520,15 @@ struct ImageGalleryView: View {
             let item = images[idx]
             let p = PathUtils.join(directory: directoryPath, name: item.name)
             guard currentImageCache[p] == nil, prefetchTasks[p] == nil else { continue }
+            let cryptCtx = appState.cryptContext(for: server, path: p)
             prefetchTasks[p] = Task(priority: .utility) {
                 let payload = await ThumbnailLoader.shared.fetchFullImagePayload(
                     serverBase: base,
                     token: token,
                     path: p,
                     folderPassword: pwd,
-                    sign: item.sign
+                    sign: item.sign,
+                    cryptContext: cryptCtx
                 )
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
@@ -712,7 +714,8 @@ private struct GalleryImagePage: View {
             token: appState.token(for: server),
             path: path,
             folderPassword: appState.folderPassword(serverID: server.id, path: PathUtils.parentDirectory(of: path)),
-            sign: object.sign
+            sign: object.sign,
+            cryptContext: appState.cryptContext(for: server, path: path)
         )
         guard !Task.isCancelled else { return }
         isLoading = false
