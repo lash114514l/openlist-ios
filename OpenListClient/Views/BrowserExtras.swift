@@ -63,6 +63,7 @@ struct DirectoryMarkdownCard: View {
 
 struct BatchSelectionBar: View {
     let selectedCount: Int
+    let fileCount: Int
     let imageCount: Int
     let canWrite: Bool
     let isBusy: Bool
@@ -74,7 +75,7 @@ struct BatchSelectionBar: View {
 
     var body: some View {
         AdaptiveGlassContainer(spacing: 8) {
-            HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 Text("已选 \(selectedCount)")
                     .font(.caption.bold().monospacedDigit())
                     .foregroundColor(.primary)
@@ -90,25 +91,31 @@ struct BatchSelectionBar: View {
                         Image(systemName: "star.fill")
                             .font(.subheadline)
                             .foregroundColor(.yellow)
-                            .frame(width: 34, height: 34)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .disabled(selectedCount == 0)
+                    .accessibilityLabel("批量收藏")
 
                     Button(action: onCopyLinks) {
                         Image(systemName: "doc.on.doc")
                             .font(.subheadline)
-                            .foregroundColor(.primary)
-                            .frame(width: 34, height: 34)
+                            .foregroundColor(fileCount == 0 ? .secondary : .primary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .disabled(selectedCount == 0)
+                    .disabled(fileCount == 0)
+                    .accessibilityLabel("复制选中文件直链")
 
                     if imageCount > 0 {
                         Button(action: onSaveImages) {
                             Image(systemName: "square.and.arrow.down")
                                 .font(.subheadline)
                                 .foregroundColor(.cyan)
-                                .frame(width: 34, height: 34)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("保存选中图片到相册")
                     }
 
                     if canWrite, let onMove {
@@ -116,9 +123,11 @@ struct BatchSelectionBar: View {
                             Image(systemName: "folder")
                                 .font(.subheadline)
                                 .foregroundColor(.primary)
-                                .frame(width: 34, height: 34)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .disabled(selectedCount == 0)
+                        .accessibilityLabel("移动选中项目")
                     }
 
                     if canWrite, let onDelete {
@@ -126,17 +135,18 @@ struct BatchSelectionBar: View {
                             Image(systemName: "trash")
                                 .font(.subheadline)
                                 .foregroundColor(.red)
-                                .frame(width: 34, height: 34)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .disabled(selectedCount == 0)
+                        .accessibilityLabel("删除选中项目")
                     }
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
             .adaptiveGlassCapsule(interactive: true)
             .padding(.horizontal, 16)
-            .padding(.bottom, 10)
         }
     }
 }

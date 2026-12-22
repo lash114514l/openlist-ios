@@ -46,6 +46,7 @@ struct BrowserView: View {
     @State private var canWrite: Bool = false
     @State private var isLoading: Bool = false
     @State private var loadGeneration: Int = 0
+    @State private var loadedDirectoryKey: String = ""
     @State private var hasLoadedOnce: Bool = false
     @State private var errorMessage: String?
     @State private var showPasswordSheet: Bool = false
@@ -55,13 +56,15 @@ struct BrowserView: View {
     @State private var videoPresentation: VideoPresentation?
     @State private var genericPreviewPresentation: GenericFilePreviewPresentation?
     @State private var actionAlertMessage: String?
-    @State private var isResolvingExternal: Bool = false
+    @State private var resolvingCount: Int = 0
+    @State private var pendingAudioTask: Task<Void, Never>?
     @State private var showAddServer: Bool = false
     @State private var showGlobalSearch: Bool = false
     @State private var serverTotalCount: Int64 = 0
     @State private var isSelectionMode: Bool = false
     @State private var selectedIDs: Set<String> = []
     @State private var isBatchBusy: Bool = false
+    @GestureState private var pinchScale: CGFloat = 1.0
     @State private var pinchScaleAccumulator: CGFloat = 1.0
     @State private var showNewFolderAlert: Bool = false
     @State private var newFolderName: String = ""
@@ -76,7 +79,11 @@ struct BrowserView: View {
     @State private var uploadStatusText: String?
     @State private var showMediaLibrary: Bool = false
 
+    private var isResolvingExternal: Bool { resolvingCount > 0 }
     private var normalizedPath: String { PathUtils.normalizePath(path) }
+    private var directoryTaskID: String {
+        "\(server.id.uuidString)|\(server.baseURLString)|\(normalizedPath)"
+    }
     private var isRootDirectory: Bool {
         normalizedPath == PathUtils.normalizePath(server.rootPath) || normalizedPath == "/"
     }
@@ -189,6 +196,10 @@ struct BrowserView: View {
             return ascending ? ordered : !ordered
         }
         cachedFilteredItems = result
+        if !selectedIDs.isEmpty {
+            let visibleIDs = Set(result.map(\.id))
+            selectedIDs = selectedIDs.intersection(visibleIDs)
+        }
     }
 
     private var gridColumns: [GridItem] {
@@ -215,42 +226,44 @@ struct BrowserView: View {
 
             contentView
 
-            if isSelectionMode {
+            if isSelectionMode || uploadStatusText != nil {
                 VStack {
                     Spacer()
-                    BatchSelectionBar(
-                        selectedCount: selectedObjects.count,
-                        imageCount: selectedObjects.filter(\.isImage).count,
-                        canWrite: canWrite,
-                        isBusy: isBatchBusy,
-                        onFavorite: batchFavoriteSelected,
-                        onCopyLinks: { Task { await batchCopySelectedLinks() } },
-                        onSaveImages: { Task { await batchSaveSelectedImages() } },
-                        onMove: {
-                            moveTargets = selectedObjects
-                            showMoveSheet = true
-                        },
-                        onDelete: {
-                            deleteTargets = selectedObjects
-                            showDeleteConfirm = true
+                    VStack(spacing: 8) {
+                        if let uploadStatusText {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text(uploadStatusText)
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .adaptiveGlassCapsule()
                         }
-                    )
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
 
-            if let uploadStatusText {
-                VStack {
-                    Spacer()
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text(uploadStatusText)
-                            .font(.subheadline.weight(.medium))
+                        if isSelectionMode {
+                            BatchSelectionBar(
+                                selectedCount: selectedObjects.count,
+                                fileCount: selectedObjects.filter { !$0.isFolder }.count,
+                                imageCount: selectedObjects.filter(\.isImage).count,
+                                canWrite: canWrite,
+                                isBusy: isBatchBusy,
+                                onFavorite: batchFavoriteSelected,
+                                onCopyLinks: { Task { await batchCopySelectedLinks() } },
+                                onSaveImages: { Task { await batchSaveSelectedImages() } },
+                                onMove: {
+                                    moveTargets = selectedObjects
+                                    showMoveSheet = true
+                                },
+                                onDelete: {
+                                    deleteTargets = selectedObjects
+                                    showDeleteConfirm = true
+                                }
+                            )
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .adaptiveGlassCapsule()
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 10)
                 }
             }
 
@@ -341,10 +354,12 @@ struct BrowserView: View {
                             Divider()
                         }
                     }
-                    Button {
-                        showMediaLibrary = true
-                    } label: {
-                        Label("媒体库海报墙", systemImage: "film.stack")
+                    if server.allowMediaLibrary {
+                        Button {
+                            showMediaLibrary = true
+                        } label: {
+                            Label("媒体库海报墙", systemImage: "film.stack")
+                        }
                     }
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -467,17 +482,37 @@ struct BrowserView: View {
                 await ThumbnailLoader.shared.resetFailures()
                 await loadDirectory(forceRefresh: true)
             }
-            .task {
-                if !hasLoadedOnce {
+            .task(id: directoryTaskID) {
+                if loadedDirectoryKey != directoryTaskID {
+                    loadedDirectoryKey = directoryTaskID
+                    items = []
+                    cachedFilteredItems = []
+                    siblingCoverMap = [:]
+                    hiddenSidecarCount = 0
+                    decryptedTitle = nil
+                    decryptedBreadcrumb = nil
+                    errorMessage = nil
+                    hasLoadedOnce = false
+                    isSelectionMode = false
+                    selectedIDs.removeAll()
+                    await loadDirectory(forceRefresh: false)
+                } else if !hasLoadedOnce {
                     await loadDirectory(forceRefresh: false)
                 }
+            }
+            .onDisappear {
+                pendingAudioTask?.cancel()
+                pendingAudioTask = nil
             }
             .onChange(of: searchText) { _, _ in recomputeFilteredItems() }
             .onChange(of: filter) { _, _ in recomputeFilteredItems() }
             .onChange(of: appState.sortField) { _, _ in recomputeFilteredItems() }
             .onChange(of: appState.sortAscending) { _, _ in recomputeFilteredItems() }
             .onChange(of: appState.pairSiblingVideoCovers) { _, _ in recomputeFilteredItems() }
-            .onChange(of: appState.cryptProfiles) { _, _ in
+            .onChange(of: appState.cryptProfiles) { oldProfiles, newProfiles in
+                let oldForServer = oldProfiles.filter { $0.serverID == server.id }
+                let newForServer = newProfiles.filter { $0.serverID == server.id }
+                guard oldForServer != newForServer else { return }
                 Task {
                     await loadDirectory(forceRefresh: false)
                 }
@@ -485,20 +520,22 @@ struct BrowserView: View {
     }
 
     private func applySheets<V: View>(to view: V) -> some View {
-        view
+        let excludedMovePaths = Set(
+            moveTargets.filter(\.isFolder).map { PathUtils.join(directory: normalizedPath, name: $0.wireName) }
+        )
+        let srcCryptID = appState.matchingCryptRemoteProfile(serverID: server.id, path: normalizedPath)?.id
+        return view
             .sheet(isPresented: $showPasswordSheet) {
                 PasswordPromptSheet(
                     path: path,
                     onSubmit: { pwd in
-                        appState.setFolderPassword(pwd, serverID: server.id, path: path)
-                        showPasswordSheet = false
-                        Task { await loadDirectory(forceRefresh: false) }
+                        try await verifyAndLoadDirectory(withPassword: pwd)
                     },
                     onCancel: {
                         showPasswordSheet = false
                     }
                 )
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $showAddServer) {
                 NavigationStack {
@@ -511,8 +548,13 @@ struct BrowserView: View {
             .sheet(isPresented: $showMediaLibrary) {
                 MediaLibraryView(server: server)
             }
-            .sheet(isPresented: $showMoveSheet) {
-                DirectoryPickerSheet(server: server, initialPath: normalizedPath) { dstDir in
+            .sheet(isPresented: $showMoveSheet, onDismiss: { moveTargets = [] }) {
+                DirectoryPickerSheet(
+                    server: server,
+                    initialPath: normalizedPath,
+                    excludedPaths: excludedMovePaths,
+                    sourceCryptRemoteID: srcCryptID
+                ) { dstDir in
                     let targets = moveTargets
                     moveTargets = []
                     Task { await performMove(items: targets, to: dstDir) }
@@ -533,7 +575,11 @@ struct BrowserView: View {
     }
 
     private func applyAlerts<V: View>(to view: V) -> some View {
-        view
+        let sidecarCount = exclusiveSidecars(for: deleteTargets).count
+        let deleteTitle: String = sidecarCount > 0
+            ? "确定从服务器永久删除选中的 \(deleteTargets.count) 项？（另有 \(sidecarCount) 张独占同名封面图片）"
+            : "确定从服务器永久删除选中的 \(deleteTargets.count) 项？"
+        return view
             .alert("新建文件夹", isPresented: $showNewFolderAlert) {
                 TextField("文件夹名称", text: $newFolderName)
                 Button("取消", role: .cancel) {}
@@ -558,14 +604,27 @@ struct BrowserView: View {
                 }
             }
             .confirmationDialog(
-                "确定从服务器永久删除选中的 \(deleteTargets.count) 项？",
+                deleteTitle,
                 isPresented: $showDeleteConfirm,
                 titleVisibility: .visible
             ) {
-                Button("删除", role: .destructive) {
-                    let targets = deleteTargets
-                    deleteTargets = []
-                    Task { await performDelete(items: targets) }
+                if sidecarCount > 0 {
+                    Button("连同封面一起删除（共 \(deleteTargets.count + sidecarCount) 项）", role: .destructive) {
+                        let targets = deleteTargets
+                        deleteTargets = []
+                        Task { await performDelete(items: targets, includeSidecars: true) }
+                    }
+                    Button("仅删除选中视频", role: .destructive) {
+                        let targets = deleteTargets
+                        deleteTargets = []
+                        Task { await performDelete(items: targets, includeSidecars: false) }
+                    }
+                } else {
+                    Button("删除", role: .destructive) {
+                        let targets = deleteTargets
+                        deleteTargets = []
+                        Task { await performDelete(items: targets, includeSidecars: false) }
+                    }
                 }
                 Button("取消", role: .cancel) { deleteTargets = [] }
             }
@@ -667,21 +726,25 @@ struct BrowserView: View {
                         }
                         .padding(.horizontal, appState.compactMediaWall ? 4 : 14)
                         .simultaneousGesture(
-                            MagnificationGesture(minimumScaleDelta: 0.08)
+                            MagnifyGesture(minimumScaleDelta: 0.08)
+                                .updating($pinchScale) { value, state, _ in
+                                    state = value.magnification
+                                }
                                 .onChanged { value in
-                                    let ratio = value / max(0.01, pinchScaleAccumulator)
+                                    let mag = value.magnification
+                                    let ratio = mag / max(0.01, pinchScaleAccumulator)
                                     if ratio > 1.28 && appState.gridColumnCount > 2 {
                                         withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                                             appState.gridColumnCount -= 1
                                         }
                                         UISelectionFeedbackGenerator().selectionChanged()
-                                        pinchScaleAccumulator = value
+                                        pinchScaleAccumulator = mag
                                     } else if ratio < 0.78 && appState.gridColumnCount < 4 {
                                         withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                                             appState.gridColumnCount += 1
                                         }
                                         UISelectionFeedbackGenerator().selectionChanged()
-                                        pinchScaleAccumulator = value
+                                        pinchScaleAccumulator = mag
                                     }
                                 }
                                 .onEnded { _ in
@@ -869,7 +932,8 @@ struct BrowserView: View {
                             showBadges: !appState.compactMediaWall || item.isVideo,
                             progressRatio: progress,
                             siblingCoverPath: siblingPath,
-                            siblingCoverObject: sibling
+                            siblingCoverObject: sibling,
+                            isCompactTile: appState.gridColumnCount >= 4 || appState.compactMediaWall
                         )
                     )
                     .clipShape(RoundedRectangle(cornerRadius: thumbRadius, style: .continuous))
@@ -1108,10 +1172,21 @@ struct BrowserView: View {
         if item.isVideo || item.isImage {
             Button {
                 Task {
-                    await ThumbnailLoader.shared.evict(serverID: server.id, path: itemPath, object: item)
-                    if let sibling = siblingCoverMap[item.id] {
+                    let sibling = siblingCoverMap[item.id]
+                    let variant = ThumbnailLoader.thumbnailVariant(
+                        for: item,
+                        hasSiblingCover: sibling != nil,
+                        videoThumbFraction: appState.videoThumbFraction
+                    )
+                    await ThumbnailLoader.shared.evict(serverID: server.id, path: itemPath, object: item, variant: variant)
+                    if let sibling {
                         let siblingPath = PathUtils.join(directory: path, name: sibling.wireName)
-                        await ThumbnailLoader.shared.evict(serverID: server.id, path: siblingPath, object: sibling)
+                        let siblingVariant = ThumbnailLoader.thumbnailVariant(
+                            for: sibling,
+                            hasSiblingCover: false,
+                            videoThumbFraction: appState.videoThumbFraction
+                        )
+                        await ThumbnailLoader.shared.evict(serverID: server.id, path: siblingPath, object: sibling, variant: siblingVariant)
                     }
                     appState.bumpThumbRefreshVersion()
                 }
@@ -1160,7 +1235,10 @@ struct BrowserView: View {
                 Task { await openInExternalPlayer(item: item, itemPath: itemPath, app: appState.preferredPlayer) }
             }
         } else if item.isAudio {
-            Task { await openAudioInMiniPlayer(item) }
+            pendingAudioTask?.cancel()
+            pendingAudioTask = Task {
+                await openAudioInMiniPlayer(item)
+            }
         } else {
             genericPreviewPresentation = GenericFilePreviewPresentation(
                 server: server,
@@ -1186,14 +1264,16 @@ struct BrowserView: View {
         let dirPath = path
         let dirCryptContext = appState.cryptContext(for: server, path: path)
 
-        isResolvingExternal = true
-        defer { isResolvingExternal = false }
+        resolvingCount += 1
+        defer { resolvingCount = max(0, resolvingCount - 1) }
 
         let semaphore = AsyncSemaphore(value: 5)
         let resolvedPairs = await withTaskGroup(of: (Int, AudioTrackItem?).self) { group in
             for (idx, obj) in windowAudios.enumerated() {
                 group.addTask {
-                    await semaphore.withPermit {
+                    guard !Task.isCancelled else { return (idx, nil) }
+                    return await semaphore.withPermit {
+                        guard !Task.isCancelled else { return (idx, nil) }
                         let p = PathUtils.join(directory: dirPath, name: obj.wireName)
                         var resolvedURL: URL?
                         if let local = await OfflineManager.shared.localURL(serverID: serverID, path: p) {
@@ -1208,7 +1288,7 @@ struct BrowserView: View {
                                 resolvedURL = PathUtils.directDownloadURL(base: baseURL, path: p, sign: obj.sign.isEmpty ? nil : obj.sign)
                             }
                         }
-                        guard let url = resolvedURL else { return (idx, nil) }
+                        guard !Task.isCancelled, let url = resolvedURL else { return (idx, nil) }
                         let authToken = (!url.isFileURL && PathUtils.isSameOrigin(url, baseURL)) ? token : nil
                         let item = AudioTrackItem(
                             serverID: serverID,
@@ -1230,6 +1310,7 @@ struct BrowserView: View {
             return list
         }
 
+        guard !Task.isCancelled else { return }
         let tracks = resolvedPairs
             .sorted { $0.0 < $1.0 }
             .compactMap { $0.1 }
@@ -1297,7 +1378,9 @@ struct BrowserView: View {
             return
         }
         appState.recordHistory(server: server, path: itemPath, object: item)
-        _ = ExternalPlayerLauncher.open(app, streamURL: url)
+        if !ExternalPlayerLauncher.open(app, streamURL: url) {
+            actionAlertMessage = "未能打开 \(app.displayName)，请确认已安装该播放器。"
+        }
     }
 
     private func copyDirectLink(item: OpenListObject, itemPath: String) async {
@@ -1311,8 +1394,8 @@ struct BrowserView: View {
 
     private func resolveDirectURL(item: OpenListObject, itemPath: String) async -> URL? {
         guard let baseURL = server.baseURL else { return nil }
-        isResolvingExternal = true
-        defer { isResolvingExternal = false }
+        resolvingCount += 1
+        defer { resolvingCount = max(0, resolvingCount - 1) }
 
         if let api = appState.api(for: server),
            let info = try? await api.getFile(
@@ -1430,6 +1513,37 @@ struct BrowserView: View {
         }
     }
 
+    private func verifyAndLoadDirectory(withPassword pwd: String) async throws {
+        guard let api = appState.api(for: server) else {
+            throw NSError(domain: "BrowserView", code: -1, userInfo: [NSLocalizedDescriptionKey: "服务器地址无效。"])
+        }
+        let previousPassword = appState.folderPassword(serverID: server.id, path: path)
+        loadGeneration += 1
+        let gen = loadGeneration
+        do {
+            let response = try await api.listDirectory(path: path, password: pwd, refresh: false)
+            guard gen == loadGeneration else { return }
+            appState.setFolderPassword(pwd, serverID: server.id, path: path)
+            items = await decryptRawItemsIfNeeded(response.content)
+            guard gen == loadGeneration else { return }
+            recomputeFilteredItems()
+            serverTotalCount = response.total
+            headerMarkdown = response.header.trimmingCharacters(in: .whitespacesAndNewlines)
+            readmeMarkdown = response.readme.trimmingCharacters(in: .whitespacesAndNewlines)
+            canWrite = response.write
+            provider = response.provider
+            errorMessage = nil
+            hasLoadedOnce = true
+            showPasswordSheet = false
+        } catch OpenListAPIError.passwordRequired {
+            appState.setFolderPassword(previousPassword, serverID: server.id, path: path)
+            throw OpenListAPIError.passwordRequired
+        } catch {
+            appState.setFolderPassword(previousPassword, serverID: server.id, path: path)
+            throw error
+        }
+    }
+
     private func toggleSelection(for item: OpenListObject) {
         if selectedIDs.contains(item.id) {
             selectedIDs.remove(item.id)
@@ -1541,9 +1655,18 @@ struct BrowserView: View {
         return PathUtils.directDownloadURL(base: baseURL, path: itemPath, sign: item.sign.isEmpty ? nil : item.sign)
     }
 
+    private func isValidEntryName(_ name: String) -> Bool {
+        guard !name.isEmpty, name != ".", name != ".." else { return false }
+        return !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+    }
+
     private func performCreateFolder(name: String) async {
         if let rawCryptProfile = appState.matchingCryptRemoteProfile(serverID: server.id, path: path) {
             actionAlertMessage = "原始加密远端目录禁止直接新建文件夹，请前往 \(rawCryptProfile.normalizedMountPath) 操作。"
+            return
+        }
+        guard isValidEntryName(name) else {
+            actionAlertMessage = "文件夹名称无效，不能为 \".\"、\"..\" 或包含 / \\ 字符。"
             return
         }
         guard let api = appState.api(for: server) else { return }
@@ -1561,10 +1684,14 @@ struct BrowserView: View {
             actionAlertMessage = "原始加密远端目录禁止直接重命名，请前往 \(rawCryptProfile.normalizedMountPath) 操作。"
             return
         }
+        guard isValidEntryName(newName) else {
+            actionAlertMessage = "名称无效，不能为 \".\"、\"..\" 或包含 / \\ 字符。"
+            return
+        }
         guard let api = appState.api(for: server) else { return }
         do {
             try await api.rename(path: PathUtils.join(directory: normalizedPath, name: item.wireName), newName: newName)
-            if item.isVideo, let sibling = siblingCoverMap[item.id] {
+            if item.isVideo, let sibling = exclusiveSidecars(for: [item]).first {
                 let newStem = (newName as NSString).deletingPathExtension
                 let ext = sibling.fileExtension
                 if !newStem.isEmpty && !ext.isEmpty {
@@ -1581,26 +1708,48 @@ struct BrowserView: View {
         }
     }
 
-    private func expandedNamesWithSidecars(for targets: [OpenListObject]) -> [String] {
+    private func exclusiveSidecars(for targets: [OpenListObject]) -> [OpenListObject] {
+        let targetIDs = Set(targets.map(\.id))
+        var sharedCoverIDs: Set<String> = []
+        for (videoID, cover) in siblingCoverMap where !targetIDs.contains(videoID) {
+            sharedCoverIDs.insert(cover.id)
+        }
+        var result: [OpenListObject] = []
+        var seen: Set<String> = []
+        for target in targets where target.isVideo {
+            guard let sibling = siblingCoverMap[target.id] else { continue }
+            guard !targetIDs.contains(sibling.id), !sharedCoverIDs.contains(sibling.id) else { continue }
+            if seen.insert(sibling.id).inserted {
+                result.append(sibling)
+            }
+        }
+        return result
+    }
+
+    private func expandedNamesWithSidecars(for targets: [OpenListObject], includeSidecars: Bool = true) -> [String] {
         var names: [String] = []
         var seen: Set<String> = []
         for target in targets {
             if seen.insert(target.wireName).inserted {
                 names.append(target.wireName)
             }
-            if target.isVideo, let sibling = siblingCoverMap[target.id], seen.insert(sibling.wireName).inserted {
-                names.append(sibling.wireName)
+        }
+        if includeSidecars {
+            for sibling in exclusiveSidecars(for: targets) {
+                if seen.insert(sibling.wireName).inserted {
+                    names.append(sibling.wireName)
+                }
             }
         }
         return names
     }
 
-    private func performDelete(items targets: [OpenListObject]) async {
+    private func performDelete(items targets: [OpenListObject], includeSidecars: Bool) async {
         guard let api = appState.api(for: server), !targets.isEmpty else { return }
         isBatchBusy = true
         defer { isBatchBusy = false }
         do {
-            try await api.remove(dir: normalizedPath, names: expandedNamesWithSidecars(for: targets))
+            try await api.remove(dir: normalizedPath, names: expandedNamesWithSidecars(for: targets, includeSidecars: includeSidecars))
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             isSelectionMode = false
             selectedIDs.removeAll()
@@ -1612,11 +1761,18 @@ struct BrowserView: View {
 
     private func performMove(items targets: [OpenListObject], to dstDir: String) async {
         guard let api = appState.api(for: server), !targets.isEmpty else { return }
-        guard PathUtils.normalizePath(dstDir) != normalizedPath else { return }
+        let normalizedDst = PathUtils.normalizePath(dstDir)
+        guard normalizedDst != normalizedPath else { return }
+        let srcRemote = appState.matchingCryptRemoteProfile(serverID: server.id, path: normalizedPath)
+        let dstRemote = appState.matchingCryptRemoteProfile(serverID: server.id, path: normalizedDst)
+        if srcRemote?.id != dstRemote?.id {
+            actionAlertMessage = "不能在原始加密远端目录与明文目录（或不同加密盘）之间直接移动，请改用对应 Crypt 挂载点操作。"
+            return
+        }
         isBatchBusy = true
         defer { isBatchBusy = false }
         do {
-            try await api.move(srcDir: normalizedPath, dstDir: dstDir, names: expandedNamesWithSidecars(for: targets))
+            try await api.move(srcDir: normalizedPath, dstDir: normalizedDst, names: expandedNamesWithSidecars(for: targets, includeSidecars: true))
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             isSelectionMode = false
             selectedIDs.removeAll()
@@ -1636,16 +1792,23 @@ struct BrowserView: View {
         var lastError: String?
         for (idx, item) in pickerItems.enumerated() {
             uploadStatusText = "正在上传 \(idx + 1) / \(pickerItems.count)..."
-            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
             let stamp = Int(Date().timeIntervalSince1970)
-            let remoteName = "ios_\(stamp)_\(idx + 1).\(ext)"
-            let remotePath = PathUtils.join(directory: normalizedPath, name: remoteName)
             do {
                 if let file = try await item.loadTransferable(type: TempPickedMediaFile.self) {
                     defer { try? FileManager.default.removeItem(at: file.url) }
+                    let rawFileExt = file.url.pathExtension.lowercased()
+                    let ext: String = {
+                        if !rawFileExt.isEmpty && rawFileExt != "bin" { return rawFileExt }
+                        return item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                    }()
+                    let remoteName = "ios_\(stamp)_\(idx + 1).\(ext)"
+                    let remotePath = PathUtils.join(directory: normalizedPath, name: remoteName)
                     try await api.uploadFileFromURL(file.url, remotePath: remotePath, overwrite: true)
                     succeeded += 1
                 } else if let data = try await item.loadTransferable(type: Data.self) {
+                    let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+                    let remoteName = "ios_\(stamp)_\(idx + 1).\(ext)"
+                    let remotePath = PathUtils.join(directory: normalizedPath, name: remoteName)
                     try await api.uploadFile(data: data, remotePath: remotePath, overwrite: true)
                     succeeded += 1
                 }

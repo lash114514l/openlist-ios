@@ -36,10 +36,25 @@ struct PhotoEXIFInfo: Equatable {
 }
 
 enum ImageMetadataParser {
+    private static let noCacheOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+
     static func parse(data: Data) -> PhotoEXIFInfo {
+        guard let source = CGImageSourceCreateWithData(data as CFData, noCacheOptions) else {
+            return PhotoEXIFInfo()
+        }
+        return parse(source: source)
+    }
+
+    static func parse(url: URL) -> PhotoEXIFInfo {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, noCacheOptions) else {
+            return PhotoEXIFInfo()
+        }
+        return parse(source: source)
+    }
+
+    private static func parse(source: CGImageSource) -> PhotoEXIFInfo {
         var info = PhotoEXIFInfo()
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, noCacheOptions) as? [CFString: Any] else {
             return info
         }
 
@@ -60,22 +75,27 @@ enum ImageMetadataParser {
         }
 
         if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
-            info.lensModel = (exif[kCGImagePropertyExifLensModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let f = exif[kCGImagePropertyExifFNumber] as? Double, f > 0 {
+            if let lens = (exif[kCGImagePropertyExifLensModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !lens.isEmpty {
+                info.lensModel = lens
+            }
+            if let f = exif[kCGImagePropertyExifFNumber] as? Double, f.isFinite, f > 0 {
                 info.aperture = String(format: "ƒ/%.1f", f)
             }
-            if let exp = exif[kCGImagePropertyExifExposureTime] as? Double, exp > 0 {
+            if let exp = exif[kCGImagePropertyExifExposureTime] as? Double, exp.isFinite, exp > 0 {
                 if exp >= 1.0 {
                     info.shutterSpeed = String(format: "%.1fs", exp)
                 } else {
-                    let denom = Int((1.0 / exp).rounded())
-                    info.shutterSpeed = "1/\(max(1, denom))s"
+                    let inv = (1.0 / exp).rounded()
+                    if inv.isFinite && inv >= 1 && inv < Double(Int.max) {
+                        info.shutterSpeed = "1/\(max(1, Int(inv)))s"
+                    }
                 }
             }
-            if let isoArr = exif[kCGImagePropertyExifISOSpeedRatings] as? [Int], let first = isoArr.first {
+            if let isoArr = exif[kCGImagePropertyExifISOSpeedRatings] as? [Int], let first = isoArr.first, first > 0 {
                 info.iso = "ISO \(first)"
             }
-            if let fl = exif[kCGImagePropertyExifFocalLength] as? Double, fl > 0 {
+            if let fl = exif[kCGImagePropertyExifFocalLength] as? Double, fl.isFinite, fl > 0 {
                 info.focalLength = String(format: "%.0f mm", fl)
             }
             if let dt = exif[kCGImagePropertyExifDateTimeOriginal] as? String, !dt.isEmpty {
@@ -85,7 +105,8 @@ enum ImageMetadataParser {
 
         if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],
            var lat = gps[kCGImagePropertyGPSLatitude] as? Double,
-           var lon = gps[kCGImagePropertyGPSLongitude] as? Double {
+           var lon = gps[kCGImagePropertyGPSLongitude] as? Double,
+           lat.isFinite, lon.isFinite {
             if (gps[kCGImagePropertyGPSLatitudeRef] as? String)?.uppercased() == "S" { lat = -lat }
             if (gps[kCGImagePropertyGPSLongitudeRef] as? String)?.uppercased() == "W" { lon = -lon }
             if abs(lat) <= 90 && abs(lon) <= 180 && (lat != 0 || lon != 0) {

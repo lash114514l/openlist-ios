@@ -27,4 +27,5 @@ enum AppStorageKeys {
     static let allowWebPreviewJS = "openlist.allowWebPreviewJS"
     static let allowsCellularOfflineDownload = "openlist.allowsCellularOfflineDownload"
     static let notifyDownloadComplete = "openlist.notifyDownloadComplete"
+    static let appLockEnabled = "openlist.appLockEnabled"
 }

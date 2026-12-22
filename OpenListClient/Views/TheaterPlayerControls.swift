@@ -166,7 +166,10 @@ enum OrientationHelper {
         AppDelegate.orientationLock = .allButUpsideDown
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
-            .first else {
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first else {
             return
         }
         if let rootVC = scene.windows.first(where: \.isKeyWindow)?.rootViewController ?? scene.windows.first?.rootViewController {
@@ -314,7 +317,7 @@ struct TheaterPlayerStage: View {
             }
             .onChange(of: isLongPressActive) { _, active in
                 if active {
-                    if !isLocked && isPlaying {
+                    if !isLocked && isPlaying && dragMode == .undecided {
                         beginSpeedBoost()
                     }
                 } else {
@@ -574,9 +577,19 @@ struct TheaterPlayerStage: View {
                         ),
                         in: 0...max(duration, 1),
                         onEditingChanged: { editing in
-                            if !editing {
+                            if editing {
+                                if !isDraggingSlider {
+                                    sliderTime = duration > 0 ? min(currentTime, duration) : 0
+                                }
+                                isDraggingSlider = true
+                                autoHideTask?.cancel()
+                            } else {
+                                let wasDragging = isDraggingSlider
+                                let target = sliderTime
                                 isDraggingSlider = false
-                                onSeekTo(sliderTime)
+                                if wasDragging {
+                                    onSeekTo(target)
+                                }
                                 scheduleAutoHide()
                             }
                         }
@@ -711,12 +724,13 @@ struct TheaterPlayerStage: View {
     }
 
     private func handleDragEnded() {
-        if dragMode == .seek, let target = lastSeekTarget {
+        let endedMode = dragMode
+        if endedMode == .seek, let target = lastSeekTarget {
             onSeekTo(target)
         }
         dragMode = .undecided
         lastSeekTarget = nil
-        if let hud {
+        if endedMode != .undecided, let hud {
             showHUD(hud, autoDismiss: true)
         }
     }
@@ -750,7 +764,7 @@ struct TheaterPlayerStage: View {
     private func toggleFullscreen() {
         let next = !isFullscreen
         isFullscreen = next
-        OrientationHelper.request(landscape: next, allowAutoRotateAfter: !next)
+        OrientationHelper.request(landscape: next, allowAutoRotateAfter: true)
         scheduleAutoHide()
     }
 

@@ -4,12 +4,19 @@ struct ContentView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject private var audioManager = AudioPlayerManager.shared
     @ObservedObject private var lockManager = AppLockManager.shared
+    @ObservedObject private var offlineManager = OfflineManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab: Int = 0
 
+    private func serverNavigationIdentity(_ server: ServerConfig) -> String {
+        "\(server.id.uuidString)|\(server.baseURLString)|\(PathUtils.normalizePath(server.rootPath))|\(server.authMode.rawValue)|\(server.username)"
+    }
+
     var body: some View {
         Group {
-            if let server = appState.activeServer {
+            if lockManager.isLocked {
+                AmbientGlassBackground()
+            } else if let server = appState.activeServer {
                 mainTabView(server: server)
             } else {
                 NavigationStack {
@@ -22,53 +29,66 @@ struct ContentView: View {
             AppLogger.shared.info("App", "ContentView appear servers=\(appState.servers.count) history=\(appState.history.count) favorites=\(appState.favorites.count)")
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background {
-                lockManager.lockIfNeeded()
-            } else if newPhase == .active {
-                lockManager.syncLockWindow()
-            }
+            lockManager.handleScenePhase(newPhase)
         }
         .sheet(isPresented: $audioManager.showExpandedSheet) {
             ExpandedAudioPlayerSheet()
                 .presentationDetents([.large])
         }
+        .alert("离线下载提示", isPresented: Binding(
+            get: { offlineManager.lastErrorMessage != nil },
+            set: { if !$0 { offlineManager.lastErrorMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) {
+                offlineManager.lastErrorMessage = nil
+            }
+        } message: {
+            Text(offlineManager.lastErrorMessage ?? "")
+        }
     }
 
     @ViewBuilder
     private func mainTabView(server: ServerConfig) -> some View {
+        let serverNavID = serverNavigationIdentity(server)
+        let hasAudio = audioManager.currentTrack != nil
         if #available(iOS 26.0, *) {
             TabView(selection: $selectedTab) {
                 Tab("浏览", systemImage: "folder.fill", value: 0) {
                     NavigationStack {
                         BrowserView(server: server, path: PathUtils.normalizePath(server.rootPath))
                     }
-                    .id(server.id)
+                    .id(serverNavID)
+                    .miniAudioPlayerInset(active: hasAudio)
                 }
 
                 Tab("最近", systemImage: "clock.fill", value: 1) {
                     NavigationStack {
                         RecentView()
                     }
+                    .miniAudioPlayerInset(active: hasAudio)
                 }
 
                 Tab("设置", systemImage: "gearshape.fill", value: 2) {
                     NavigationStack {
                         SettingsView()
                     }
+                    .miniAudioPlayerInset(active: hasAudio)
                 }
 
                 Tab(value: 3, role: .search) {
                     GlobalSearchView(server: server, startParent: PathUtils.normalizePath(server.rootPath), showCloseButton: false)
+                        .id(serverNavID)
+                        .miniAudioPlayerInset(active: hasAudio)
                 }
             }
             .adaptiveTabBarMinimize()
-            .modifier(OptionalBottomAudioAccessory(show: audioManager.currentTrack != nil))
         } else {
-            let baseTabs = TabView(selection: $selectedTab) {
+            TabView(selection: $selectedTab) {
                 NavigationStack {
                     BrowserView(server: server, path: PathUtils.normalizePath(server.rootPath))
                 }
-                .id(server.id)
+                .id(serverNavID)
+                .miniAudioPlayerInset(active: hasAudio)
                 .tabItem {
                     Label("浏览", systemImage: "folder.fill")
                 }
@@ -77,6 +97,7 @@ struct ContentView: View {
                 NavigationStack {
                     RecentView()
                 }
+                .miniAudioPlayerInset(active: hasAudio)
                 .tabItem {
                     Label("最近", systemImage: "clock.fill")
                 }
@@ -85,36 +106,25 @@ struct ContentView: View {
                 NavigationStack {
                     SettingsView()
                 }
+                .miniAudioPlayerInset(active: hasAudio)
                 .tabItem {
                     Label("设置", systemImage: "gearshape.fill")
                 }
                 .tag(2)
             }
-            ZStack(alignment: .bottom) {
-                baseTabs
-                if audioManager.currentTrack != nil {
-                    MiniAudioPlayerBar()
-                        .adaptiveGlassCapsule(interactive: true)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 58)
-                }
-            }
         }
     }
 }
 
-@available(iOS 26.0, *)
-private struct OptionalBottomAudioAccessory: ViewModifier {
-    let show: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if show {
-            content.tabViewBottomAccessory {
+private extension View {
+    func miniAudioPlayerInset(active: Bool) -> some View {
+        self.safeAreaInset(edge: .bottom, spacing: 0) {
+            if active {
                 MiniAudioPlayerBar()
+                    .adaptiveGlassCapsule(interactive: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
             }
-        } else {
-            content
         }
     }
 }

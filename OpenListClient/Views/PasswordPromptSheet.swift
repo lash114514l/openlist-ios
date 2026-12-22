@@ -2,10 +2,12 @@ import SwiftUI
 
 struct PasswordPromptSheet: View {
     let path: String
-    let onSubmit: (String) -> Void
+    let onSubmit: (String) async throws -> Void
     let onCancel: () -> Void
 
     @State private var password: String = ""
+    @State private var isSubmitting: Bool = false
+    @State private var errorMessage: String?
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -19,9 +21,17 @@ struct PasswordPromptSheet: View {
                             .font(.footnote.monospaced())
                             .foregroundColor(.secondary)
                         SecureField("请输入目录访问密码", text: $password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                             .focused($isFocused)
+                            .disabled(isSubmitting)
                             .submitLabel(.done)
                             .onSubmit(submit)
+                        if let errorMessage {
+                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundColor(.red)
+                        }
                     } header: {
                         Text("受保护目录")
                     } footer: {
@@ -38,18 +48,39 @@ struct PasswordPromptSheet: View {
                     Button("取消", action: onCancel)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("进入", action: submit)
-                        .disabled(password.isEmpty)
+                    if isSubmitting {
+                        ProgressView()
+                    } else {
+                        Button("进入", action: submit)
+                            .disabled(password.isEmpty)
+                    }
                 }
             }
-            .onAppear {
-                isFocused = true
+            .task {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if !Task.isCancelled {
+                    isFocused = true
+                }
             }
         }
     }
 
     private func submit() {
-        guard !password.isEmpty else { return }
-        onSubmit(password)
+        guard !password.isEmpty, !isSubmitting else { return }
+        let entered = password
+        errorMessage = nil
+        isSubmitting = true
+        Task {
+            defer { isSubmitting = false }
+            do {
+                try await onSubmit(entered)
+            } catch OpenListAPIError.passwordRequired {
+                errorMessage = "密码不正确，请重新输入。"
+                password = ""
+                isFocused = true
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 }

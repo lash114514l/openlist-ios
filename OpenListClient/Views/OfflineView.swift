@@ -51,6 +51,11 @@ private struct OfflinePlayerWrapper: View {
     }
 }
 
+struct ShareSheetItem: Identifiable {
+    let id = UUID()
+    let items: [Any]
+}
+
 struct OfflineLocalImageSheet: Identifiable {
     let id = UUID()
     let url: URL
@@ -64,8 +69,7 @@ struct OfflineSectionView: View {
     @State private var theaterVideo: VideoPresentation?
     @State private var viewingImage: OfflineLocalImageSheet?
     @State private var genericPreviewPresentation: GenericFilePreviewPresentation?
-    @State private var shareURL: URL?
-    @State private var showShare: Bool = false
+    @State private var shareItem: ShareSheetItem?
     @State private var alertMessage: String?
 
     var body: some View {
@@ -117,6 +121,7 @@ struct OfflineSectionView: View {
                                         }
                                         .font(.caption2.monospacedDigit())
                                         .foregroundColor(.secondary)
+                                        .lineLimit(1)
                                     }
                                     Button {
                                         if task.isPaused {
@@ -161,12 +166,23 @@ struct OfflineSectionView: View {
                     if !offline.files.isEmpty {
                         Section {
                             ForEach(offline.files) { record in
+                                let badgeObject = OpenListObject(
+                                    name: record.name,
+                                    size: record.sizeBytes,
+                                    isDir: false,
+                                    modified: record.downloadedAt,
+                                    type: record.isVideo ? OpenListFileKind.video.rawValue : (record.isImage ? OpenListFileKind.image.rawValue : OpenListFileKind.unknown.rawValue)
+                                )
                                 Button {
                                     let url = offline.localURL(for: record)
+                                    guard FileManager.default.fileExists(atPath: url.path) else {
+                                        alertMessage = "本地缓存文件已不存在，请删除后重新下载。"
+                                        return
+                                    }
+                                    let leaf = (record.path as NSString).lastPathComponent
+                                    let raw = (!leaf.isEmpty && leaf != record.name) ? leaf : nil
                                     if record.isVideo {
                                         if let server = appState.servers.first(where: { $0.id == record.serverID }) {
-                                            let leaf = (record.path as NSString).lastPathComponent
-                                            let raw = (!leaf.isEmpty && leaf != record.name) ? leaf : nil
                                             let obj = OpenListObject(
                                                 name: record.name,
                                                 size: record.sizeBytes,
@@ -202,7 +218,8 @@ struct OfflineSectionView: View {
                                             name: record.name,
                                             size: record.sizeBytes,
                                             isDir: false,
-                                            modified: record.downloadedAt
+                                            modified: record.downloadedAt,
+                                            rawName: raw
                                         )
                                         genericPreviewPresentation = GenericFilePreviewPresentation(
                                             server: server,
@@ -211,17 +228,11 @@ struct OfflineSectionView: View {
                                             localFileURL: url
                                         )
                                     } else {
-                                        shareURL = url
-                                        showShare = true
+                                        shareItem = ShareSheetItem(items: [url])
                                     }
                                 } label: {
                                     HStack(spacing: 12) {
-                                        Image(systemName: record.isVideo ? "play.rectangle.fill" : (record.isImage ? "photo.fill" : "doc.fill"))
-                                            .font(.title3)
-                                            .foregroundColor(.cyan)
-                                            .frame(width: 36, height: 36)
-                                            .background(Color.cyan.opacity(0.14))
-                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        FileFormatIconBadge(object: badgeObject, size: 36)
                                         VStack(alignment: .leading, spacing: 3) {
                                             Text(record.name)
                                                 .font(.subheadline.weight(.medium))
@@ -236,6 +247,7 @@ struct OfflineSectionView: View {
                                             }
                                             .font(.caption2.monospacedDigit())
                                             .foregroundColor(.secondary)
+                                            .lineLimit(1)
                                         }
                                         Spacer()
                                         Menu {
@@ -247,8 +259,12 @@ struct OfflineSectionView: View {
                                                 }
                                             }
                                             Button {
-                                                shareURL = offline.localURL(for: record)
-                                                showShare = true
+                                                let url = offline.localURL(for: record)
+                                                if FileManager.default.fileExists(atPath: url.path) {
+                                                    shareItem = ShareSheetItem(items: [url])
+                                                } else {
+                                                    alertMessage = "本地缓存文件已不存在，请删除后重新下载。"
+                                                }
                                             } label: {
                                                 Label("系统分享", systemImage: "square.and.arrow.up")
                                             }
@@ -303,26 +319,18 @@ struct OfflineSectionView: View {
                 viewingImage = nil
             }
         }
-        .sheet(isPresented: $showShare) {
-            if let shareURL {
-                ActivityShareSheet(items: [shareURL])
-            }
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(items: item.items)
         }
         .alert("提示", isPresented: Binding(
-            get: { alertMessage != nil || offline.lastErrorMessage != nil },
-            set: {
-                if !$0 {
-                    alertMessage = nil
-                    offline.lastErrorMessage = nil
-                }
-            }
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
         )) {
             Button("确定", role: .cancel) {
                 alertMessage = nil
-                offline.lastErrorMessage = nil
             }
         } message: {
-            Text(alertMessage ?? offline.lastErrorMessage ?? "")
+            Text(alertMessage ?? "")
         }
     }
 
@@ -332,6 +340,10 @@ struct OfflineSectionView: View {
             return
         }
         let url = offline.localURL(for: record)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            alertMessage = "本地缓存文件已不存在，请删除后重新下载。"
+            return
+        }
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async { alertMessage = "请在系统设置中允许相册写入权限。" }

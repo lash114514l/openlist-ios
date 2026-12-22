@@ -7,6 +7,7 @@ final class PreviewFileCache {
 
     private let fileManager = FileManager.default
     private let cacheDirectory: URL
+    private let ioQueue = DispatchQueue(label: "com.openlistclient.previewcache", qos: .utility)
     private let maxDiskBytes: Int64 = 150 * 1024 * 1024 // 150 MB LRU
 
     private init() {
@@ -17,8 +18,11 @@ final class PreviewFileCache {
 
     func cachedFileURL(key: String, originalFilename: String) -> URL? {
         let url = destinationURL(key: key, originalFilename: originalFilename)
-        guard fileManager.fileExists(atPath: url.path) else { return nil }
-        try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        let exists = ioQueue.sync { fileManager.fileExists(atPath: url.path) }
+        guard exists else { return nil }
+        ioQueue.async {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        }
         return url
     }
 
@@ -31,36 +35,46 @@ final class PreviewFileCache {
 
     func storeDownloadedTempFile(_ tempURL: URL, key: String, originalFilename: String) throws -> URL {
         let dest = destinationURL(key: key, originalFilename: originalFilename)
-        try? fileManager.removeItem(at: dest)
-        try fileManager.moveItem(at: tempURL, to: dest)
-        trimIfNeeded()
+        try ioQueue.sync {
+            if !fileManager.fileExists(atPath: cacheDirectory.path) {
+                try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            }
+            try? fileManager.removeItem(at: dest)
+            try fileManager.moveItem(at: tempURL, to: dest)
+            trimIfNeeded(excluding: dest)
+        }
         return dest
     }
 
     func diskUsageBytes() -> Int64 {
-        guard let enumerator = fileManager.enumerator(
-            at: cacheDirectory,
-            includingPropertiesForKeys: [.fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return 0
-        }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
-               let size = values.fileSize {
-                total += Int64(size)
+        ioQueue.sync {
+            guard let enumerator = fileManager.enumerator(
+                at: cacheDirectory,
+                includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return 0
             }
+            var total: Int64 = 0
+            for case let fileURL as URL in enumerator {
+                if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
+                   let size = values.fileSize {
+                    total += Int64(size)
+                }
+            }
+            return total
         }
-        return total
     }
 
     func clearAll() {
-        try? fileManager.removeItem(at: cacheDirectory)
-        try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        ioQueue.async { [cacheDirectory] in
+            let fm = FileManager.default
+            try? fm.removeItem(at: cacheDirectory)
+            try? fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        }
     }
 
-    private func trimIfNeeded() {
+    private func trimIfNeeded(excluding protectedURL: URL? = nil) {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
         guard let files = try? fileManager.contentsOfDirectory(
             at: cacheDirectory,
@@ -69,6 +83,7 @@ final class PreviewFileCache {
         ) else {
             return
         }
+        let protectedPath = protectedURL?.standardizedFileURL.path
         var entries: [(url: URL, date: Date, size: Int64)] = []
         var total: Int64 = 0
         for url in files {
@@ -80,6 +95,9 @@ final class PreviewFileCache {
         guard total > maxDiskBytes else { return }
         entries.sort { $0.date < $1.date }
         for entry in entries {
+            if let protectedPath, entry.url.standardizedFileURL.path == protectedPath {
+                continue
+            }
             try? fileManager.removeItem(at: entry.url)
             total -= entry.size
             if total <= (maxDiskBytes * 3) / 4 { break }
@@ -125,9 +143,56 @@ final class ProgressThrottle: @unchecked Sendable {
     }
 }
 
+private final class PreviewDownloadDelegateProxy: NSObject, URLSessionDownloadDelegate {
+    weak var owner: PreviewDownloader?
+
+    init(owner: PreviewDownloader) {
+        self.owner = owner
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard let owner else {
+            session.invalidateAndCancel()
+            return
+        }
+        owner.handleDidWriteData(
+            downloadTask: downloadTask,
+            bytesWritten: bytesWritten,
+            totalBytesWritten: totalBytesWritten,
+            totalBytesExpectedToWrite: totalBytesExpectedToWrite
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        guard let owner else {
+            session.invalidateAndCancel()
+            return
+        }
+        owner.handleDidFinishDownloading(downloadTask: downloadTask, location: location)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let owner else {
+            session.invalidateAndCancel()
+            return
+        }
+        owner.handleDidComplete(task: task, error: error)
+    }
+}
+
 /// Download helper with live progress for document/PDF/QuickLook previews.
 @MainActor
-final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDelegate {
+final class PreviewDownloader: NSObject, ObservableObject {
     @Published var isDownloading: Bool = false
     @Published var progress: Double = 0
     @Published var bytesWritten: Int64 = 0
@@ -165,9 +230,13 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 300
-        let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let proxy = PreviewDownloadDelegateProxy(owner: self)
+        let s = URLSession(configuration: cfg, delegate: proxy, delegateQueue: nil)
         session = s
         var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         if let token, !token.isEmpty, PathUtils.isSameOrigin(url, serverBase) {
             req.setValue(token, forHTTPHeaderField: "Authorization")
         }
@@ -198,10 +267,9 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
         backgroundTaskID = .invalid
     }
 
-    nonisolated func urlSession(
-        _ session: URLSession,
+    nonisolated fileprivate func handleDidWriteData(
         downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
+        bytesWritten: Int64,
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
@@ -217,10 +285,9 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
         }
     }
 
-    nonisolated func urlSession(
-        _ session: URLSession,
+    nonisolated fileprivate func handleDidFinishDownloading(
         downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
+        location: URL
     ) {
         progressThrottle.clear(taskID: downloadTask.taskIdentifier)
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -268,16 +335,14 @@ final class PreviewDownloader: NSObject, ObservableObject, URLSessionDownloadDel
                 }
             }.value
             guard self.task === downloadTask else {
-                if case .success(let stored) = storeResult {
-                    try? FileManager.default.removeItem(at: stored)
-                }
+                // Keep freshly stored preview file in cache so reopening is instant.
                 return
             }
             self.finish(storeResult)
         }
     }
 
-    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    nonisolated fileprivate func handleDidComplete(task: URLSessionTask, error: Error?) {
         progressThrottle.clear(taskID: task.taskIdentifier)
         guard let error else { return }
         if (error as NSError).code == NSURLErrorCancelled { return }

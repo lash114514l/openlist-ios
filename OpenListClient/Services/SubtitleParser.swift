@@ -5,6 +5,15 @@ struct LocalSubtitleCue: Identifiable, Equatable {
     let start: Double
     let end: Double
     let text: String
+    let prefixMaxEnd: Double
+
+    init(id: Int, start: Double, end: Double, text: String, prefixMaxEnd: Double? = nil) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.text = text
+        self.prefixMaxEnd = prefixMaxEnd ?? end
+    }
 }
 
 enum SubtitleParser {
@@ -15,73 +24,82 @@ enum SubtitleParser {
             .replacingOccurrences(of: "\r", with: "\n")
             .replacingOccurrences(of: "\u{FEFF}", with: "")
 
-        let blockRegex = try? NSRegularExpression(pattern: #"\n[ \t]*\n+"#)
-        let fullRange = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
-        let blocks: [String]
-        if let blockRegex {
-            var parts: [String] = []
-            var cursor = normalized.startIndex
-            for match in blockRegex.matches(in: normalized, range: fullRange) {
-                if let range = Range(match.range, in: normalized) {
-                    parts.append(String(normalized[cursor..<range.lowerBound]))
-                    cursor = range.upperBound
-                }
-            }
-            parts.append(String(normalized[cursor...]))
-            blocks = parts
-        } else {
-            blocks = normalized.components(separatedBy: "\n\n")
-        }
-        var cues: [LocalSubtitleCue] = []
+        let allLines = normalized.components(separatedBy: "\n")
+        var rawCues: [(id: Int, start: Double, end: Double, text: String)] = []
         var nextID = 0
+        var currentStart: Double?
+        var currentEnd: Double?
+        var currentTextLines: [String] = []
+        var skippingMetadataBlock = false
 
-        for block in blocks {
-            let lines = block
-                .split(separator: "\n", omittingEmptySubsequences: false)
-                .map { String($0).trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            guard !lines.isEmpty else { continue }
-            if lines[0].uppercased().hasPrefix("WEBVTT") || lines[0].uppercased().hasPrefix("NOTE") {
-                continue
+        func flushCurrentCue() {
+            guard let start = currentStart, let end = currentEnd else {
+                currentTextLines.removeAll()
+                return
             }
-
-            guard let timeLineIndex = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
-            let timeParts = lines[timeLineIndex].components(separatedBy: "-->")
-            guard timeParts.count == 2 else { continue }
-
-            let startStr = timeParts[0].trimmingCharacters(in: .whitespaces)
-            let endPart = timeParts[1]
-                .trimmingCharacters(in: .whitespaces)
-                .split(separator: " ")
-                .first
-                .map(String.init) ?? ""
-
-            guard let start = parseTimestamp(startStr),
-                  let end = parseTimestamp(endPart),
-                  end > start else {
-                continue
-            }
-
-            let textLines = lines[(timeLineIndex + 1)...]
+            let textLines = currentTextLines
                 .map { stripTags($0) }
                 .filter { !$0.isEmpty }
-            guard !textLines.isEmpty else { continue }
-
-            cues.append(LocalSubtitleCue(
-                id: nextID,
-                start: start,
-                end: end,
-                text: textLines.joined(separator: "\n")
-            ))
-            nextID += 1
+            if !textLines.isEmpty {
+                rawCues.append((id: nextID, start: start, end: end, text: textLines.joined(separator: "\n")))
+                nextID += 1
+            }
+            currentStart = nil
+            currentEnd = nil
+            currentTextLines.removeAll()
         }
 
-        return cues.sorted { $0.start < $1.start }
+        for line in allLines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                skippingMetadataBlock = false
+                flushCurrentCue()
+                continue
+            }
+            if skippingMetadataBlock {
+                continue
+            }
+            let upper = trimmed.uppercased()
+            if currentStart == nil && (upper.hasPrefix("WEBVTT") || upper.hasPrefix("NOTE") || upper.hasPrefix("STYLE") || upper.hasPrefix("REGION")) {
+                skippingMetadataBlock = true
+                continue
+            }
+            if trimmed.contains("-->"), let (start, end) = parseTimeRange(trimmed) {
+                // Handle SRT cues missing a blank-line separator by stripping trailing numeric sequence index.
+                if currentStart != nil,
+                   let last = currentTextLines.last,
+                   !last.isEmpty,
+                   last.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                    currentTextLines.removeLast()
+                }
+                flushCurrentCue()
+                currentStart = start
+                currentEnd = end
+                continue
+            }
+            if currentStart != nil {
+                currentTextLines.append(trimmed)
+            }
+        }
+        flushCurrentCue()
+
+        let sorted = rawCues.sorted { $0.start < $1.start }
+        var runningMaxEnd: Double = -.infinity
+        return sorted.map { item in
+            runningMaxEnd = max(runningMaxEnd, item.end)
+            return LocalSubtitleCue(
+                id: item.id,
+                start: item.start,
+                end: item.end,
+                text: item.text,
+                prefixMaxEnd: runningMaxEnd
+            )
+        }
     }
 
     static func activeCue(in cues: [LocalSubtitleCue], at time: Double) -> String? {
         guard !cues.isEmpty else { return nil }
-        // Binary search to first cue whose start <= time, then collect all overlapping active cues.
+        // Binary search to first cue whose start > time, then scan backwards using prefixMaxEnd.
         var low = 0
         var high = cues.count
         while low < high {
@@ -95,16 +113,15 @@ enum SubtitleParser {
         guard low > 0 else { return nil }
         var matches: [String] = []
         var idx = low - 1
-        var scanned = 0
-        while idx >= 0 && scanned < 12 {
+        while idx >= 0 {
             let cue = cues[idx]
-            if cue.start <= time && time <= cue.end {
-                matches.append(cue.text)
-            } else if time - cue.start > 120 {
+            if cue.prefixMaxEnd < time {
                 break
             }
+            if cue.start <= time && time <= cue.end {
+                matches.append(cue.text)
+            }
             idx -= 1
-            scanned += 1
         }
         guard !matches.isEmpty else { return nil }
         return matches.reversed().joined(separator: "\n")
@@ -112,6 +129,22 @@ enum SubtitleParser {
 
     private static func decodeText(_ data: Data) -> String? {
         TextEncodingDetector.decode(data)?.text
+    }
+
+    private static func parseTimeRange(_ line: String) -> (Double, Double)? {
+        let timeParts = line.components(separatedBy: "-->")
+        guard timeParts.count == 2 else { return nil }
+        let startStr = timeParts[0].trimmingCharacters(in: .whitespaces)
+        let endPart = timeParts[1]
+            .trimmingCharacters(in: .whitespaces)
+            .components(separatedBy: .whitespaces)
+            .first(where: { !$0.isEmpty }) ?? ""
+        guard let start = parseTimestamp(startStr),
+              let end = parseTimestamp(endPart),
+              end > start else {
+            return nil
+        }
+        return (start, end)
     }
 
     private static func parseTimestamp(_ raw: String) -> Double? {
@@ -138,6 +171,14 @@ enum SubtitleParser {
             with: "",
             options: .regularExpression
         )
+        result = result
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

@@ -15,6 +15,11 @@ struct QuickLookPreviewSheet: View {
     @State private var localURL: URL?
     @State private var errorMessage: String?
     @State private var showShare: Bool = false
+    @State private var loadTask: Task<Void, Never>?
+    @State private var isDecryptingCrypt: Bool = false
+    @State private var cryptProgress: Double = 0
+    @State private var cryptBytesWritten: Int64 = 0
+    @State private var cryptTotalBytes: Int64 = 0
 
     init(
         server: ServerConfig,
@@ -38,18 +43,23 @@ struct QuickLookPreviewSheet: View {
                 if let localURL {
                     QLPreviewControllerWrapper(url: localURL, title: object.name)
                         .ignoresSafeArea(edges: .bottom)
-                } else if downloader.isDownloading {
+                } else if downloader.isDownloading || isDecryptingCrypt {
+                    let activeProgress = isDecryptingCrypt ? cryptProgress : downloader.progress
+                    let activeWritten = isDecryptingCrypt ? cryptBytesWritten : downloader.bytesWritten
+                    let activeTotal = isDecryptingCrypt ? cryptTotalBytes : downloader.totalBytes
                     VStack(spacing: 14) {
-                        ProgressView(value: downloader.progress)
+                        ProgressView(value: activeProgress)
                             .tint(.cyan)
                             .frame(width: 210)
-                        Text("正在下载以预览（\(Int(downloader.progress * 100))%）")
+                        Text(isDecryptingCrypt
+                             ? "正在解密下载（\(Int(activeProgress * 100))%）"
+                             : "正在下载以预览（\(Int(activeProgress * 100))%）")
                             .font(.subheadline.weight(.medium).monospacedDigit())
-                        Text("\(Formatters.byteCount(downloader.bytesWritten)) / \(Formatters.byteCount(max(downloader.totalBytes, object.size)))")
+                        Text("\(Formatters.byteCount(activeWritten)) / \(Formatters.byteCount(max(activeTotal, object.size)))")
                             .font(.caption2.monospacedDigit())
                             .foregroundColor(.secondary)
                         Button("取消") {
-                            downloader.cancel()
+                            cancelLoading()
                             dismiss()
                         }
                         .adaptiveGlassButton(prominent: false)
@@ -62,7 +72,7 @@ struct QuickLookPreviewSheet: View {
                         title: "无法预览",
                         description: errorMessage,
                         actionTitle: "重试",
-                        action: { Task { await startLoading() } }
+                        action: { triggerLoad() }
                     )
                 } else {
                     ProgressView("正在准备文件...")
@@ -73,7 +83,7 @@ struct QuickLookPreviewSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
-                        downloader.cancel()
+                        cancelLoading()
                         dismiss()
                     }
                 }
@@ -92,13 +102,25 @@ struct QuickLookPreviewSheet: View {
                     ActivityShareSheet(items: [localURL])
                 }
             }
-            .task {
-                await startLoading()
+            .onAppear {
+                triggerLoad()
             }
             .onDisappear {
-                downloader.cancel()
+                cancelLoading()
             }
         }
+    }
+
+    private func triggerLoad() {
+        loadTask?.cancel()
+        loadTask = Task { await startLoading() }
+    }
+
+    private func cancelLoading() {
+        loadTask?.cancel()
+        loadTask = nil
+        isDecryptingCrypt = false
+        downloader.cancel()
     }
 
     private func startLoading() async {
@@ -107,6 +129,69 @@ struct QuickLookPreviewSheet: View {
             localURL = provided
             return
         }
+
+        let cacheKey = "\(server.id.uuidString)|\(filePath)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
+
+        // Direct rclone Crypt decryption into PreviewFileCache when inside a Crypt drive.
+        if directURLOverride == nil, let ctx = appState.cryptContext(for: server, path: filePath) {
+            if let cached = PreviewFileCache.shared.cachedFileURL(key: cacheKey, originalFilename: object.name) {
+                localURL = cached
+                return
+            }
+            isDecryptingCrypt = true
+            cryptProgress = 0
+            cryptBytesWritten = 0
+            cryptTotalBytes = max(0, object.size)
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ol_crypt_ql_\(UUID().uuidString)_\(object.name)")
+            let filename = object.name
+            let throttle = ProgressThrottle(minInterval: 0.12)
+            do {
+                _ = try await CryptLocalProxyServer.shared.downloadDecryptedToFile(
+                    server: ctx.server,
+                    adminToken: ctx.adminToken,
+                    virtualPath: filePath,
+                    filename: filename,
+                    destinationURL: tempURL,
+                    profile: ctx.profile,
+                    password: ctx.password,
+                    salt: ctx.salt,
+                    onProgress: { written, total in
+                        let force = total > 0 && written >= total
+                        guard throttle.shouldEmit(taskID: 1, force: force) else { return }
+                        Task { @MainActor in
+                            cryptBytesWritten = written
+                            cryptTotalBytes = total
+                            if total > 0 {
+                                cryptProgress = min(1.0, max(0.0, Double(written) / Double(total)))
+                            }
+                        }
+                    }
+                )
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    isDecryptingCrypt = false
+                    return
+                }
+                let stored = try await Task.detached(priority: .utility) {
+                    try PreviewFileCache.shared.storeDownloadedTempFile(tempURL, key: cacheKey, originalFilename: filename)
+                }.value
+                isDecryptingCrypt = false
+                guard !Task.isCancelled else { return }
+                localURL = stored
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: tempURL)
+                isDecryptingCrypt = false
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+                isDecryptingCrypt = false
+                if !Task.isCancelled {
+                    errorMessage = "解密下载失败：\(error.localizedDescription)"
+                }
+            }
+            return
+        }
+
         guard let baseURL = server.baseURL else {
             errorMessage = "服务器地址无效。"
             return
@@ -117,15 +202,16 @@ struct QuickLookPreviewSheet: View {
             if let info = try? await api.getFile(path: filePath, password: folderPwd), !info.rawURL.isEmpty {
                 targetURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
             }
+            guard !Task.isCancelled else { return }
         }
         if targetURL == nil {
             targetURL = PathUtils.directDownloadURL(base: baseURL, path: filePath, sign: object.sign.isEmpty ? nil : object.sign)
         }
+        guard !Task.isCancelled else { return }
         guard let url = targetURL else {
             errorMessage = "无法解析文件地址。"
             return
         }
-        let cacheKey = "\(server.id.uuidString)|\(filePath)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
         downloader.fetch(
             key: cacheKey,
             originalFilename: object.name,

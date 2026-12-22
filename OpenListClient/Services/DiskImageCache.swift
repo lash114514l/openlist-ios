@@ -32,6 +32,14 @@ final class DiskImageCache {
         memory.object(forKey: key as NSString)
     }
 
+    private static func memoryCost(for image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let scale = image.scale > 0 ? image.scale : 1
+        return max(1, Int(image.size.width * scale * image.size.height * scale * 4))
+    }
+
     func image(forKey key: String) -> UIImage? {
         if let cached = memory.object(forKey: key as NSString) {
             return cached
@@ -42,13 +50,22 @@ final class DiskImageCache {
               let image = Self.eagerDecodedImage(from: data) else {
             return nil
         }
-        let cost = Int(image.size.width * image.size.height * 4)
+        let cost = Self.memoryCost(for: image)
         memory.setObject(image, forKey: key as NSString, cost: cost)
+        ioQueue.async {
+            let fm = FileManager.default
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let mod = attrs[.modificationDate] as? Date,
+               Date().timeIntervalSince(mod) <= 86_400 {
+                return
+            }
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        }
         return image
     }
 
     func store(_ image: UIImage, forKey key: String) {
-        let cost = Int(image.size.width * image.size.height * 4)
+        let cost = Self.memoryCost(for: image)
         memory.setObject(image, forKey: key as NSString, cost: cost)
         ioQueue.async { [weak self] in
             guard let self else { return }
@@ -62,7 +79,7 @@ final class DiskImageCache {
     }
 
     func storeMemoryOnly(_ image: UIImage, forKey key: String) {
-        let cost = Int(image.size.width * image.size.height * 4)
+        let cost = Self.memoryCost(for: image)
         memory.setObject(image, forKey: key as NSString, cost: cost)
     }
 
@@ -76,21 +93,23 @@ final class DiskImageCache {
     }
 
     func diskUsageBytes() -> Int64 {
-        guard let enumerator = fileManager.enumerator(
-            at: cacheDirectory,
-            includingPropertiesForKeys: [.fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return 0
-        }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
-               let size = values.fileSize {
-                total += Int64(size)
+        ioQueue.sync {
+            guard let enumerator = fileManager.enumerator(
+                at: cacheDirectory,
+                includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return 0
             }
+            var total: Int64 = 0
+            for case let fileURL as URL in enumerator {
+                if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
+                   let size = values.fileSize {
+                    total += Int64(size)
+                }
+            }
+            return total
         }
-        return total
     }
 
     func clearAll() {

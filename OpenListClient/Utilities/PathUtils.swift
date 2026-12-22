@@ -67,6 +67,29 @@ enum PathUtils {
 
     static let comicArchiveExtensions: Set<String> = ["cbz", "cbr"]
 
+    private static let textDotfiles: Set<String> = [
+        ".gitignore", ".gitattributes", ".env", ".editorconfig", ".dockerignore",
+        ".npmrc", ".eslintrc", ".prettierrc", ".babelrc", ".zshrc", ".bashrc", ".profile"
+    ]
+
+    private static let slashCharacterSet = CharacterSet(charactersIn: "/")
+
+    private static let pathSegmentAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#%[]@!$&'()*+,;=")
+        return allowed
+    }()
+
+    private static let mediaURLFallbackAllowed: CharacterSet = CharacterSet.urlQueryAllowed
+        .union(.urlPathAllowed)
+        .union(.urlHostAllowed)
+        .union(CharacterSet(charactersIn: ":/?#[]@!$&'()*+,;=%"))
+
+    private static let rfc1918ClassBRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^172\.(1[6-9]|2\d|3[0-1])\."#,
+        options: []
+    )
+
     static func detectCategory(name: String, isDir: Bool, typeHint: Int = 0) -> FilePreviewCategory {
         if isDir || typeHint == OpenListFileKind.folder.rawValue { return .folder }
         let ext = fileExtension(of: name)
@@ -81,10 +104,6 @@ enum PathUtils {
         if textExtensions.contains(ext) { return .text }
         if typeHint == OpenListFileKind.text.rawValue { return .text }
         let lowerName = name.lowercased()
-        let textDotfiles: Set<String> = [
-            ".gitignore", ".gitattributes", ".env", ".editorconfig", ".dockerignore",
-            ".npmrc", ".eslintrc", ".prettierrc", ".babelrc", ".zshrc", ".bashrc", ".profile"
-        ]
         if lowerName == "dockerfile"
             || lowerName == "makefile"
             || lowerName == "readme"
@@ -113,7 +132,7 @@ enum PathUtils {
 
     static func join(directory: String, name: String) -> String {
         let dir = normalizePath(directory)
-        let cleanName = name.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanName = name.trimmingCharacters(in: slashCharacterSet)
         if cleanName.isEmpty { return dir }
         return dir == "/" ? "/\(cleanName)" : "\(dir)/\(cleanName)"
     }
@@ -127,7 +146,20 @@ enum PathUtils {
     }
 
     static func fileExtension(of name: String) -> String {
-        (name as NSString).pathExtension.lowercased()
+        let trimmed = name.hasSuffix("/") ? name.trimmingCharacters(in: slashCharacterSet) : name
+        let lastComponent: Substring
+        if let slash = trimmed.lastIndex(of: "/") {
+            lastComponent = trimmed[trimmed.index(after: slash)...]
+        } else {
+            lastComponent = trimmed[...]
+        }
+        guard let dot = lastComponent.lastIndex(of: "."),
+              dot > lastComponent.startIndex else {
+            return ""
+        }
+        let afterDot = lastComponent.index(after: dot)
+        guard afterDot < lastComponent.endIndex else { return "" }
+        return lastComponent[afterDot...].lowercased()
     }
 
     static func normalizeServerBaseURL(_ raw: String) -> URL? {
@@ -135,11 +167,16 @@ enum PathUtils {
         guard !trimmed.isEmpty else { return nil }
         if !trimmed.contains("://") {
             let lower = trimmed.lowercased()
+            let matchesClassB: Bool = {
+                guard let regex = rfc1918ClassBRegex else { return false }
+                let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+                return regex.firstMatch(in: lower, options: [], range: range) != nil
+            }()
             let looksLocal = lower.hasPrefix("localhost")
                 || lower.hasPrefix("127.")
                 || lower.hasPrefix("192.168.")
                 || lower.hasPrefix("10.")
-                || lower.range(of: #"^172\.(1[6-9]|2\d|3[0-1])\."#, options: .regularExpression) != nil
+                || matchesClassB
                 || lower.contains(":")
             trimmed = (looksLocal ? "http://" : "https://") + trimmed
         }
@@ -157,7 +194,7 @@ enum PathUtils {
 
     static func apiURL(base: URL, endpoint: String) -> URL? {
         var comps = URLComponents(url: base, resolvingAgainstBaseURL: false)
-        let basePath = comps?.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        let basePath = comps?.path.trimmingCharacters(in: slashCharacterSet) ?? ""
         let ep = endpoint.hasPrefix("/") ? endpoint : "/\(endpoint)"
         comps?.path = basePath.isEmpty ? ep : "/\(basePath)\(ep)"
         comps?.query = nil
@@ -168,19 +205,17 @@ enum PathUtils {
     static func encodePathSegments(_ path: String) -> String {
         let normalized = normalizePath(path)
         if normalized == "/" { return "/" }
-        var allowed = CharacterSet.urlPathAllowed
-        allowed.remove(charactersIn: "/?#%[]@!$&'()*+,;=")
         let segments = normalized
             .split(separator: "/")
             .map { seg in
-                String(seg).addingPercentEncoding(withAllowedCharacters: allowed) ?? String(seg)
+                String(seg).addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? String(seg)
             }
         return "/" + segments.joined(separator: "/")
     }
 
     static func directDownloadURL(base: URL, path: String, sign: String?, proxy: Bool = false) -> URL? {
         let prefix = proxy ? "/p" : "/d"
-        let basePath = base.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let basePath = base.path.trimmingCharacters(in: slashCharacterSet)
         let encodedPath = encodePathSegments(path)
         let fullPath = basePath.isEmpty ? "\(prefix)\(encodedPath)" : "/\(basePath)\(prefix)\(encodedPath)"
         var comps = URLComponents()
@@ -207,7 +242,7 @@ enum PathUtils {
         let parsed: URL?
         if let direct = URL(string: trimmed) {
             parsed = direct
-        } else if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.union(.urlPathAllowed).union(.urlHostAllowed).union(CharacterSet(charactersIn: ":/?#[]@!$&'()*+,;=%"))) {
+        } else if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: mediaURLFallbackAllowed) {
             parsed = URL(string: encoded)
         } else {
             parsed = nil
@@ -221,7 +256,7 @@ enum PathUtils {
             comps.scheme = serverBase.scheme
             comps.host = serverBase.host
             comps.port = serverBase.port
-            let serverSubPath = serverBase.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let serverSubPath = serverBase.path.trimmingCharacters(in: slashCharacterSet)
             if !serverSubPath.isEmpty {
                 let p = comps.percentEncodedPath
                 let prefix = "/\(serverSubPath)"
@@ -238,7 +273,7 @@ enum PathUtils {
             comps.scheme = serverBase.scheme
             comps.host = serverBase.host
             comps.port = serverBase.port
-            let serverSubPath = serverBase.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let serverSubPath = serverBase.path.trimmingCharacters(in: slashCharacterSet)
             if !serverSubPath.isEmpty {
                 let p = comps.percentEncodedPath
                 let prefix = "/\(serverSubPath)"
@@ -253,7 +288,7 @@ enum PathUtils {
     }
 
     static func isLoopbackHost(_ host: String) -> Bool {
-        host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host == "::1"
+        host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host == "::1" || host == "[::1]"
     }
 
     static func isSameOrigin(_ a: URL, _ b: URL) -> Bool {

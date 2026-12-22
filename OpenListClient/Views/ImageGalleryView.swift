@@ -5,11 +5,17 @@ import MapKit
 struct ImageGalleryView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     let server: ServerConfig
     let directoryPath: String
     let images: [OpenListObject]
     let startIndex: Int
+
+    private struct VerticalDismissDragState {
+        var isActive: Bool = false
+        var offsetY: CGFloat = 0
+    }
 
     @State private var currentIndex: Int = 0
     @State private var showHUD: Bool = true
@@ -26,8 +32,7 @@ struct ImageGalleryView: View {
     @State private var slideshowTask: Task<Void, Never>?
     @State private var prefetchTasks: [String: Task<Void, Never>] = [:]
     @State private var currentPageZoomed: Bool = false
-    @State private var dragOffsetY: CGFloat = 0
-    @State private var isVerticalDismissDrag: Bool = false
+    @GestureState private var verticalDismissDrag = VerticalDismissDragState()
 
     init(server: ServerConfig, directoryPath: String, images: [OpenListObject], startIndex: Int) {
         self.server = server
@@ -47,6 +52,10 @@ struct ImageGalleryView: View {
         return PathUtils.join(directory: directoryPath, name: obj.wireName)
     }
 
+    private var dragOffsetY: CGFloat {
+        currentPageZoomed ? 0 : verticalDismissDrag.offsetY
+    }
+
     private var dismissProgress: CGFloat {
         min(1.0, max(0.0, abs(dragOffsetY) / 260.0))
     }
@@ -55,6 +64,7 @@ struct ImageGalleryView: View {
         ZStack {
             Color.black
                 .opacity(Double(1.0 - dismissProgress * 0.65))
+                .animation(verticalDismissDrag.isActive ? nil : .spring(response: 0.28, dampingFraction: 0.82), value: dragOffsetY)
                 .ignoresSafeArea()
 
             TabView(selection: $currentIndex) {
@@ -71,7 +81,9 @@ struct ImageGalleryView: View {
                             }
                         },
                         onImageLoaded: { img, exif in
-                            currentImageCache[itemPath] = img
+                            if shouldCacheInMemory(img) {
+                                currentImageCache[itemPath] = img
+                            }
                             if let exif {
                                 exifCache[itemPath] = exif
                             }
@@ -79,9 +91,6 @@ struct ImageGalleryView: View {
                         onZoomChanged: { zoomed in
                             if index == currentIndex {
                                 currentPageZoomed = zoomed
-                                if zoomed && dragOffsetY != 0 {
-                                    dragOffsetY = 0
-                                }
                             }
                         }
                     )
@@ -91,38 +100,29 @@ struct ImageGalleryView: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             .offset(y: dragOffsetY)
             .scaleEffect(1.0 - dismissProgress * 0.14)
+            .animation(verticalDismissDrag.isActive ? nil : .spring(response: 0.28, dampingFraction: 0.82), value: dragOffsetY)
             .ignoresSafeArea()
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24)
-                    .onChanged { value in
+                    .updating($verticalDismissDrag) { value, state, _ in
                         guard !currentPageZoomed else { return }
                         let dy = value.translation.height
                         let dx = abs(value.translation.width)
-                        if !isVerticalDismissDrag {
+                        if !state.isActive {
                             guard dy > 16 && dy > dx * 1.4 else { return }
-                            isVerticalDismissDrag = true
+                            state.isActive = true
                         }
-                        dragOffsetY = max(0, dy)
+                        state.offsetY = max(0, dy)
                     }
                     .onEnded { value in
-                        let wasVertical = isVerticalDismissDrag
-                        isVerticalDismissDrag = false
-                        guard !currentPageZoomed, wasVertical else {
-                            if dragOffsetY != 0 {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                    dragOffsetY = 0
-                                }
-                            }
-                            return
-                        }
-                        if dragOffsetY > 120 || (value.translation.height > 60 && value.predictedEndTranslation.height > 260) {
+                        guard !currentPageZoomed else { return }
+                        let dy = value.translation.height
+                        let dx = abs(value.translation.width)
+                        guard dy > 60 && dy > dx * 1.2 else { return }
+                        if dy > 120 || value.predictedEndTranslation.height > 260 {
                             stopSlideshow()
                             cancelPrefetchTasks()
                             dismiss()
-                        } else {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                dragOffsetY = 0
-                            }
                         }
                     }
             )
@@ -166,10 +166,13 @@ struct ImageGalleryView: View {
             stopSlideshow()
             cancelPrefetchTasks()
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background && isSlideshowPlaying {
+                stopSlideshow()
+            }
+        }
         .onChange(of: currentIndex) { _, _ in
             currentPageZoomed = false
-            dragOffsetY = 0
-            isVerticalDismissDrag = false
             pruneMemoryCaches()
             recordCurrentImage()
             prefetchAdjacentImages()
@@ -277,7 +280,7 @@ struct ImageGalleryView: View {
     private var filmstripBar: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                LazyHStack(spacing: 6) {
                     ForEach(Array(images.enumerated()), id: \.offset) { idx, item in
                         let p = PathUtils.join(directory: directoryPath, name: item.wireName)
                         let active = (idx == currentIndex)
@@ -513,8 +516,17 @@ struct ImageGalleryView: View {
         appState.recordHistory(server: server, path: currentPath, object: obj)
     }
 
+    private func shouldCacheInMemory(_ image: UIImage) -> Bool {
+        (image.images?.count ?? 0) <= 1
+    }
+
     private func pruneMemoryCaches() {
-        let keepIndices = (max(0, currentIndex - 2)...min(images.count - 1, currentIndex + 2))
+        guard !images.isEmpty else {
+            currentImageCache.removeAll()
+            exifCache.removeAll()
+            return
+        }
+        let keepIndices = (max(0, currentIndex - 1)...min(images.count - 1, currentIndex + 1))
         var keepPaths = Set<String>()
         for idx in keepIndices where images.indices.contains(idx) {
             keepPaths.insert(PathUtils.join(directory: directoryPath, name: images[idx].wireName))
@@ -551,7 +563,9 @@ struct ImageGalleryView: View {
                 await MainActor.run {
                     prefetchTasks.removeValue(forKey: p)
                     if let payload {
-                        currentImageCache[p] = payload.image
+                        if shouldCacheInMemory(payload.image) {
+                            currentImageCache[p] = payload.image
+                        }
                         exifCache[p] = payload.exif
                     }
                 }
@@ -591,10 +605,13 @@ struct ImageGalleryView: View {
     }
 
     private func stopSlideshow() {
+        let wasPlaying = isSlideshowPlaying
         slideshowTask?.cancel()
         slideshowTask = nil
         isSlideshowPlaying = false
-        UIApplication.shared.isIdleTimerDisabled = false
+        if wasPlaying {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
     }
 
     private func saveCurrentImageToPhotos() {
@@ -662,8 +679,13 @@ private struct GalleryImagePage: View {
     var body: some View {
         ZStack {
             if let displayed = fullImage ?? prefetchedImage ?? previewImage {
-                ZoomableImageView(image: displayed, onSingleTap: onSingleTap, onZoomChanged: onZoomChanged)
-                    .ignoresSafeArea()
+                ZoomableImageView(
+                    image: displayed,
+                    imageIdentity: path,
+                    onSingleTap: onSingleTap,
+                    onZoomChanged: onZoomChanged
+                )
+                .ignoresSafeArea()
             } else if failed {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle")
@@ -697,6 +719,9 @@ private struct GalleryImagePage: View {
             if fullImage == nil && previewImage == nil {
                 onSingleTap()
             }
+        }
+        .onDisappear {
+            fullImage = nil
         }
         .task(id: path) {
             if let prefetchedImage {
@@ -748,6 +773,7 @@ private struct GalleryImagePage: View {
 
 final class ImageHostScrollView: UIScrollView {
     let imageView = UIImageView()
+    private var lastBoundsSize: CGSize = .zero
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -772,27 +798,86 @@ final class ImageHostScrollView: UIScrollView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if zoomScale <= minimumZoomScale + 0.01 {
-            imageView.frame = bounds
-            contentSize = bounds.size
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let sizeChanged = abs(bounds.width - lastBoundsSize.width) > 0.5 || abs(bounds.height - lastBoundsSize.height) > 0.5
+        if sizeChanged {
+            lastBoundsSize = bounds.size
+            updateImageLayout(resetZoom: true)
+        } else if zoomScale <= minimumZoomScale + 0.01 {
+            updateImageLayout(resetZoom: false)
+        } else {
+            centerImageView()
+        }
+    }
+
+    func updateImageLayout(resetZoom: Bool) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if resetZoom && zoomScale != minimumZoomScale {
+            zoomScale = minimumZoomScale
             isScrollEnabled = false
+        }
+        let fittedSize = fittedImageSize(for: bounds.size)
+        if zoomScale <= minimumZoomScale + 0.01 {
+            imageView.transform = .identity
+            imageView.frame = CGRect(origin: .zero, size: fittedSize)
+            contentSize = fittedSize
+            isScrollEnabled = false
+            centerImageView()
+            contentOffset = CGPoint(x: -contentInset.left, y: -contentInset.top)
+        } else {
+            centerImageView()
+        }
+    }
+
+    func centerImageView() {
+        let horizontalInset = max(0, (bounds.width - imageView.frame.width) * 0.5)
+        let verticalInset = max(0, (bounds.height - imageView.frame.height) * 0.5)
+        let newInset = UIEdgeInsets(
+            top: verticalInset,
+            left: horizontalInset,
+            bottom: verticalInset,
+            right: horizontalInset
+        )
+        if contentInset != newInset {
+            contentInset = newInset
+        }
+    }
+
+    private func fittedImageSize(for containerSize: CGSize) -> CGSize {
+        guard let img = imageView.image, img.size.width > 0, img.size.height > 0 else {
+            return containerSize
+        }
+        let imageAspect = img.size.width / img.size.height
+        let containerAspect = containerSize.width / containerSize.height
+        if imageAspect > containerAspect {
+            let width = containerSize.width
+            return CGSize(width: width, height: width / imageAspect)
+        } else {
+            let height = containerSize.height
+            return CGSize(width: height * imageAspect, height: height)
         }
     }
 }
 
 struct ZoomableImageView: UIViewRepresentable {
     let image: UIImage
+    var imageIdentity: String = ""
     let onSingleTap: () -> Void
     var onZoomChanged: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSingleTap: onSingleTap, onZoomChanged: onZoomChanged)
+        Coordinator(
+            currentImageIdentity: imageIdentity,
+            onSingleTap: onSingleTap,
+            onZoomChanged: onZoomChanged
+        )
     }
 
     func makeUIView(context: Context) -> ImageHostScrollView {
         let scrollView = ImageHostScrollView()
         scrollView.delegate = context.coordinator
         scrollView.imageView.image = image
+        context.coordinator.currentImageIdentity = imageIdentity
 
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
@@ -809,20 +894,35 @@ struct ZoomableImageView: UIViewRepresentable {
     func updateUIView(_ scrollView: ImageHostScrollView, context: Context) {
         context.coordinator.onSingleTap = onSingleTap
         context.coordinator.onZoomChanged = onZoomChanged
-        if scrollView.imageView.image !== image {
+        let imageChanged = scrollView.imageView.image !== image
+        let identityChanged = !imageIdentity.isEmpty && context.coordinator.currentImageIdentity != imageIdentity
+        let shouldResetZoom = identityChanged || (imageIdentity.isEmpty && imageChanged)
+        if imageChanged {
             scrollView.imageView.image = image
-            scrollView.setZoomScale(1.0, animated: false)
-            scrollView.isScrollEnabled = false
-            scrollView.setNeedsLayout()
-            context.coordinator.onZoomChanged?(false)
+            if shouldResetZoom {
+                scrollView.setZoomScale(scrollView.minimumZoomScale, animated: false)
+                scrollView.isScrollEnabled = false
+                scrollView.updateImageLayout(resetZoom: true)
+                let callback = context.coordinator.onZoomChanged
+                DispatchQueue.main.async {
+                    callback?(false)
+                }
+            } else if scrollView.zoomScale <= scrollView.minimumZoomScale + 0.01 {
+                scrollView.updateImageLayout(resetZoom: false)
+            }
+        }
+        if !imageIdentity.isEmpty {
+            context.coordinator.currentImageIdentity = imageIdentity
         }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
+        var currentImageIdentity: String
         var onSingleTap: () -> Void
         var onZoomChanged: ((Bool) -> Void)?
 
-        init(onSingleTap: @escaping () -> Void, onZoomChanged: ((Bool) -> Void)?) {
+        init(currentImageIdentity: String, onSingleTap: @escaping () -> Void, onZoomChanged: ((Bool) -> Void)?) {
+            self.currentImageIdentity = currentImageIdentity
             self.onSingleTap = onSingleTap
             self.onZoomChanged = onZoomChanged
         }
@@ -834,7 +934,11 @@ struct ZoomableImageView: UIViewRepresentable {
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             let zoomed = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
             scrollView.isScrollEnabled = zoomed
-            onZoomChanged?(zoomed)
+            (scrollView as? ImageHostScrollView)?.centerImageView()
+            let callback = onZoomChanged
+            DispatchQueue.main.async {
+                callback?(zoomed)
+            }
         }
 
         @objc func handleSingleTap() {
@@ -846,14 +950,23 @@ struct ZoomableImageView: UIViewRepresentable {
             if scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 {
                 scrollView.setZoomScale(scrollView.minimumZoomScale, animated: true)
             } else {
-                let point = gesture.location(in: scrollView.imageView)
-                let scale: CGFloat = 2.6
-                let size = CGSize(
-                    width: scrollView.bounds.width / scale,
-                    height: scrollView.bounds.height / scale
+                let imgBounds = scrollView.imageView.bounds
+                guard imgBounds.width > 0, imgBounds.height > 0 else { return }
+                let rawPoint = gesture.location(in: scrollView.imageView)
+                let point = CGPoint(
+                    x: min(max(0, rawPoint.x), imgBounds.width),
+                    y: min(max(0, rawPoint.y), imgBounds.height)
                 )
-                let origin = CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
-                scrollView.zoom(to: CGRect(origin: origin, size: size), animated: true)
+                let scale: CGFloat = min(scrollView.maximumZoomScale, 2.6)
+                let zoomWidth = min(imgBounds.width, scrollView.bounds.width / scale)
+                let zoomHeight = min(imgBounds.height, scrollView.bounds.height / scale)
+                let maxOriginX = max(0, imgBounds.width - zoomWidth)
+                let maxOriginY = max(0, imgBounds.height - zoomHeight)
+                let origin = CGPoint(
+                    x: min(max(0, point.x - zoomWidth * 0.5), maxOriginX),
+                    y: min(max(0, point.y - zoomHeight * 0.5), maxOriginY)
+                )
+                scrollView.zoom(to: CGRect(origin: origin, size: CGSize(width: zoomWidth, height: zoomHeight)), animated: true)
             }
         }
     }

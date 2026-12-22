@@ -38,6 +38,8 @@
 	</dict>
 	<key>NSFaceIDUsageDescription</key>
 	<string>用于通过面容 ID 解锁 OpenList 客户端。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于连接局域网内的 OpenList 服务器与本地流媒体解密代理。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于将 OpenList 中的图片或视频保存到系统相册。</string>
 	<key>UIBackgroundModes</key>
@@ -50,10 +52,7 @@
 		<false/>
 	</dict>
 	<key>UILaunchScreen</key>
-	<dict>
-		<key>UIColorName</key>
-		<string></string>
-	</dict>
+	<dict/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

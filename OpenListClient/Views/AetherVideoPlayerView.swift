@@ -105,6 +105,7 @@ private final class AetherPlayerController: ObservableObject {
     private var lastSavedAt: Date = .distantPast
     private var cancellables: Set<AnyCancellable> = []
     private var pipController: AVPictureInPictureController?
+    private var lastPiPWasSoftware: Bool = false
     private let pipDelegate = AetherPiPDelegateProxy()
 
     init() {
@@ -281,9 +282,14 @@ private final class AetherPlayerController: ObservableObject {
             saveProgress(force: true)
         }
         isEndingCurrentItem = false
-        AudioPlayerManager.shared.pause()
+        AudioPlayerManager.shared.suspendForExternalPlayback()
         engine.stop()
         releaseCryptSession()
+        if pipController?.isPictureInPictureActive != true {
+            pipController = nil
+            lastPiPWasSoftware = false
+            isPiPAvailable = false
+        }
 
         let itemPath = PathUtils.join(directory: directoryPath, name: object.wireName)
         currentServer = server
@@ -296,7 +302,16 @@ private final class AetherPlayerController: ObservableObject {
         resumedFromSeconds = nil
         sourceLabel = ""
         remoteShareURL = nil
+        audioTracks = []
+        activeAudioTrackIndex = nil
+        subtitleTracks = []
+        activeSubtitleTrackIndex = nil
         subtitleCues = []
+        secondarySubtitleCues = []
+        activeSecondarySubtitleTrackIndex = nil
+        subtitleDelaySeconds = 0
+        engine.setSoftwareSubtitleDelay(0)
+        chapters = []
         relatedFiles = []
         duration = 0
 
@@ -390,7 +405,16 @@ private final class AetherPlayerController: ObservableObject {
             }
             for sub in matched.prefix(4) {
                 let subPath = PathUtils.join(directory: directoryPath, name: sub.wireName)
-                if let subURL = PathUtils.directDownloadURL(base: baseURL, path: subPath, sign: sub.sign.isEmpty ? nil : sub.sign) {
+                var subURL: URL?
+                if let subInfo = try? await api.getFile(path: subPath, password: folderPassword),
+                   !subInfo.rawURL.isEmpty {
+                    subURL = PathUtils.resolveMediaURL(subInfo.rawURL, serverBase: baseURL)
+                }
+                guard gen == loadGeneration, !Task.isCancelled else { return }
+                if subURL == nil {
+                    subURL = PathUtils.directDownloadURL(base: baseURL, path: subPath, sign: sub.sign.isEmpty ? nil : sub.sign)
+                }
+                if let subURL {
                     var subHeaders: [String: String]? = nil
                     if let token, !token.isEmpty, PathUtils.isSameOrigin(subURL, baseURL) {
                         subHeaders = ["Authorization": token]
@@ -582,42 +606,72 @@ private final class AetherPlayerController: ObservableObject {
 
     private func refreshPiPController() {
         guard let engine, AVPictureInPictureController.isPictureInPictureSupported() else {
-            pipController = nil
-            isPiPAvailable = false
+            if pipController?.isPictureInPictureActive != true {
+                pipController = nil
+                lastPiPWasSoftware = false
+            }
+            isPiPAvailable = (pipController != nil)
+            return
+        }
+        if let existing = pipController, existing.isPictureInPictureActive {
+            isPiPAvailable = true
             return
         }
         if let sw = engine.softwarePiPSource {
+            if pipController != nil && lastPiPWasSoftware {
+                isPiPAvailable = true
+                return
+            }
             let ctrl = sw.makePictureInPictureController()
             ctrl?.delegate = pipDelegate
+            ctrl?.canStartPictureInPictureAutomaticallyFromInline = true
             pipController = ctrl
+            lastPiPWasSoftware = (ctrl != nil)
             isPiPAvailable = (ctrl != nil)
         } else if let layer = engine.nativePlayerLayer {
+            if let existing = pipController, !lastPiPWasSoftware, existing.playerLayer === layer {
+                isPiPAvailable = true
+                return
+            }
             let ctrl = AVPictureInPictureController(playerLayer: layer)
             ctrl?.delegate = pipDelegate
+            ctrl?.canStartPictureInPictureAutomaticallyFromInline = true
             pipController = ctrl
+            lastPiPWasSoftware = false
             isPiPAvailable = (ctrl != nil)
         } else {
             pipController = nil
+            lastPiPWasSoftware = false
             isPiPAvailable = false
         }
     }
 
     func saveProgress(force: Bool, markCompleted: Bool = false) {
         guard let appState, let server = currentServer, let obj = currentObject, !currentPath.isEmpty else { return }
+        let rawPos = engine?.clock.currentTime ?? 0
+        if !markCompleted && (!hasFirstFrame || isLoading || isEndingCurrentItem || !rawPos.isFinite || rawPos < 1.0) {
+            return
+        }
         if !force && Date().timeIntervalSince(lastSavedAt) < 4.5 { return }
         lastSavedAt = Date()
         let dur = duration > 0 ? duration : 0
-        let pos = markCompleted ? 0 : (engine?.clock.currentTime ?? 0)
+        let pos = markCompleted ? 0 : rawPos
         appState.recordHistory(server: server, path: currentPath, object: obj, positionSeconds: pos, durationSeconds: dur, resetPosition: markCompleted)
     }
 
     func teardown(saveProgress: Bool) {
-        if saveProgress {
+        if saveProgress && !isEndingCurrentItem {
             self.saveProgress(force: true)
         }
+        currentObject = nil
+        currentPath = ""
+        isEndingCurrentItem = false
+        lastPiPWasSoftware = false
         loadGeneration += 1
         pipController?.stopPictureInPicture()
         pipController = nil
+        isPiPAvailable = false
+        isPiPActive = false
         engine?.pictureInPictureActive = false
         engine?.stop()
         releaseCryptSession()
@@ -631,19 +685,43 @@ private final class AetherPlayerController: ObservableObject {
     }
 
     private static func inferSubtitleLanguage(from filename: String) -> String? {
-        let lower = filename.lowercased()
-        if lower.contains("chs") || lower.contains("sc.") || lower.contains(".zh") || lower.contains("chi") || lower.contains("简体") || lower.contains("中") {
-            return "zh"
-        }
-        if lower.contains("cht") || lower.contains("tc.") || lower.contains("繁体") {
+        let stem = (filename as NSString).deletingPathExtension.lowercased()
+        let rawSegments = stem
+            .components(separatedBy: CharacterSet(charactersIn: "._[]()&+ \t"))
+            .filter { !$0.isEmpty }
+        let suffixSegments = Array(rawSegments.suffix(3))
+        let atomicTokens = suffixSegments.flatMap { $0.split(separator: "-").map(String.init) }
+        let allTokens = Set(suffixSegments + atomicTokens)
+
+        let traditionalExact: Set<String> = ["cht", "tc", "tw", "hk", "big5", "zh-hant", "zh-tw", "zh-hk", "hant"]
+        let hasTraditionalToken = !allTokens.isDisjoint(with: traditionalExact)
+            || suffixSegments.contains { $0.contains("繁") || $0.contains("正體") || $0.contains("正体") }
+        if hasTraditionalToken {
             return "zh-Hant"
         }
-        if lower.contains(".en") || lower.contains("eng") {
+
+        let simplifiedExact: Set<String> = ["chs", "sc", "cn", "gb", "zh", "chi", "zho", "zh-hans", "zh-cn", "hans"]
+        let hasSimplifiedToken = !allTokens.isDisjoint(with: simplifiedExact)
+            || suffixSegments.contains { $0.contains("简") || $0.contains("簡") || $0.contains("中") }
+        if hasSimplifiedToken {
+            return "zh"
+        }
+
+        let englishExact: Set<String> = ["en", "eng", "en-us", "en-gb", "english"]
+        if !allTokens.isDisjoint(with: englishExact) || suffixSegments.contains(where: { $0.contains("英") }) {
             return "en"
         }
-        if lower.contains(".jp") || lower.contains("jpn") {
+
+        let japaneseExact: Set<String> = ["ja", "jp", "jpn", "japanese"]
+        if !allTokens.isDisjoint(with: japaneseExact) || suffixSegments.contains(where: { $0.contains("日") }) {
             return "ja"
         }
+
+        let koreanExact: Set<String> = ["ko", "kr", "kor", "korean"]
+        if !allTokens.isDisjoint(with: koreanExact) || suffixSegments.contains(where: { $0.contains("韩") || $0.contains("韓") }) {
+            return "ko"
+        }
+
         return nil
     }
 }
@@ -656,14 +734,15 @@ struct AetherVideoPlayerView: View {
     let directoryPath: String
     let playlist: [OpenListObject]
     let startIndex: Int
-    var onIndexChange: ((Int) -> Void)? = nil
+    @Binding var isFullscreen: Bool
+    var onIndexChange: ((Int) -> Bool)? = nil
     let onSwitchToAVPlayer: () -> Void
 
     @StateObject private var controller = AetherPlayerController()
     @State private var currentIndex: Int = 0
+    @State private var activeLoadTask: Task<Void, Never>?
     @State private var showControls: Bool = true
     @State private var hideControlsTask: Task<Void, Never>?
-    @State private var isFullscreen: Bool = false
     @State private var videoGravity: VideoGravityMode = .fit
     @State private var showResumePill: Bool = false
     @State private var resumePillTask: Task<Void, Never>?
@@ -686,13 +765,15 @@ struct AetherVideoPlayerView: View {
         directoryPath: String,
         playlist: [OpenListObject],
         startIndex: Int,
-        onIndexChange: ((Int) -> Void)? = nil,
+        isFullscreen: Binding<Bool>,
+        onIndexChange: ((Int) -> Bool)? = nil,
         onSwitchToAVPlayer: @escaping () -> Void
     ) {
         self.server = server
         self.directoryPath = directoryPath
         self.playlist = playlist
         self.startIndex = startIndex
+        self._isFullscreen = isFullscreen
         self.onIndexChange = onIndexChange
         self.onSwitchToAVPlayer = onSwitchToAVPlayer
         _currentIndex = State(initialValue: max(0, min(startIndex, max(0, playlist.count - 1))))
@@ -746,7 +827,6 @@ struct AetherVideoPlayerView: View {
                         clock: engine.clock,
                         primaryCues: controller.subtitleCues,
                         secondaryCues: controller.secondarySubtitleCues,
-                        subtitleDelaySeconds: controller.subtitleDelaySeconds,
                         fontScale: appState.subtitleFontScale
                     )
                     .allowsHitTesting(false)
@@ -756,30 +836,36 @@ struct AetherVideoPlayerView: View {
                     Color.clear
                         .contentShape(Rectangle())
                         .ignoresSafeArea()
-                        .onTapGesture(count: 2) { location in
-                            guard !isLocked else { return }
-                            let w = max(1, geo.size.width)
-                            if location.x < w * 0.32 {
-                                controller.seek(by: -10)
-                                showToast("快退 10 秒")
-                            } else if location.x > w * 0.68 {
-                                controller.seek(by: 10)
-                                showToast("快进 10 秒")
-                            } else {
-                                controller.togglePlayPause()
-                            }
-                            bumpControls()
-                        }
-                        .onTapGesture(count: 1) {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showControls.toggle()
-                            }
-                            if showControls { scheduleHideControls() }
-                        }
-                        .highPriorityGesture(
+                        .gesture(
+                            SpatialTapGesture(count: 2)
+                                .exclusively(before: SpatialTapGesture(count: 1))
+                                .onEnded { value in
+                                    switch value {
+                                    case .first(let doubleTap):
+                                        guard !isLocked else { return }
+                                        let w = max(1, geo.size.width)
+                                        if doubleTap.location.x < w * 0.32 {
+                                            controller.seek(by: -10)
+                                            showToast("快退 10 秒")
+                                        } else if doubleTap.location.x > w * 0.68 {
+                                            controller.seek(by: 10)
+                                            showToast("快进 10 秒")
+                                        } else {
+                                            controller.togglePlayPause()
+                                        }
+                                        bumpControls()
+                                    case .second:
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            showControls.toggle()
+                                        }
+                                        if showControls { scheduleHideControls() }
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
                             DragGesture(minimumDistance: 14)
                                 .onChanged { value in
-                                    guard !isLocked else { return }
+                                    guard !isLocked, !isSpeedBoosting else { return }
                                     handleDragChanged(value, size: geo.size, currentTime: engine.clock.currentTime)
                                 }
                                 .onEnded { _ in
@@ -797,7 +883,7 @@ struct AetherVideoPlayerView: View {
                         )
                         .onChange(of: isLongPressActive) { _, active in
                             if active {
-                                guard !isLocked, !isSpeedBoosting, controller.isPlaying else { return }
+                                guard !isLocked, !isSpeedBoosting, dragAxis == .undecided, controller.isPlaying else { return }
                                 savedRateBeforeBoost = controller.playbackRate
                                 isSpeedBoosting = true
                                 controller.setRate(2.0)
@@ -847,10 +933,13 @@ struct AetherVideoPlayerView: View {
                             .padding(.horizontal, 24)
                         HStack(spacing: 12) {
                             Button("重试") {
-                                Task { await loadCurrent() }
+                                activeLoadTask?.cancel()
+                                activeLoadTask = Task { await loadCurrent() }
                             }
                             .buttonStyle(.borderedProminent)
                             Button("切回 AVPlayer") {
+                                activeLoadTask?.cancel()
+                                endSpeedBoost()
                                 controller.teardown(saveProgress: false)
                                 onSwitchToAVPlayer()
                             }
@@ -962,7 +1051,6 @@ struct AetherVideoPlayerView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             AppLogger.shared.info("Aether", "Appear dir=\(directoryPath) count=\(playlist.count) startIndex=\(startIndex) name=\(currentObject?.name ?? "nil")")
-            OrientationHelper.unlockAll()
             if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
                let window = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first {
                 SystemVolumeController.shared.attachIfNeeded(to: window)
@@ -973,13 +1061,22 @@ struct AetherVideoPlayerView: View {
                     switchTo(currentIndex + 1)
                 }
             }
+            UIApplication.shared.isIdleTimerDisabled = controller.isPlaying
             scheduleHideControls()
-            Task { await loadCurrent() }
+            activeLoadTask?.cancel()
+            activeLoadTask = Task { await loadCurrent() }
+        }
+        .onChange(of: controller.isPlaying) { _, playing in
+            UIApplication.shared.isIdleTimerDisabled = playing
         }
         .onDisappear {
+            activeLoadTask?.cancel()
+            activeLoadTask = nil
             hideControlsTask?.cancel()
             resumePillTask?.cancel()
-            OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
+            hudDismissTask?.cancel()
+            endSpeedBoost()
+            UIApplication.shared.isIdleTimerDisabled = false
             controller.teardown(saveProgress: true)
         }
         .onChange(of: controller.resumedFromSeconds) { _, newValue in
@@ -1040,9 +1137,13 @@ struct AetherVideoPlayerView: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             Button {
+                activeLoadTask?.cancel()
+                activeLoadTask = nil
                 hideControlsTask?.cancel()
                 resumePillTask?.cancel()
-                OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
+                hudDismissTask?.cancel()
+                endSpeedBoost()
+                UIApplication.shared.isIdleTimerDisabled = false
                 controller.teardown(saveProgress: true)
                 dismiss()
             } label: {
@@ -1295,6 +1396,8 @@ struct AetherVideoPlayerView: View {
             Divider()
 
             Button {
+                activeLoadTask?.cancel()
+                endSpeedBoost()
                 controller.teardown(saveProgress: true)
                 onSwitchToAVPlayer()
             } label: {
@@ -1335,14 +1438,18 @@ struct AetherVideoPlayerView: View {
                         Label("下载离线缓存", systemImage: "arrow.down.circle")
                     }
                 }
-                Menu {
-                    ForEach(ExternalPlayerApp.allCases.filter { $0 != .system }) { playerApp in
-                        Button(playerApp.displayName) {
-                            _ = ExternalPlayerLauncher.open(playerApp, streamURL: shareURL)
+                if !shareURL.isFileURL, shareURL.host != "127.0.0.1", shareURL.host != "localhost" {
+                    Menu {
+                        ForEach(ExternalPlayerApp.allCases.filter { $0 != .system }) { playerApp in
+                            Button(playerApp.displayName) {
+                                if !ExternalPlayerLauncher.open(playerApp, streamURL: shareURL) {
+                                    showToast("未安装 \(playerApp.displayName) 或无法打开")
+                                }
+                            }
                         }
+                    } label: {
+                        Label("用外部播放器打开", systemImage: "arrow.up.forward.app")
                     }
-                } label: {
-                    Label("用外部播放器打开", systemImage: "arrow.up.forward.app")
                 }
             }
         } label: {
@@ -1378,10 +1485,18 @@ struct AetherVideoPlayerView: View {
 
     private func switchTo(_ index: Int) {
         guard playlist.indices.contains(index) else { return }
+        endSpeedBoost()
         currentIndex = index
-        onIndexChange?(index)
+        let stayInEngine = onIndexChange?(index) ?? true
+        guard stayInEngine else {
+            activeLoadTask?.cancel()
+            activeLoadTask = nil
+            controller.teardown(saveProgress: true)
+            return
+        }
         bumpControls()
-        Task { await loadCurrent() }
+        activeLoadTask?.cancel()
+        activeLoadTask = Task { await loadCurrent() }
     }
 
     private func loadCurrent() async {
@@ -1589,6 +1704,7 @@ private struct AetherTransportBar: View {
     let onInteract: () -> Void
 
     @State private var isScrubbing: Bool = false
+    @State private var hasSliderValueChanged: Bool = false
     @State private var scrubValue: Double = 0
     @State private var scrubPreview: UIImage?
     @State private var scrubTask: Task<Void, Never>?
@@ -1632,23 +1748,34 @@ private struct AetherTransportBar: View {
                             get: { controller.duration > 0 ? min(controller.duration, displayedTime) : 0 },
                             set: { newVal in
                                 scrubValue = newVal
-                                if isScrubbing {
-                                    scheduleScrubPreview(at: newVal)
+                                hasSliderValueChanged = true
+                                if !isScrubbing {
+                                    isScrubbing = true
                                 }
+                                scheduleScrubPreview(at: newVal)
                                 onInteract()
                             }
                         ),
                         in: 0...max(controller.duration, 1),
                         onEditingChanged: { editing in
-                            isScrubbing = editing
                             if editing {
-                                scrubValue = clock.currentTime
+                                if !isScrubbing && !hasSliderValueChanged {
+                                    scrubValue = controller.duration > 0 ? min(controller.duration, clock.currentTime) : 0
+                                }
+                                isScrubbing = true
                                 scheduleScrubPreview(at: scrubValue)
                             } else {
+                                let wasScrubbing = isScrubbing || hasSliderValueChanged
+                                let target = scrubValue
+                                isScrubbing = false
+                                hasSliderValueChanged = false
                                 scrubTask?.cancel()
+                                scrubTask = nil
                                 scrubPreview = nil
                                 lastPreviewTime = -999
-                                controller.seek(to: scrubValue)
+                                if wasScrubbing {
+                                    controller.seek(to: target)
+                                }
                             }
                             onInteract()
                         }
@@ -1757,6 +1884,10 @@ private struct AetherTransportBar: View {
             )
             .ignoresSafeArea(edges: .bottom)
         )
+        .onDisappear {
+            scrubTask?.cancel()
+            scrubTask = nil
+        }
     }
 
     private func scheduleScrubPreview(at target: Double) {
@@ -1779,13 +1910,21 @@ private struct AetherSubtitleOverlay: View {
     @ObservedObject var clock: PlaybackClock
     let primaryCues: [SubtitleCue]
     let secondaryCues: [SubtitleCue]
-    let subtitleDelaySeconds: Double
     let fontScale: Double
 
     private func active(in list: [SubtitleCue]) -> [SubtitleCue] {
         guard !list.isEmpty else { return [] }
-        let t = clock.sourceTime - subtitleDelaySeconds
+        let t = clock.sourceTime
         return list.filter { t >= $0.startTime && t <= $0.endTime }
+    }
+
+    private func isTextCue(_ cue: SubtitleCue) -> Bool {
+        switch cue.body {
+        case .text, .richText:
+            return true
+        case .image:
+            return false
+        }
     }
 
     var body: some View {
@@ -1794,13 +1933,32 @@ private struct AetherSubtitleOverlay: View {
         if primary.isEmpty && secondary.isEmpty {
             EmptyView()
         } else {
+            let primaryImages = primary.filter { !isTextCue($0) }
+            let secondaryImages = secondary.filter { !isTextCue($0) }
+            let primaryTexts = primary.filter { isTextCue($0) }
+            let secondaryTexts = secondary.filter { isTextCue($0) }
+
             GeometryReader { geo in
                 ZStack {
-                    ForEach(primary) { cue in
-                        cueView(cue, geo: geo, isSecondary: false)
+                    ForEach(primaryImages) { cue in
+                        imageCueView(cue, geo: geo)
                     }
-                    ForEach(secondary) { cue in
-                        cueView(cue, geo: geo, isSecondary: true)
+                    ForEach(secondaryImages) { cue in
+                        imageCueView(cue, geo: geo)
+                    }
+                    if !secondaryTexts.isEmpty || !primaryTexts.isEmpty {
+                        VStack(spacing: 6) {
+                            Spacer(minLength: 0)
+                            ForEach(secondaryTexts) { cue in
+                                textCueView(cue, isSecondary: true)
+                            }
+                            ForEach(primaryTexts) { cue in
+                                textCueView(cue, isSecondary: false)
+                            }
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 56)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1809,38 +1967,34 @@ private struct AetherSubtitleOverlay: View {
     }
 
     @ViewBuilder
-    private func cueView(_ cue: SubtitleCue, geo: GeometryProxy, isSecondary: Bool) -> some View {
+    private func textCueView(_ cue: SubtitleCue, isSecondary: Bool) -> some View {
         let baseSize = (isSecondary ? 14.5 : 18.0) * fontScale
-        let bottomPad: CGFloat = isSecondary ? 104 : 56
         switch cue.body {
         case .text(let str):
-            VStack {
-                Spacer()
-                Text(str)
-                    .font(.system(size: baseSize, weight: isSecondary ? .medium : .semibold))
-                    .foregroundColor(isSecondary ? .yellow.opacity(0.95) : .white)
-                    .multilineTextAlignment(.center)
-                    .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, bottomPad)
-            }
+            Text(str)
+                .font(.system(size: baseSize, weight: isSecondary ? .medium : .semibold))
+                .foregroundColor(isSecondary ? .yellow.opacity(0.95) : .white)
+                .multilineTextAlignment(.center)
+                .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
         case .richText(let runs):
-            VStack {
-                Spacer()
-                runsText(runs)
-                    .font(.system(size: baseSize, weight: isSecondary ? .medium : .semibold))
-                    .multilineTextAlignment(.center)
-                    .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, bottomPad)
-            }
-        case .image(let subImg):
+            runsText(runs, isSecondary: isSecondary)
+                .font(.system(size: baseSize, weight: isSecondary ? .medium : .semibold))
+                .multilineTextAlignment(.center)
+                .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+        case .image:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func imageCueView(_ cue: SubtitleCue, geo: GeometryProxy) -> some View {
+        if case .image(let subImg) = cue.body {
             let pos = subImg.position
             let w = max(1, pos.width * geo.size.width)
             let h = max(1, pos.height * geo.size.height)
@@ -1853,13 +2007,13 @@ private struct AetherSubtitleOverlay: View {
         }
     }
 
-    private func runsText(_ runs: [SubtitleTextRun]) -> Text {
+    private func runsText(_ runs: [SubtitleTextRun], isSecondary: Bool) -> Text {
         runs.reduce(Text("")) { acc, run in
             var seg = Text(run.text)
             if let c = run.color {
                 seg = seg.foregroundColor(Color(red: Double(c.r) / 255.0, green: Double(c.g) / 255.0, blue: Double(c.b) / 255.0))
             } else {
-                seg = seg.foregroundColor(.white)
+                seg = seg.foregroundColor(isSecondary ? .yellow.opacity(0.95) : .white)
             }
             if run.isBold { seg = seg.bold() }
             if run.isItalic { seg = seg.italic() }

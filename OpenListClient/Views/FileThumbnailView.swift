@@ -65,9 +65,18 @@ struct FileThumbnailView: View {
     var progressRatio: Double = 0
     var siblingCoverPath: String? = nil
     var siblingCoverObject: OpenListObject? = nil
+    var isCompactTile: Bool = false
 
     @State private var image: UIImage?
     @State private var isLoading: Bool = false
+
+    private var variant: String {
+        ThumbnailLoader.thumbnailVariant(
+            for: object,
+            hasSiblingCover: siblingCoverPath != nil && siblingCoverObject != nil,
+            videoThumbFraction: appState.videoThumbFraction
+        )
+    }
 
     private var taskKey: String {
         "\(server.id.uuidString)|\(path)|\(object.thumb)|\(object.size)|\(siblingCoverPath ?? "")|\(appState.autoExtractVideoCover)|\(appState.videoThumbFraction)|\(appState.thumbRefreshVersion)"
@@ -89,7 +98,7 @@ struct FileThumbnailView: View {
             .overlay {
                 if showBadges && object.isVideo {
                     videoOverlay
-                } else if showBadges && !object.isFolder && !object.isImage && image == nil {
+                } else if showBadges && !isCompactTile && !object.isFolder && !object.isImage && image == nil {
                     formatCornerPill
                 }
             }
@@ -97,7 +106,12 @@ struct FileThumbnailView: View {
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .onAppear {
                 if image == nil {
-                    image = ThumbnailLoader.shared.memoryCachedImage(serverID: server.id, path: path, object: object)
+                    image = ThumbnailLoader.shared.memoryCachedImage(
+                        serverID: server.id,
+                        path: path,
+                        object: object,
+                        variant: variant
+                    )
                 }
             }
             .task(id: taskKey) {
@@ -249,10 +263,10 @@ struct FileThumbnailView: View {
             }
 
             Image(systemName: "play.fill")
-                .font(.system(size: 15, weight: .bold))
+                .font(.system(size: isCompactTile ? 11 : 15, weight: .bold))
                 .foregroundColor(.white)
-                .offset(x: 1.5)
-                .frame(width: 40, height: 40)
+                .offset(x: isCompactTile ? 1 : 1.5)
+                .frame(width: isCompactTile ? 26 : 40, height: isCompactTile ? 26 : 40)
                 .background(Color.black.opacity(0.42), in: Circle())
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.26), lineWidth: 0.6))
 
@@ -276,7 +290,7 @@ struct FileThumbnailView: View {
                     }
                     Spacer()
                     let ext = object.fileExtension.uppercased()
-                    if !ext.isEmpty {
+                    if !isCompactTile && !ext.isEmpty {
                         Text(ext)
                             .font(.caption2.bold())
                             .foregroundColor(.white)
@@ -316,6 +330,15 @@ struct FileThumbnailView: View {
     }
 
     private func loadIfNeeded() async {
+        let currentVariant = variant
+        image = ThumbnailLoader.shared.memoryCachedImage(
+            serverID: server.id,
+            path: path,
+            object: object,
+            variant: currentVariant
+        )
+        if image != nil { return }
+
         // Render cached PDF page 1 preview instantly if available locally
         if object.isPDF {
             let cacheKey = "\(server.id.uuidString)|\(path)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
@@ -335,12 +358,8 @@ struct FileThumbnailView: View {
         }
 
         guard object.isImage || object.isVideo || !object.thumb.isEmpty else { return }
-        if let memHit = ThumbnailLoader.shared.memoryCachedImage(serverID: server.id, path: path, object: object) {
-            image = memHit
-            return
-        }
-        let diskHit = await Task.detached(priority: .utility) { [serverID = server.id, path, object] in
-            ThumbnailLoader.shared.cachedImage(serverID: serverID, path: path, object: object)
+        let diskHit = await Task.detached(priority: .utility) { [serverID = server.id, path, object, currentVariant] in
+            ThumbnailLoader.shared.cachedImage(serverID: serverID, path: path, object: object, variant: currentVariant)
         }.value
         guard !Task.isCancelled else { return }
         if let diskHit {

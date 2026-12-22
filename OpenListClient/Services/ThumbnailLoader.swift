@@ -28,111 +28,182 @@ actor ThumbnailFailureTracker {
     }
 }
 
-actor InFlightThumbnailRegistry {
-    private struct Entry {
-        let task: Task<UIImage?, Never>
-        var waiters: Int
+private final class WaiterCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func markCancelled() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
     }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
+actor InFlightThumbnailRegistry {
+    private final class Entry {
+        var task: Task<Void, Never>?
+        var waiters: [UUID: CheckedContinuation<UIImage?, Never>] = [:]
+    }
+
     private var entries: [String: Entry] = [:]
 
-    func getOrCreate(key: String, work: @escaping @Sendable () async -> UIImage?) async -> UIImage? {
+    nonisolated func getOrCreate(key: String, work: @escaping @Sendable () async -> UIImage?) async -> UIImage? {
         if Task.isCancelled { return nil }
-        let task: Task<UIImage?, Never>
-        if var existing = entries[key] {
-            existing.waiters += 1
-            entries[key] = existing
-            task = existing.task
-        } else {
-            let newTask = Task { await work() }
-            entries[key] = Entry(task: newTask, waiters: 1)
-            task = newTask
-        }
+        let waiterID = UUID()
+        let cancelFlag = WaiterCancelFlag()
 
-        let result = await withTaskCancellationHandler {
-            await task.value
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                Task {
+                    await self.registerWaiter(
+                        key: key,
+                        waiterID: waiterID,
+                        cancelFlag: cancelFlag,
+                        continuation: continuation,
+                        work: work
+                    )
+                }
+            }
         } onCancel: {
-            Task { await self.cancelWaiter(key: key, task: task) }
-        }
-        finishWaiter(key: key, task: task)
-        return result
-    }
-
-    private func cancelWaiter(key: String, task: Task<UIImage?, Never>) {
-        guard var entry = entries[key], entry.task == task else { return }
-        entry.waiters = max(0, entry.waiters - 1)
-        if entry.waiters == 0 {
-            entry.task.cancel()
-            entries.removeValue(forKey: key)
-        } else {
-            entries[key] = entry
+            cancelFlag.markCancelled()
+            Task {
+                await self.cancelWaiter(key: key, waiterID: waiterID)
+            }
         }
     }
 
-    private func finishWaiter(key: String, task: Task<UIImage?, Never>) {
-        guard let entry = entries[key], entry.task == task else { return }
-        let remaining = max(0, entry.waiters - 1)
-        if remaining == 0 {
+    private func registerWaiter(
+        key: String,
+        waiterID: UUID,
+        cancelFlag: WaiterCancelFlag,
+        continuation: CheckedContinuation<UIImage?, Never>,
+        work: @escaping @Sendable () async -> UIImage?
+    ) {
+        if cancelFlag.isCancelled {
+            continuation.resume(returning: nil)
+            return
+        }
+        if let existing = entries[key] {
+            existing.waiters[waiterID] = continuation
+            return
+        }
+        let entry = Entry()
+        entry.waiters[waiterID] = continuation
+        entries[key] = entry
+        entry.task = Task { [weak self] in
+            let value = await work()
+            await self?.complete(key: key, entry: entry, value: value)
+        }
+    }
+
+    private func cancelWaiter(key: String, waiterID: UUID) {
+        guard let entry = entries[key],
+              let continuation = entry.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+        continuation.resume(returning: nil)
+        if entry.waiters.isEmpty {
             entries.removeValue(forKey: key)
-        } else {
-            var updated = entry
-            updated.waiters = remaining
-            entries[key] = updated
+            entry.task?.cancel()
+        }
+    }
+
+    private func complete(key: String, entry: Entry, value: UIImage?) {
+        guard entries[key] === entry else { return }
+        entries.removeValue(forKey: key)
+        let waiters = entry.waiters.values
+        entry.waiters.removeAll()
+        for continuation in waiters {
+            continuation.resume(returning: value)
         }
     }
 }
 
 actor InFlightFullImageRegistry {
-    private struct Entry {
-        let task: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>
-        var waiters: Int
+    private final class Entry {
+        var task: Task<Void, Never>?
+        var waiters: [UUID: CheckedContinuation<(image: UIImage, exif: PhotoEXIFInfo)?, Never>] = [:]
     }
+
     private var entries: [String: Entry] = [:]
 
-    func getOrCreate(
+    nonisolated func getOrCreate(
         key: String,
         work: @escaping @Sendable () async -> (image: UIImage, exif: PhotoEXIFInfo)?
     ) async -> (image: UIImage, exif: PhotoEXIFInfo)? {
         if Task.isCancelled { return nil }
-        let task: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>
-        if var existing = entries[key] {
-            existing.waiters += 1
-            entries[key] = existing
-            task = existing.task
-        } else {
-            let newTask = Task { await work() }
-            entries[key] = Entry(task: newTask, waiters: 1)
-            task = newTask
-        }
+        let waiterID = UUID()
+        let cancelFlag = WaiterCancelFlag()
 
-        let result = await withTaskCancellationHandler {
-            await task.value
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                Task {
+                    await self.registerWaiter(
+                        key: key,
+                        waiterID: waiterID,
+                        cancelFlag: cancelFlag,
+                        continuation: continuation,
+                        work: work
+                    )
+                }
+            }
         } onCancel: {
-            Task { await self.cancelWaiter(key: key, task: task) }
-        }
-        finishWaiter(key: key, task: task)
-        return result
-    }
-
-    private func cancelWaiter(key: String, task: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>) {
-        guard var entry = entries[key], entry.task == task else { return }
-        entry.waiters = max(0, entry.waiters - 1)
-        if entry.waiters == 0 {
-            entry.task.cancel()
-            entries.removeValue(forKey: key)
-        } else {
-            entries[key] = entry
+            cancelFlag.markCancelled()
+            Task {
+                await self.cancelWaiter(key: key, waiterID: waiterID)
+            }
         }
     }
 
-    private func finishWaiter(key: String, task: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>) {
-        guard let entry = entries[key], entry.task == task else { return }
-        let remaining = max(0, entry.waiters - 1)
-        if remaining == 0 {
+    private func registerWaiter(
+        key: String,
+        waiterID: UUID,
+        cancelFlag: WaiterCancelFlag,
+        continuation: CheckedContinuation<(image: UIImage, exif: PhotoEXIFInfo)?, Never>,
+        work: @escaping @Sendable () async -> (image: UIImage, exif: PhotoEXIFInfo)?
+    ) {
+        if cancelFlag.isCancelled {
+            continuation.resume(returning: nil)
+            return
+        }
+        if let existing = entries[key] {
+            existing.waiters[waiterID] = continuation
+            return
+        }
+        let entry = Entry()
+        entry.waiters[waiterID] = continuation
+        entries[key] = entry
+        entry.task = Task { [weak self] in
+            let value = await work()
+            await self?.complete(key: key, entry: entry, value: value)
+        }
+    }
+
+    private func cancelWaiter(key: String, waiterID: UUID) {
+        guard let entry = entries[key],
+              let continuation = entry.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+        continuation.resume(returning: nil)
+        if entry.waiters.isEmpty {
             entries.removeValue(forKey: key)
-        } else {
-            var updated = entry
-            updated.waiters = remaining
-            entries[key] = updated
+            entry.task?.cancel()
+        }
+    }
+
+    private func complete(key: String, entry: Entry, value: (image: UIImage, exif: PhotoEXIFInfo)?) {
+        guard entries[key] === entry else { return }
+        entries.removeValue(forKey: key)
+        let waiters = entry.waiters.values
+        entry.waiters.removeAll()
+        for continuation in waiters {
+            continuation.resume(returning: value)
         }
     }
 }
@@ -155,6 +226,7 @@ final class ThumbnailLoader {
     private let videoExtractSemaphore = AsyncSemaphore(value: 4)
     private let session: URLSession
 
+    private static let maxFullImageBytes = 50 * 1024 * 1024
     private static let avExtractableVideoExtensions: Set<String> = [
         "mp4", "mov", "m4v", "3gp"
     ]
@@ -169,32 +241,61 @@ final class ThumbnailLoader {
         session = URLSession(configuration: config)
     }
 
+    static func thumbnailVariant(
+        for object: OpenListObject,
+        hasSiblingCover: Bool,
+        videoThumbFraction: Double
+    ) -> String {
+        guard object.isVideo else { return "" }
+        if hasSiblingCover { return "sib" }
+        let pct = Int((min(0.95, max(0.0, videoThumbFraction)) * 100.0).rounded())
+        return "v\(pct)"
+    }
+
     /// Canonical key shared across BrowserView, RecentView (history/favorites), and Search
     /// so entries with changing `lastOpenedAt`/`addedAt` timestamps still hit cached covers.
-    static func cacheKey(serverID: UUID, path: String, object: OpenListObject) -> String {
+    static func cacheKey(serverID: UUID, path: String, object: OpenListObject, variant: String = "") -> String {
         let normalized = PathUtils.normalizePath(path)
+        let base: String
         if object.size > 0 {
-            return "\(serverID.uuidString)|\(normalized)|\(object.size)"
+            base = "\(serverID.uuidString)|\(normalized)|\(object.size)"
+        } else {
+            base = "\(serverID.uuidString)|\(normalized)"
         }
-        return "\(serverID.uuidString)|\(normalized)"
+        return variant.isEmpty ? base : "\(base)|\(variant)"
     }
 
-    func memoryCachedImage(serverID: UUID, path: String, object: OpenListObject) -> UIImage? {
-        cache.memoryImage(forKey: Self.cacheKey(serverID: serverID, path: path, object: object))
+    func memoryCachedImage(serverID: UUID, path: String, object: OpenListObject, variant: String = "") -> UIImage? {
+        cache.memoryImage(forKey: Self.cacheKey(serverID: serverID, path: path, object: object, variant: variant))
     }
 
-    func cachedImage(serverID: UUID, path: String, object: OpenListObject) -> UIImage? {
-        cache.image(forKey: Self.cacheKey(serverID: serverID, path: path, object: object))
+    func cachedImage(serverID: UUID, path: String, object: OpenListObject, variant: String = "") -> UIImage? {
+        cache.image(forKey: Self.cacheKey(serverID: serverID, path: path, object: object, variant: variant))
     }
 
     func resetFailures() async {
         await failureTracker.clearAll()
     }
 
-    func evict(serverID: UUID, path: String, object: OpenListObject) async {
-        let key = Self.cacheKey(serverID: serverID, path: path, object: object)
-        cache.remove(forKey: key)
-        await failureTracker.clear(key: key)
+    func evict(serverID: UUID, path: String, object: OpenListObject, variant: String = "") async {
+        var variantsToEvict: Set<String> = [variant, ""]
+        if object.isVideo {
+            variantsToEvict.insert("sib")
+            if variant.isEmpty {
+                for pct in [5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 75, 80] {
+                    variantsToEvict.insert("v\(pct)")
+                }
+                let savedFrac = UserDefaults.standard.double(forKey: AppStorageKeys.videoThumbFraction)
+                if savedFrac > 0 {
+                    variantsToEvict.insert(Self.thumbnailVariant(for: object, hasSiblingCover: false, videoThumbFraction: savedFrac))
+                }
+            }
+        }
+        for v in variantsToEvict {
+            let key = Self.cacheKey(serverID: serverID, path: path, object: object, variant: v)
+            cache.remove(forKey: key)
+            await failureTracker.clear(key: key)
+        }
     }
 
     func loadThumbnail(
@@ -209,7 +310,12 @@ final class ThumbnailLoader {
         cryptContext: CryptDirectContext? = nil,
         siblingCover: (path: String, object: OpenListObject)? = nil
     ) async -> UIImage? {
-        let key = Self.cacheKey(serverID: serverID, path: path, object: object)
+        let variant = Self.thumbnailVariant(
+            for: object,
+            hasSiblingCover: siblingCover?.object.isImage == true,
+            videoThumbFraction: videoThumbFraction
+        )
+        let key = Self.cacheKey(serverID: serverID, path: path, object: object, variant: variant)
         if let hit = cache.memoryImage(forKey: key) {
             return hit
         }
@@ -291,8 +397,7 @@ final class ThumbnailLoader {
         // 0.5. If an offline local file exists, generate cover locally without touching the network.
         let localFile = OfflineManager.shared.localURLFast(serverID: serverID, path: path)
         if let localFile {
-            if object.isImage, let data = try? Data(contentsOf: localFile),
-               let img = Self.downsample(data: data, maxPixelSize: 640) {
+            if object.isImage, let img = Self.downsample(url: localFile, maxPixelSize: 640) {
                 cache.store(img, forKey: key)
                 AppLogger.shared.debug("Thumb", "Offline image thumb ok path=\(path)")
                 return img
@@ -323,7 +428,7 @@ final class ThumbnailLoader {
         // 1.5. Direct Crypt decrypt from Google Drive (zero VPS video/image bytes).
         if let ctx = cryptContext {
             if object.isImage, object.size > 0, object.size <= 15 * 1024 * 1024 {
-                let cryptImg = await cryptImageSemaphore.withPermit { [weak self] () -> UIImage? in
+                let cryptImg = await cryptImageSemaphore.withPermitIfActive { [weak self] () -> UIImage? in
                     guard let self, !Task.isCancelled else { return nil }
                     if let cachedAgain = self.cache.image(forKey: key) { return cachedAgain }
                     guard let data = try? await CryptLocalProxyServer.shared.fetchDecryptedData(
@@ -348,7 +453,7 @@ final class ThumbnailLoader {
             } else if object.isVideo,
                       autoExtractVideoCover,
                       Self.avExtractableVideoExtensions.contains(object.fileExtension) {
-                let extracted = await videoExtractSemaphore.withPermit { [weak self] () -> UIImage? in
+                let extracted = await videoExtractSemaphore.withPermitIfActive { [weak self] () -> UIImage? in
                     guard let self, !Task.isCancelled else { return nil }
                     if let cachedAgain = self.cache.image(forKey: key) { return cachedAgain }
                     guard let (localURL, sid) = try? await CryptLocalProxyServer.shared.preparePlaybackURL(
@@ -383,13 +488,14 @@ final class ThumbnailLoader {
 
         // 1.75. Non-Crypt video fast path: if we already have a signed URL and no preset thumb,
         // extract the cover directly without spending an extra /api/fs/get round-trip first.
-        if object.isVideo,
+        if cryptContext == nil,
+           object.isVideo,
            object.thumb.isEmpty,
            !object.sign.isEmpty,
            autoExtractVideoCover,
            Self.avExtractableVideoExtensions.contains(object.fileExtension),
            let directURL = PathUtils.directDownloadURL(base: serverBase, path: path, sign: object.sign) {
-            let extracted = await videoExtractSemaphore.withPermit { [weak self] () -> UIImage? in
+            let extracted = await videoExtractSemaphore.withPermitIfActive { [weak self] () -> UIImage? in
                 guard let self, !Task.isCancelled else { return nil }
                 if let cachedAgain = self.cache.image(forKey: key) { return cachedAgain }
                 return await self.extractVideoFrame(
@@ -430,6 +536,14 @@ final class ThumbnailLoader {
             AppLogger.shared.warn("Thumb", "Fresh info.thumb failed path=\(path) url=\(AppLogger.safeURLString(thumbURL))")
         }
 
+        // Zero-VPS enforcement: never fall back to raw image or video downloads via VPS proxy for Crypt files.
+        guard cryptContext == nil else {
+            if !Task.isCancelled {
+                await failureTracker.markFailed(key)
+            }
+            return nil
+        }
+
         let resolvedRawURL: URL? = {
             if let raw = freshInfo?.rawURL, !raw.isEmpty,
                let url = PathUtils.resolveMediaURL(raw, serverBase: serverBase) {
@@ -460,7 +574,7 @@ final class ThumbnailLoader {
            Self.avExtractableVideoExtensions.contains(object.fileExtension),
            !(object.thumb.isEmpty && !object.sign.isEmpty),
            let rawURL = resolvedRawURL {
-            let extracted = await videoExtractSemaphore.withPermit { [weak self] () -> UIImage? in
+            let extracted = await videoExtractSemaphore.withPermitIfActive { [weak self] () -> UIImage? in
                 guard let self, !Task.isCancelled else { return nil }
                 if let cachedAgain = self.cache.image(forKey: key) {
                     return cachedAgain
@@ -559,10 +673,19 @@ final class ThumbnailLoader {
                 request.setValue(token, forHTTPHeaderField: "Authorization")
             }
             do {
-                let (data, response) = try await self.session.data(for: request)
+                let (data, response, hitLimit) = try await OpenListAPI.fetchBoundedData(
+                    session: self.session,
+                    request: request,
+                    maxBytes: Self.maxFullImageBytes
+                )
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return nil
                 }
+                if hitLimit {
+                    AppLogger.shared.warn("Thumb", "Full image exceeded \(Self.maxFullImageBytes)B cap; aborted path=\(path)")
+                    return nil
+                }
+                guard !data.isEmpty else { return nil }
                 let exif = ImageMetadataParser.parse(data: data)
                 if Self.isAnimatedGIF(data: data), let animated = Self.decodeAnimatedGIF(data: data) {
                     return (animated, exif)
@@ -583,7 +706,7 @@ final class ThumbnailLoader {
         token: String?,
         maxPixelSize: CGFloat
     ) async -> UIImage? {
-        await imageDownloadSemaphore.withPermit {
+        await imageDownloadSemaphore.withPermitIfActive {
             guard !Task.isCancelled else { return nil }
             var request = URLRequest(url: url)
             request.timeoutInterval = 18
@@ -650,35 +773,43 @@ final class ThumbnailLoader {
             options["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token]
         }
         let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
-        guard let duration = try? await asset.load(.duration) else { return [] }
-        let seconds = CMTimeGetSeconds(duration)
-        guard seconds.isFinite && seconds > 5 else { return [] }
-
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 360, height: 240)
         generator.requestedTimeToleranceBefore = CMTime(seconds: 2, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 2, preferredTimescale: 600)
 
-        let fractions: [Double] = count == 5 ? [0.10, 0.28, 0.48, 0.68, 0.86] : (0..<max(1, count)).map {
-            Double($0 + 1) / Double(max(1, count) + 1)
-        }
-
-        var frames: [StoryboardFrame] = []
-        for f in fractions {
-            if Task.isCancelled { break }
-            let ts = min(seconds - 0.5, max(0.5, seconds * f))
-            let cm = CMTime(seconds: ts, preferredTimescale: 600)
-            if let (cg, actual) = try? await generator.image(at: cm) {
-                let actualSec = CMTimeGetSeconds(actual)
-                frames.append(StoryboardFrame(
-                    timestamp: actualSec.isFinite ? actualSec : ts,
-                    image: UIImage(cgImage: cg)
-                ))
+        return await withTaskCancellationHandler {
+            defer {
+                generator.cancelAllCGImageGeneration()
+                asset.cancelLoading()
             }
+            guard !Task.isCancelled, let duration = try? await asset.load(.duration) else { return [] }
+            let seconds = CMTimeGetSeconds(duration)
+            guard seconds.isFinite && seconds > 5 else { return [] }
+
+            let fractions: [Double] = count == 5 ? [0.10, 0.28, 0.48, 0.68, 0.86] : (0..<max(1, count)).map {
+                Double($0 + 1) / Double(max(1, count) + 1)
+            }
+
+            var frames: [StoryboardFrame] = []
+            for f in fractions {
+                if Task.isCancelled { break }
+                let ts = min(seconds - 0.5, max(0.5, seconds * f))
+                let cm = CMTime(seconds: ts, preferredTimescale: 600)
+                if let (cg, actual) = try? await generator.image(at: cm) {
+                    let actualSec = CMTimeGetSeconds(actual)
+                    frames.append(StoryboardFrame(
+                        timestamp: actualSec.isFinite ? actualSec : ts,
+                        image: UIImage(cgImage: cg)
+                    ))
+                }
+            }
+            return frames
+        } onCancel: {
+            generator.cancelAllCGImageGeneration()
+            asset.cancelLoading()
         }
-        generator.cancelAllCGImageGeneration()
-        return frames
     }
 
     private func extractVideoFrame(url: URL, serverBase: URL, token: String?, fraction: Double) async -> UIImage? {
@@ -701,34 +832,40 @@ final class ThumbnailLoader {
         generator.requestedTimeToleranceAfter = .positiveInfinity
         let clampedFraction = min(max(fraction, 0.05), 0.8)
 
-        return await withTaskGroup(of: UIImage?.self) { group in
-            group.addTask {
-                do {
-                    let duration = try await asset.load(.duration)
-                    let seconds = CMTimeGetSeconds(duration)
-                    let targetSeconds: Double
-                    if seconds.isFinite && seconds > 2 {
-                        let rawTarget = min(max(seconds * clampedFraction, 1.0), max(seconds - 1.0, 1.0))
-                        // For default 10% covers on long movies, stay within the first 12s to avoid deep HTTP seeks.
-                        targetSeconds = (clampedFraction <= 0.12) ? min(rawTarget, 12.0) : rawTarget
-                    } else {
-                        targetSeconds = 0.5
+        return await withTaskCancellationHandler {
+            await withTaskGroup(of: UIImage?.self) { group in
+                group.addTask {
+                    do {
+                        let duration = try await asset.load(.duration)
+                        let seconds = CMTimeGetSeconds(duration)
+                        let targetSeconds: Double
+                        if seconds.isFinite && seconds > 2 {
+                            let rawTarget = min(max(seconds * clampedFraction, 1.0), max(seconds - 1.0, 1.0))
+                            // For default 10% covers on long movies, stay within the first 12s to avoid deep HTTP seeks.
+                            targetSeconds = (clampedFraction <= 0.12) ? min(rawTarget, 12.0) : rawTarget
+                        } else {
+                            targetSeconds = 0.5
+                        }
+                        let targetTime = CMTime(seconds: targetSeconds, preferredTimescale: 600)
+                        let (cgImage, _) = try await generator.image(at: targetTime)
+                        return UIImage(cgImage: cgImage)
+                    } catch {
+                        return nil
                     }
-                    let targetTime = CMTime(seconds: targetSeconds, preferredTimescale: 600)
-                    let (cgImage, _) = try await generator.image(at: targetTime)
-                    return UIImage(cgImage: cgImage)
-                } catch {
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 12_000_000_000)
                     return nil
                 }
+                let first = await group.next() ?? nil
+                generator.cancelAllCGImageGeneration()
+                asset.cancelLoading()
+                group.cancelAll()
+                return first
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
-                return nil
-            }
-            let first = await group.next() ?? nil
+        } onCancel: {
             generator.cancelAllCGImageGeneration()
-            group.cancelAll()
-            return first
+            asset.cancelLoading()
         }
     }
 
@@ -775,6 +912,23 @@ final class ThumbnailLoader {
         }
         guard !frames.isEmpty else { return nil }
         return UIImage.animatedImage(with: frames, duration: max(totalDuration, 0.2))
+    }
+
+    static func downsample(url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
     }
 
     static func downsample(data: Data, maxPixelSize: CGFloat) -> UIImage? {

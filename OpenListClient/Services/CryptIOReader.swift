@@ -8,13 +8,35 @@ import AetherEngine
 /// encrypted Google Drive files while keeping a single 16 MB decrypted block cache and automatic
 /// ephemeral Bearer token refresh.
 final class CryptIOReader: IOReader, @unchecked Sendable {
-    private static let avSeekSize: Int32 = 0x10000 // AVSEEK_SIZE (65536)
+    private static let avSeekSize: Int32 = 0x10000  // AVSEEK_SIZE (65536)
+    private static let avSeekForce: Int32 = 0x20000 // AVSEEK_FORCE (131072)
+
+    private final class OnceSemaphore: @unchecked Sendable {
+        private let lock = NSLock()
+        private let sem = DispatchSemaphore(value: 0)
+        private var signaled = false
+
+        func signalOnce() {
+            lock.lock()
+            let shouldSignal = !signaled
+            signaled = true
+            lock.unlock()
+            if shouldSignal {
+                sem.signal()
+            }
+        }
+
+        func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
+            sem.wait(timeout: timeout)
+        }
+    }
 
     private let session: CryptFileSession
     private let totalSize: Int64
     private let lock = NSLock()
     private var cursor: Int64 = 0
     private var activeTask: Task<Void, Never>?
+    private var activeWaiter: OnceSemaphore?
     private var activeReadCancelled: Bool = false
     private var isClosed: Bool = false
     private var readGeneration: Int = 0
@@ -48,10 +70,10 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
             var error: Error?
         }
         let box = ResultBox()
-        let sem = DispatchSemaphore(value: 0)
+        let waiter = OnceSemaphore()
 
         let task = Task.detached(priority: .userInitiated) { [session] in
-            defer { sem.signal() }
+            defer { waiter.signalOnce() }
             do {
                 let chunk = try await session.readDecryptedRange(start: start, endInclusive: endInclusive)
                 box.data = chunk
@@ -66,24 +88,25 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
             cancelledBeforeStart = true
         } else {
             activeTask = task
+            activeWaiter = waiter
         }
         lock.unlock()
         if cancelledBeforeStart {
             task.cancel()
-            _ = sem.wait(timeout: .now() + 2)
             return -1
         }
 
-        let waitResult = sem.wait(timeout: .now() + 45)
+        let waitResult = waiter.wait(timeout: .now() + 45)
         if waitResult == .timedOut {
             task.cancel()
-            // Wait briefly for the cancelled task to finish signaling before releasing state.
-            _ = sem.wait(timeout: .now() + 2)
         }
 
         lock.lock()
         let wasCancelled = isClosed || activeReadCancelled || readGeneration != gen
-        if readGeneration == gen { activeTask = nil }
+        if readGeneration == gen {
+            activeTask = nil
+            activeWaiter = nil
+        }
         lock.unlock()
 
         if wasCancelled || waitResult == .timedOut {
@@ -105,21 +128,25 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
         }
 
         lock.lock()
-        cursor = start + Int64(copyCount)
+        let stillValid = !isClosed && !activeReadCancelled && readGeneration == gen
+        if stillValid {
+            cursor = start + Int64(copyCount)
+        }
         lock.unlock()
-        return Int32(copyCount)
+        return stillValid ? Int32(copyCount) : -1
     }
 
     func seek(offset: Int64, whence: Int32) -> Int64 {
-        if whence == Self.avSeekSize {
+        if (whence & Self.avSeekSize) != 0 {
             return totalSize
         }
+        let baseWhence = whence & ~Self.avSeekForce
 
         lock.lock()
         defer { lock.unlock() }
 
         let target: Int64
-        switch whence {
+        switch baseWhence {
         case SEEK_SET:
             target = offset
         case SEEK_CUR:
@@ -130,6 +157,7 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
             return -1
         }
         guard target >= 0 else { return -1 }
+        readGeneration += 1
         cursor = min(target, totalSize)
         return cursor
     }
@@ -139,9 +167,12 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
         readGeneration += 1
         activeReadCancelled = true
         let task = activeTask
+        let waiter = activeWaiter
         activeTask = nil
+        activeWaiter = nil
         lock.unlock()
         task?.cancel()
+        waiter?.signalOnce()
     }
 
     func close() {
@@ -153,9 +184,12 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
         readGeneration += 1
         activeReadCancelled = true
         let task = activeTask
+        let waiter = activeWaiter
         activeTask = nil
+        activeWaiter = nil
         lock.unlock()
         task?.cancel()
+        waiter?.signalOnce()
     }
 
     func makeIndependentReader() -> IOReader? {

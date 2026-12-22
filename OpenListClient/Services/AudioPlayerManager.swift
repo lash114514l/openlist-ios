@@ -33,6 +33,7 @@ final class AudioPlayerManager: ObservableObject {
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var remoteCommandsConfigured: Bool = false
@@ -57,12 +58,36 @@ final class AudioPlayerManager: ObservableObject {
         startCurrentTrack()
     }
 
+    @MainActor
+    func suspendForExternalPlayback() {
+        cryptResolveTask?.cancel()
+        cryptResolveTask = nil
+        trackGeneration += 1
+        player?.pause()
+        isPlaying = false
+        setRemoteCommandsEnabled(false)
+    }
+
     func resume() {
-        guard let player else { return }
+        guard let player else {
+            if currentTrack != nil {
+                configureRemoteCommandsIfNeeded()
+                setRemoteCommandsEnabled(true)
+                startCurrentTrack()
+            }
+            return
+        }
         errorMessage = nil
+        configureRemoteCommandsIfNeeded()
+        setRemoteCommandsEnabled(true)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
         try? session.setActive(true)
+        let current = CMTimeGetSeconds(player.currentTime())
+        if duration > 0 && current.isFinite && current >= duration - 0.5 {
+            currentTime = 0
+            player.seek(to: .zero)
+        }
         player.play()
         isPlaying = true
         updateNowPlaying()
@@ -112,6 +137,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func stop() {
+        trackGeneration += 1
         cleanupPlayer()
         queue = []
         currentIndex = 0
@@ -160,6 +186,20 @@ final class AudioPlayerManager: ObservableObject {
                 @unknown default:
                     break
                 }
+            }
+        }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            guard let info = notification.userInfo,
+                  let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
+                  reason == .oldDeviceUnavailable else { return }
+            Task { @MainActor [weak self] in
+                self?.pause()
             }
         }
 
@@ -212,8 +252,14 @@ final class AudioPlayerManager: ObservableObject {
 
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if observedItem.status == .failed {
+                guard let self, self.player?.currentItem === observedItem else { return }
+                if observedItem.status == .readyToPlay {
+                    let dur = CMTimeGetSeconds(observedItem.duration)
+                    if dur.isFinite, dur > 0 {
+                        self.duration = dur
+                    }
+                    self.updateNowPlaying()
+                } else if observedItem.status == .failed {
                     self.isPlaying = false
                     self.errorMessage = observedItem.error?.localizedDescription ?? "音频加载失败"
                     AppLogger.shared.error("Audio", "Item failed title=\(track.title) err=\(self.errorMessage ?? "unknown")")
@@ -246,7 +292,11 @@ final class AudioPlayerManager: ObservableObject {
                 let t = CMTimeGetSeconds(p.currentTime())
                 if t.isFinite { self.currentTime = max(0, t) }
                 if let dur = p.currentItem.map({ CMTimeGetSeconds($0.duration) }), dur.isFinite, dur > 0 {
+                    let durationChanged = abs(dur - self.duration) > 0.5
                     self.duration = dur
+                    if durationChanged {
+                        self.updateNowPlaying()
+                    }
                 }
             }
         }
@@ -263,6 +313,7 @@ final class AudioPlayerManager: ObservableObject {
                 } else {
                     self.isPlaying = false
                     self.currentTime = 0
+                    self.player?.seek(to: .zero)
                     self.updateNowPlaying()
                 }
             }
@@ -292,6 +343,10 @@ final class AudioPlayerManager: ObservableObject {
             NotificationCenter.default.removeObserver(interruptionObserver)
         }
         interruptionObserver = nil
+        if let routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
+        }
+        routeChangeObserver = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }

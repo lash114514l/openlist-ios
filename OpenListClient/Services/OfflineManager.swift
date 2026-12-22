@@ -96,13 +96,29 @@ private final class AtomicCancelFlag: @unchecked Sendable {
 private final class BackgroundTaskGuard: @unchecked Sendable {
     private let lock = NSLock()
     private var identifier: UIBackgroundTaskIdentifier = .invalid
+    private var expired = false
 
     func start(name: String, onExpire: (() -> Void)? = nil) {
         let id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
             onExpire?()
-            self?.end()
+            guard let self else { return }
+            self.lock.lock()
+            self.expired = true
+            let toEnd = self.identifier
+            self.identifier = .invalid
+            self.lock.unlock()
+            if toEnd != .invalid {
+                Self.endOnMain(toEnd)
+            }
         }
         lock.lock()
+        if expired {
+            lock.unlock()
+            if id != .invalid {
+                Self.endOnMain(id)
+            }
+            return
+        }
         identifier = id
         lock.unlock()
     }
@@ -113,6 +129,10 @@ private final class BackgroundTaskGuard: @unchecked Sendable {
         identifier = .invalid
         lock.unlock()
         guard id != .invalid else { return }
+        Self.endOnMain(id)
+    }
+
+    private static func endOnMain(_ id: UIBackgroundTaskIdentifier) {
         if Thread.isMainThread {
             UIApplication.shared.endBackgroundTask(id)
         } else {
@@ -151,6 +171,12 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     private var pausedDownloads: [String: PausedDownloadRecord] = [:] // recordID -> paused state
     private var taskObjects: [String: URLSessionDownloadTask] = [:]   // recordID -> task
     private var cryptLinkTasks: [String: Task<Void, Never>] = [:]     // recordID -> link fetch task
+    private struct PendingAutoResume {
+        let task: Task<Void, Never>
+        let meta: PendingDownloadMeta
+        let resumeData: Data
+    }
+    private var autoResumeTasks: [String: PendingAutoResume] = [:]    // recordID -> delayed auto-resume
     private let indexLock = NSLock()
     private var localPathIndex: [String: URL] = [:]
     private var activeDecryptFlags: [String: AtomicCancelFlag] = [:]  // recordID -> cancel flag
@@ -158,6 +184,9 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     private var userCancelledDecryptIDs: Set<String> = []
     private var userPausedDecryptIDs: Set<String> = []
     private var speedSamples: [String: (bytes: Int64, date: Date)] = [:]
+    private let bgWorkLock = NSLock()
+    private var pendingBackgroundCompletions: Int = 0
+    private var backgroundEventsFinished: Bool = false
     private var backgroundCompletionHandler: (() -> Void)?
 
     private static var allowsCellularDownload: Bool {
@@ -224,7 +253,43 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             return
         }
         AppLogger.shared.info("Offline", "Background session events arrived")
+        backgroundEventsFinished = false
         backgroundCompletionHandler = completionHandler
+    }
+
+    nonisolated private func enterBackgroundWork() {
+        bgWorkLock.lock()
+        pendingBackgroundCompletions += 1
+        bgWorkLock.unlock()
+    }
+
+    private func leaveBackgroundWork() {
+        bgWorkLock.lock()
+        pendingBackgroundCompletions = max(0, pendingBackgroundCompletions - 1)
+        let remaining = pendingBackgroundCompletions
+        bgWorkLock.unlock()
+        if remaining == 0 {
+            finishBackgroundEventsIfReady()
+        }
+    }
+
+    private func finishBackgroundEventsIfReady() {
+        bgWorkLock.lock()
+        let remaining = pendingBackgroundCompletions
+        bgWorkLock.unlock()
+        guard backgroundEventsFinished,
+              remaining == 0,
+              let handler = backgroundCompletionHandler else {
+            return
+        }
+        backgroundCompletionHandler = nil
+        backgroundEventsFinished = false
+        // Wait for any queued index/metadata JSON writes on ioQueue to flush before notifying iOS.
+        ioQueue.async {
+            DispatchQueue.main.async {
+                handler()
+            }
+        }
     }
 
     private func rebuildLocalPathIndex() {
@@ -399,7 +464,39 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     func pauseDownload(id: String) {
+        pauseDownloadInternal(id: id, persist: true)
+    }
+
+    private func pauseDownloadInternal(id: String, persist: Bool) {
         if let idx = activeDownloads.firstIndex(where: { $0.id == id }), activeDownloads[idx].isPaused {
+            return
+        }
+        // Pause during delayed auto-resume backoff: cancel backoff timer and preserve resumeData.
+        if let pendingAuto = autoResumeTasks.removeValue(forKey: id) {
+            pendingAuto.task.cancel()
+            let meta = pendingAuto.meta
+            let written = activeDownloads.first(where: { $0.id == id })?.bytesWritten ?? 0
+            let total = max(activeDownloads.first(where: { $0.id == id })?.totalBytes ?? 0, meta.expectedSize)
+            if let idx = activeDownloads.firstIndex(where: { $0.id == id }) {
+                activeDownloads[idx].isPaused = true
+                activeDownloads[idx].errorMessage = "已暂停"
+            }
+            let fname = "\(meta.jobID).resume"
+            let dest = resumeDirectory.appendingPathComponent(fname)
+            let dataToWrite = pendingAuto.resumeData
+            pausedDownloads[id] = PausedDownloadRecord(
+                meta: meta,
+                bytesWritten: written,
+                totalBytes: total,
+                resumeFileName: dataToWrite.isEmpty ? nil : fname,
+                isLocalDecrypt: false
+            )
+            if !dataToWrite.isEmpty {
+                ioQueue.async {
+                    try? dataToWrite.write(to: dest, options: .atomic)
+                }
+            }
+            if persist { savePausedDownloads() }
             return
         }
         // Pause during local Crypt decryption: keep .enc temp file intact so resume is instant.
@@ -431,7 +528,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 resumeFileName: nil,
                 isLocalDecrypt: true
             )
-            savePausedDownloads()
+            if persist { savePausedDownloads() }
             if let idx = activeDownloads.firstIndex(where: { $0.id == id }) {
                 activeDownloads[idx].isPaused = true
                 activeDownloads[idx].errorMessage = "已暂停（待继续解密）"
@@ -454,7 +551,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             activeDownloads.removeAll { $0.id == id }
             return
         }
-        savePendingDownloads()
+        if persist { savePendingDownloads() }
         progressThrottle.clear(taskID: task.taskIdentifier)
 
         let written = activeDownloads.first(where: { $0.id == id })?.bytesWritten ?? task.countOfBytesReceived
@@ -476,21 +573,30 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             resumeFileName: nil,
             isLocalDecrypt: false
         )
-        savePausedDownloads()
+        if persist { savePausedDownloads() }
 
+        let resumeDir = self.resumeDirectory
         task.cancel(byProducingResumeData: { [weak self] resumeData in
+            var savedName: String? = nil
+            var savedURL: URL? = nil
+            if let resumeData, !resumeData.isEmpty {
+                let fname = "\(meta.jobID).resume"
+                let dest = resumeDir.appendingPathComponent(fname)
+                do {
+                    try resumeData.write(to: dest, options: .atomic)
+                    savedName = fname
+                    savedURL = dest
+                } catch {
+                    AppLogger.shared.warn("Offline", "Failed saving resume data: \(error.localizedDescription)")
+                }
+            }
             Task { @MainActor [weak self] in
-                guard let self, self.pausedDownloads[id]?.meta.jobID == meta.jobID else { return }
-                var savedName: String? = nil
-                if let resumeData, !resumeData.isEmpty {
-                    let fname = "\(meta.jobID).resume"
-                    let dest = self.resumeDirectory.appendingPathComponent(fname)
-                    do {
-                        try resumeData.write(to: dest, options: .atomic)
-                        savedName = fname
-                    } catch {
-                        AppLogger.shared.warn("Offline", "Failed saving resume data: \(error.localizedDescription)")
+                guard let self else { return }
+                guard self.pausedDownloads[id]?.meta.jobID == meta.jobID else {
+                    if let savedURL {
+                        self.ioQueue.async { try? FileManager.default.removeItem(at: savedURL) }
                     }
+                    return
                 }
                 self.pausedDownloads[id] = PausedDownloadRecord(
                     meta: meta,
@@ -506,8 +612,12 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     func resumeDownload(id: String) {
+        resumeDownloadInternal(id: id, persist: true)
+    }
+
+    private func resumeDownloadInternal(id: String, persist: Bool) {
         guard let record = pausedDownloads.removeValue(forKey: id) else { return }
-        savePausedDownloads()
+        if persist { savePausedDownloads() }
 
         if let idx = activeDownloads.firstIndex(where: { $0.id == id }) {
             activeDownloads[idx].isPaused = false
@@ -530,7 +640,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         if let fname = record.resumeFileName {
             let resumeURL = resumeDirectory.appendingPathComponent(fname)
             if let data = try? Data(contentsOf: resumeURL), !data.isEmpty {
-                try? fileManager.removeItem(at: resumeURL)
+                ioQueue.async { try? FileManager.default.removeItem(at: resumeURL) }
                 let newJobID = UUID().uuidString
                 let meta = PendingDownloadMeta(
                     jobID: newJobID,
@@ -550,7 +660,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 let task = urlSession.downloadTask(withResumeData: data)
                 task.taskDescription = newJobID
                 pendingDownloads[newJobID] = meta
-                savePendingDownloads()
+                if persist { savePendingDownloads() }
                 taskObjects[meta.id] = task
                 task.resume()
                 AppLogger.shared.info("Offline", "Resumed download from resumeData name=\(meta.name)")
@@ -622,15 +732,24 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
 
     func pauseAll() {
         let ids = activeDownloads.filter { !$0.isPaused }.map(\.id)
-        for id in ids { pauseDownload(id: id) }
+        guard !ids.isEmpty else { return }
+        for id in ids { pauseDownloadInternal(id: id, persist: false) }
+        savePendingDownloads()
+        savePausedDownloads()
     }
 
     func resumeAll() {
         let ids = activeDownloads.filter(\.isPaused).map(\.id)
-        for id in ids { resumeDownload(id: id) }
+        guard !ids.isEmpty else { return }
+        for id in ids { resumeDownloadInternal(id: id, persist: false) }
+        savePausedDownloads()
+        savePendingDownloads()
     }
 
     func cancelDownload(id: String) {
+        if let pendingAuto = autoResumeTasks.removeValue(forKey: id) {
+            pendingAuto.task.cancel()
+        }
         if let paused = pausedDownloads.removeValue(forKey: id) {
             savePausedDownloads()
             if let fname = paused.resumeFileName {
@@ -682,6 +801,8 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     func clearAll() {
+        for pendingAuto in autoResumeTasks.values { pendingAuto.task.cancel() }
+        autoResumeTasks.removeAll()
         for lt in cryptLinkTasks.values { lt.cancel() }
         cryptLinkTasks.removeAll()
         for (id, flag) in activeDecryptFlags {
@@ -791,11 +912,42 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                         ))
                     }
                 }
-                // Wait briefly for delegate callbacks before pruning stale entries? No — only prune
-                // entries whose task is neither active nor in pendingDecrypts once URLSession has no task.
-                let staleJobs = self.pendingDownloads.keys.filter { !liveJobs.contains($0) }
-                if !staleJobs.isEmpty {
-                    AppLogger.shared.info("Offline", "Reconciling \(staleJobs.count) completed/stale pending download entries")
+                let candidateStaleJobs = self.pendingDownloads.keys.filter { !liveJobs.contains($0) }
+                if !candidateStaleJobs.isEmpty {
+                    AppLogger.shared.info("Offline", "Reconciling \(candidateStaleJobs.count) completed/stale pending download entries")
+                    // Allow a brief grace window for in-flight background completion delegate callbacks before pruning.
+                    let candidates = Set(candidateStaleJobs)
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        guard let self else { return }
+                        self.urlSession.getAllTasks { [weak self] freshTasks in
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                let currentLive = Set(freshTasks.compactMap { ($0 as? URLSessionDownloadTask)?.taskDescription })
+                                var pruned = 0
+                                for jobID in candidates {
+                                    guard !currentLive.contains(jobID),
+                                          let meta = self.pendingDownloads[jobID],
+                                          self.pendingDecrypts[jobID] == nil else { continue }
+                                    self.pendingDownloads.removeValue(forKey: jobID)
+                                    pruned += 1
+                                    if self.taskObjects[meta.id]?.taskDescription == jobID {
+                                        self.taskObjects.removeValue(forKey: meta.id)
+                                    }
+                                    if self.pausedDownloads[meta.id] == nil
+                                        && self.activeDecryptFlags[meta.id] == nil
+                                        && self.cryptLinkTasks[meta.id] == nil
+                                        && self.autoResumeTasks[meta.id] == nil {
+                                        self.activeDownloads.removeAll { $0.id == meta.id }
+                                    }
+                                }
+                                if pruned > 0 {
+                                    self.savePendingDownloads()
+                                    AppLogger.shared.info("Offline", "Pruned \(pruned) stale pending download entries")
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -978,17 +1130,29 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                         }
                     }
                 )
-                let moved = await MainActor.run { [weak self] () -> Bool in
-                    guard let self, self.activeDecryptTokens[meta.id] == attemptToken else { return false }
+                let stillActive = await MainActor.run { [weak self] () -> Bool in
+                    guard let self else { return false }
+                    return self.activeDecryptTokens[meta.id] == attemptToken
+                }
+                guard stillActive else { return }
+
+                let moveError: Error? = {
                     let fm = FileManager.default
                     do {
                         try? fm.removeItem(at: dest)
                         try fm.moveItem(at: tempDest, to: dest)
+                        return nil
                     } catch {
-                        self.lastErrorMessage = "「\(meta.name)」保存解密文件失败：\(error.localizedDescription)"
+                        return error
+                    }
+                }()
+
+                let committed = await MainActor.run { [weak self] () -> Bool in
+                    guard let self, self.activeDecryptTokens[meta.id] == attemptToken else { return false }
+                    if let moveError {
+                        self.lastErrorMessage = "「\(meta.name)」保存解密文件失败：\(moveError.localizedDescription)"
                         return false
                     }
-                    try? fm.removeItem(at: encURL)
                     self.activeDecryptFlags.removeValue(forKey: meta.id)
                     self.activeDecryptTokens.removeValue(forKey: meta.id)
                     self.userCancelledDecryptIDs.remove(meta.id)
@@ -1016,12 +1180,14 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     return true
                 }
-                if !moved {
-                    try? FileManager.default.removeItem(at: tempDest)
+                if committed {
+                    try? FileManager.default.removeItem(at: encURL)
+                } else if moveError == nil {
+                    // Superseded after moving to dest; leave encURL intact for newer attempt.
                 }
             } catch is CancellationError {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
+                let shouldDeleteEnc = await MainActor.run { [weak self] () -> Bool in
+                    guard let self else { return false }
                     if self.activeDecryptTokens[meta.id] == attemptToken {
                         self.activeDecryptFlags.removeValue(forKey: meta.id)
                         self.activeDecryptTokens.removeValue(forKey: meta.id)
@@ -1029,23 +1195,28 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     if self.userCancelledDecryptIDs.remove(meta.id) != nil {
                         self.pendingDecrypts.removeValue(forKey: meta.jobID)
                         self.savePendingDecrypts()
-                        try? FileManager.default.removeItem(at: encURL)
+                        return true
                     } else if self.userPausedDecryptIDs.remove(meta.id) != nil {
                         AppLogger.shared.info("Offline", "Crypt decrypt paused by user name=\(meta.name)")
                     } else {
                         // Background time expired — preserve .enc so next foreground finishes immediately.
                         AppLogger.shared.info("Offline", "Crypt decrypt paused (background expired), will resume on foreground name=\(meta.name)")
                     }
+                    return false
+                }
+                if shouldDeleteEnc {
+                    try? FileManager.default.removeItem(at: encURL)
                 }
             } catch {
                 let nsErr = error as NSError
                 let isRecoverable = (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileWriteOutOfSpaceError)
                     || (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOSPC))
-                await MainActor.run { [weak self] in
-                    guard let self, self.activeDecryptTokens[meta.id] == attemptToken else { return }
+                let shouldDeleteEnc = await MainActor.run { [weak self] () -> Bool in
+                    guard let self, self.activeDecryptTokens[meta.id] == attemptToken else { return false }
                     self.activeDecryptFlags.removeValue(forKey: meta.id)
                     self.activeDecryptTokens.removeValue(forKey: meta.id)
                     self.userCancelledDecryptIDs.remove(meta.id)
+                    var deleteEnc = false
                     if isRecoverable {
                         // Preserve .enc and record paused state so the user can retry after freeing space.
                         let written = self.activeDownloads.first(where: { $0.id == meta.id })?.bytesWritten ?? 0
@@ -1078,13 +1249,17 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                             self.activeDownloads[idx].failedMessage = "磁盘空间不足，释放空间后可重试"
                         }
                     } else {
-                        try? FileManager.default.removeItem(at: encURL)
+                        deleteEnc = true
                         self.pendingDecrypts.removeValue(forKey: meta.jobID)
                         self.savePendingDecrypts()
                         self.activeDownloads.removeAll { $0.id == meta.id }
                     }
                     self.lastErrorMessage = "「\(meta.name)」本地解密失败：\(error.localizedDescription)"
                     AppLogger.shared.error("Offline", "Crypt decrypt error name=\(meta.name): \(error.localizedDescription)")
+                    return deleteEnc
+                }
+                if shouldDeleteEnc {
+                    try? FileManager.default.removeItem(at: encURL)
                 }
             }
         }
@@ -1230,8 +1405,11 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
 
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let status = http.statusCode
+            enterBackgroundWork()
             Task { @MainActor [weak self] in
-                guard let self, let meta = self.pendingDownloads.removeValue(forKey: jobID) else { return }
+                guard let self else { return }
+                defer { self.leaveBackgroundWork() }
+                guard let meta = self.pendingDownloads.removeValue(forKey: jobID) else { return }
                 self.savePendingDownloads()
                 self.taskObjects.removeValue(forKey: meta.id)
                 if (status == 401 || status == 403), meta.cryptProfileID != nil, !meta.cryptRetriedAuth {
@@ -1253,8 +1431,11 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             do {
                 try FileManager.default.copyItem(at: location, to: tmpCopy)
             } catch {
+                enterBackgroundWork()
                 Task { @MainActor [weak self] in
-                    guard let self, let meta = self.pendingDownloads.removeValue(forKey: jobID) else { return }
+                    guard let self else { return }
+                    defer { self.leaveBackgroundWork() }
+                    guard let meta = self.pendingDownloads.removeValue(forKey: jobID) else { return }
                     self.savePendingDownloads()
                     self.taskObjects.removeValue(forKey: meta.id)
                     self.activeDownloads.removeAll { $0.id == meta.id }
@@ -1264,44 +1445,75 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             }
         }
 
+        enterBackgroundWork()
         Task { @MainActor [weak self] in
-            guard let self, let meta = self.pendingDownloads.removeValue(forKey: jobID) else {
+            guard let self else {
                 try? FileManager.default.removeItem(at: tmpCopy)
                 return
             }
-            self.savePendingDownloads()
-            self.taskObjects.removeValue(forKey: meta.id)
+            defer { self.leaveBackgroundWork() }
 
-            // If this was a direct Crypt encrypted download, move to .enc_tmp and decrypt locally!
+            let meta: PendingDownloadMeta
+            if let pending = self.pendingDownloads.removeValue(forKey: jobID) {
+                self.savePendingDownloads()
+                meta = pending
+            } else if let pausedEntry = self.pausedDownloads.first(where: { $0.value.meta.jobID == jobID }) {
+                // Download finished just as the user tapped Pause: preserve the completed file.
+                let pausedRec = pausedEntry.value
+                self.pausedDownloads.removeValue(forKey: pausedEntry.key)
+                self.savePausedDownloads()
+                if let fname = pausedRec.resumeFileName {
+                    let resumeURL = self.resumeDirectory.appendingPathComponent(fname)
+                    self.ioQueue.async { try? FileManager.default.removeItem(at: resumeURL) }
+                }
+                meta = pausedRec.meta
+            } else {
+                self.ioQueue.async { try? FileManager.default.removeItem(at: tmpCopy) }
+                return
+            }
+            self.taskObjects.removeValue(forKey: meta.id)
+            if let pendingAuto = self.autoResumeTasks.removeValue(forKey: meta.id) {
+                pendingAuto.task.cancel()
+            }
+
+            // If this was a direct Crypt encrypted download, move to .enc_tmp off MainActor and decrypt locally!
             if let profileID = meta.cryptProfileID {
                 let encName = "\(meta.jobID).enc"
                 let encDest = self.encTempDirectory.appendingPathComponent(encName)
-                do {
-                    try? FileManager.default.removeItem(at: encDest)
-                    try FileManager.default.moveItem(at: tmpCopy, to: encDest)
-                    let decryptMeta = PendingDecryptMeta(
-                        jobID: meta.jobID,
-                        id: meta.id,
-                        serverID: meta.serverID,
-                        serverName: meta.serverName,
-                        path: meta.path,
-                        name: meta.name,
-                        fileExtension: meta.fileExtension,
-                        isVideo: meta.isVideo,
-                        isImage: meta.isImage,
-                        encryptedFileName: encName,
-                        cryptProfileID: profileID
-                    )
-                    self.pendingDecrypts[meta.jobID] = decryptMeta
-                    self.savePendingDecrypts()
-                    AppLogger.shared.info("Offline", "Crypt BG download done, starting local decrypt name=\(meta.name)")
-                    self.startDecrypt(meta: decryptMeta)
-                } catch {
-                    try? FileManager.default.removeItem(at: tmpCopy)
+                let encMoveError = await Task.detached(priority: .utility) { () -> Error? in
+                    let fm = FileManager.default
+                    do {
+                        try? fm.removeItem(at: encDest)
+                        try fm.moveItem(at: tmpCopy, to: encDest)
+                        return nil
+                    } catch {
+                        try? fm.removeItem(at: tmpCopy)
+                        return error
+                    }
+                }.value
+                if let encMoveError {
                     self.activeDownloads.removeAll { $0.id == meta.id }
-                    self.lastErrorMessage = "「\(meta.name)」暂存加密文件失败：\(error.localizedDescription)"
-                    AppLogger.shared.error("Offline", "Move enc temp failed name=\(meta.name): \(error.localizedDescription)")
+                    self.lastErrorMessage = "「\(meta.name)」暂存加密文件失败：\(encMoveError.localizedDescription)"
+                    AppLogger.shared.error("Offline", "Move enc temp failed name=\(meta.name): \(encMoveError.localizedDescription)")
+                    return
                 }
+                let decryptMeta = PendingDecryptMeta(
+                    jobID: meta.jobID,
+                    id: meta.id,
+                    serverID: meta.serverID,
+                    serverName: meta.serverName,
+                    path: meta.path,
+                    name: meta.name,
+                    fileExtension: meta.fileExtension,
+                    isVideo: meta.isVideo,
+                    isImage: meta.isImage,
+                    encryptedFileName: encName,
+                    cryptProfileID: profileID
+                )
+                self.pendingDecrypts[meta.jobID] = decryptMeta
+                self.savePendingDecrypts()
+                AppLogger.shared.info("Offline", "Crypt BG download done, starting local decrypt name=\(meta.name)")
+                self.startDecrypt(meta: decryptMeta)
                 return
             }
 
@@ -1360,12 +1572,15 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         let isCancelled = nsErr.code == NSURLErrorCancelled
         let resumeData = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
 
+        enterBackgroundWork()
         Task { @MainActor [weak self] in
-            guard let self, let meta = self.pendingDownloads.removeValue(forKey: jobID) else { return }
+            guard let self else { return }
+            defer { self.leaveBackgroundWork() }
+            guard let meta = self.pendingDownloads.removeValue(forKey: jobID) else { return }
             self.savePendingDownloads()
             self.taskObjects.removeValue(forKey: meta.id)
 
-            if !isCancelled, let resumeData, meta.resumeAttempt < 2 {
+            if !isCancelled, let resumeData, !resumeData.isEmpty, meta.resumeAttempt < 2 {
                 let retryJobID = UUID().uuidString
                 let retryMeta = PendingDownloadMeta(
                     jobID: retryJobID,
@@ -1382,13 +1597,41 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     cryptRetriedAuth: meta.cryptRetriedAuth,
                     resumeAttempt: meta.resumeAttempt + 1
                 )
-                let resumed = self.urlSession.downloadTask(withResumeData: resumeData)
-                resumed.taskDescription = retryJobID
-                self.pendingDownloads[retryJobID] = retryMeta
-                self.savePendingDownloads()
-                self.taskObjects[meta.id] = resumed
-                resumed.resume()
-                AppLogger.shared.warn("Offline", "Transient error, auto-resuming (\(retryMeta.resumeAttempt)/2) name=\(meta.name): \(error.localizedDescription)")
+                if UIApplication.shared.applicationState == .background {
+                    let resumed = self.urlSession.downloadTask(withResumeData: resumeData)
+                    resumed.taskDescription = retryJobID
+                    self.pendingDownloads[retryJobID] = retryMeta
+                    self.savePendingDownloads()
+                    self.taskObjects[meta.id] = resumed
+                    resumed.resume()
+                    AppLogger.shared.warn("Offline", "Transient error in BG, auto-resuming (\(retryMeta.resumeAttempt)/2) name=\(meta.name): \(error.localizedDescription)")
+                    return
+                }
+                if let idx = self.activeDownloads.firstIndex(where: { $0.id == meta.id }) {
+                    self.activeDownloads[idx].speedBytesPerSecond = 0
+                    self.activeDownloads[idx].errorMessage = "网络波动，正在自动重试..."
+                }
+                let backoffNs = UInt64(meta.resumeAttempt + 1) * 1_500_000_000
+                let retryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: backoffNs)
+                    guard let self, !Task.isCancelled else { return }
+                    guard self.autoResumeTasks.removeValue(forKey: meta.id) != nil,
+                          self.pausedDownloads[meta.id] == nil,
+                          self.activeDownloads.contains(where: { $0.id == meta.id && !$0.isPaused }) else {
+                        return
+                    }
+                    if let idx = self.activeDownloads.firstIndex(where: { $0.id == meta.id }) {
+                        self.activeDownloads[idx].errorMessage = nil
+                    }
+                    let resumed = self.urlSession.downloadTask(withResumeData: resumeData)
+                    resumed.taskDescription = retryJobID
+                    self.pendingDownloads[retryJobID] = retryMeta
+                    self.savePendingDownloads()
+                    self.taskObjects[meta.id] = resumed
+                    resumed.resume()
+                    AppLogger.shared.warn("Offline", "Transient error, auto-resuming (\(retryMeta.resumeAttempt)/2) name=\(meta.name): \(error.localizedDescription)")
+                }
+                self.autoResumeTasks[meta.id] = PendingAutoResume(task: retryTask, meta: retryMeta, resumeData: resumeData)
                 return
             }
 
@@ -1396,14 +1639,30 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             if isCancelled {
                 self.activeDownloads.removeAll { $0.id == meta.id }
             } else {
-                // Keep failed task visible & resumable/retryable in place instead of silently dropping it.
+                // Keep failed task visible & resumable/retryable in place, persisting resumeData if available.
+                var savedResumeName: String? = nil
+                if let resumeData, !resumeData.isEmpty {
+                    let fname = "\(meta.jobID).resume"
+                    let dest = self.resumeDirectory.appendingPathComponent(fname)
+                    let ok = await Task.detached(priority: .utility) { () -> Bool in
+                        do {
+                            try resumeData.write(to: dest, options: .atomic)
+                            return true
+                        } catch {
+                            return false
+                        }
+                    }.value
+                    if ok {
+                        savedResumeName = fname
+                    }
+                }
                 let written = self.activeDownloads.first(where: { $0.id == meta.id })?.bytesWritten ?? 0
                 let total = max(self.activeDownloads.first(where: { $0.id == meta.id })?.totalBytes ?? 0, meta.expectedSize)
                 self.pausedDownloads[meta.id] = PausedDownloadRecord(
                     meta: meta,
                     bytesWritten: written,
                     totalBytes: total,
-                    resumeFileName: nil,
+                    resumeFileName: savedResumeName,
                     isLocalDecrypt: false
                 )
                 self.savePausedDownloads()
@@ -1414,7 +1673,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     self.activeDownloads[idx].errorMessage = nil
                 }
                 self.lastErrorMessage = "「\(meta.name)」下载失败：\(error.localizedDescription)"
-                AppLogger.shared.error("Offline", "BG download error name=\(meta.name): \(error.localizedDescription)")
+                AppLogger.shared.error("Offline", "BG download error name=\(meta.name) hasResume=\(savedResumeName != nil): \(error.localizedDescription)")
             }
         }
     }
@@ -1423,9 +1682,8 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         Task { @MainActor [weak self] in
             guard let self else { return }
             AppLogger.shared.info("Offline", "Background URLSession finished delivering events")
-            let handler = self.backgroundCompletionHandler
-            self.backgroundCompletionHandler = nil
-            handler?()
+            self.backgroundEventsFinished = true
+            self.finishBackgroundEventsIfReady()
         }
     }
 }

@@ -363,6 +363,7 @@ struct MediaLibraryItem: Decodable, Identifiable, Hashable {
     let isFolder: Bool
     let folderPath: String
     let episodesRaw: String
+    let parsedEpisodes: [MediaEpisodeInfo]
 
     enum CodingKeys: String, CodingKey {
         case id, description, cover, rating, genre, plot
@@ -393,7 +394,13 @@ struct MediaLibraryItem: Decodable, Identifiable, Hashable {
         videoType = try c.decodeIfPresent(String.self, forKey: .videoType) ?? ""
         isFolder = try c.decodeIfPresent(Bool.self, forKey: .isFolder) ?? false
         folderPath = try c.decodeIfPresent(String.self, forKey: .folderPath) ?? "/"
-        episodesRaw = try c.decodeIfPresent(String.self, forKey: .episodesRaw) ?? ""
+        let rawEpisodes = try c.decodeIfPresent(String.self, forKey: .episodesRaw) ?? ""
+        episodesRaw = rawEpisodes
+        if !rawEpisodes.isEmpty, let data = rawEpisodes.data(using: .utf8) {
+            parsedEpisodes = (try? JSONDecoder().decode([MediaEpisodeInfo].self, from: data)) ?? []
+        } else {
+            parsedEpisodes = []
+        }
     }
 
     var displayTitle: String {
@@ -406,11 +413,6 @@ struct MediaLibraryItem: Decodable, Identifiable, Hashable {
 
     var fullPath: String {
         PathUtils.join(directory: folderPath, name: fileName)
-    }
-
-    var parsedEpisodes: [MediaEpisodeInfo] {
-        guard !episodesRaw.isEmpty, let data = episodesRaw.data(using: .utf8) else { return [] }
-        return (try? JSONDecoder().decode([MediaEpisodeInfo].self, from: data)) ?? []
     }
 }
 

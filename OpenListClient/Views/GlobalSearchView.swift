@@ -2,6 +2,7 @@ import SwiftUI
 
 struct GlobalSearchView: View {
     @EnvironmentObject private var appState: AppState
+    @ObservedObject private var offlineManager = OfflineManager.shared
     @Environment(\.dismiss) private var dismiss
 
     let server: ServerConfig
@@ -10,6 +11,7 @@ struct GlobalSearchView: View {
 
     @State private var keyword: String = ""
     @State private var scopeFilter: BrowserFilter = .all
+    @State private var lastExecutedAPIScope: Int?
     @State private var searchCurrentSubtreeOnly: Bool = false
     @State private var results: [SearchResultNode] = []
     @State private var cachedFilteredResults: [SearchResultNode] = []
@@ -30,6 +32,18 @@ struct GlobalSearchView: View {
 
     private var filteredResults: [SearchResultNode] { cachedFilteredResults }
 
+    private var canToggleSubtree: Bool {
+        PathUtils.normalizePath(startParent) != PathUtils.normalizePath(server.rootPath)
+    }
+
+    private func apiScope(for filter: BrowserFilter) -> Int {
+        switch filter {
+        case .folder: return 1
+        case .video, .image, .audio, .document, .archive: return 2
+        case .all: return 0
+        }
+    }
+
     private func recomputeFilteredResults() {
         cachedFilteredResults = results.filter { node in
             let obj = node.toObject()
@@ -43,6 +57,21 @@ struct GlobalSearchView: View {
             case .folder: return obj.isFolder
             }
         }
+    }
+
+    private func resetSearchState() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        searchGeneration += 1
+        keyword = ""
+        results = []
+        cachedFilteredResults = []
+        lastExecutedAPIScope = nil
+        totalCount = 0
+        currentPage = 1
+        errorMessage = nil
+        hasSearched = false
+        isSearching = false
     }
 
     private var canLoadMore: Bool {
@@ -152,6 +181,13 @@ struct GlobalSearchView: View {
                 placement: showCloseButton ? .navigationBarDrawer(displayMode: .always) : .automatic,
                 prompt: "输入文件名关键词"
             )
+            .onChange(of: server.id) { _, _ in
+                resetSearchState()
+            }
+            .onDisappear {
+                debounceTask?.cancel()
+                debounceTask = nil
+            }
             .onChange(of: keyword) { _, newValue in
                 debounceTask?.cancel()
                 let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -159,6 +195,7 @@ struct GlobalSearchView: View {
                     searchGeneration += 1
                     results = []
                     cachedFilteredResults = []
+                    lastExecutedAPIScope = nil
                     totalCount = 0
                     errorMessage = nil
                     hasSearched = false
@@ -172,7 +209,6 @@ struct GlobalSearchView: View {
                 }
             }
             .onChange(of: scopeFilter) { _, _ in recomputeFilteredResults() }
-            .onChange(of: results.count) { _, _ in recomputeFilteredResults() }
             .onSubmit(of: .search) {
                 debounceTask?.cancel()
                 Task { await runSearch(reset: true) }
@@ -232,6 +268,14 @@ struct GlobalSearchView: View {
     }
 
     private func downloadSearchResultOffline(node: SearchResultNode, object: OpenListObject) async {
+        if offlineManager.isDownloaded(serverID: server.id, path: node.fullPath) {
+            toastMessage = "该文件已离线缓存。"
+            return
+        }
+        if offlineManager.isDownloading(serverID: server.id, path: node.fullPath) {
+            toastMessage = "该文件已在下载队列中。"
+            return
+        }
         if let ctx = appState.cryptContext(for: server, path: node.fullPath) {
             OfflineManager.shared.enqueueCryptDirect(
                 server: server,
@@ -266,8 +310,12 @@ struct GlobalSearchView: View {
                         ForEach(BrowserFilter.allCases) { f in
                             let selected = scopeFilter == f
                             Button {
+                                let newScope = apiScope(for: f)
+                                let previousScope = lastExecutedAPIScope ?? apiScope(for: scopeFilter)
                                 scopeFilter = f
-                                if hasSearched && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                recomputeFilteredResults()
+                                let needsServerRefetch = (newScope != previousScope)
+                                if hasSearched && needsServerRefetch && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     Task { await runSearch(reset: true) }
                                 }
                             } label: {
@@ -281,25 +329,27 @@ struct GlobalSearchView: View {
                             .buttonStyle(.plain)
                         }
 
-                        Divider().frame(height: 18)
+                        if canToggleSubtree {
+                            Divider().frame(height: 18)
 
-                        Button {
-                            searchCurrentSubtreeOnly.toggle()
-                            if hasSearched && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Task { await runSearch(reset: true) }
+                            Button {
+                                searchCurrentSubtreeOnly.toggle()
+                                if hasSearched && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Task { await runSearch(reset: true) }
+                                }
+                            } label: {
+                                Label(
+                                    searchCurrentSubtreeOnly ? "仅当前目录树" : "整个站点",
+                                    systemImage: searchCurrentSubtreeOnly ? "folder.fill" : "globe"
+                                )
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(.primary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .adaptiveGlassCapsule(interactive: true)
                             }
-                        } label: {
-                            Label(
-                                searchCurrentSubtreeOnly ? "仅当前目录树" : "整个站点",
-                                systemImage: searchCurrentSubtreeOnly ? "folder.fill" : "globe"
-                            )
-                            .font(.caption.weight(.medium))
-                            .foregroundColor(.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .adaptiveGlassCapsule(interactive: true)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
@@ -319,29 +369,19 @@ struct GlobalSearchView: View {
                 rowContent(node: node, object: obj)
             }
         } else {
+            let alreadyOffline = offlineManager.isDownloaded(serverID: server.id, path: fullPath)
+            let isQueued = offlineManager.isDownloading(serverID: server.id, path: fullPath)
             Button {
                 if obj.isVideo {
-                    videoPresentation = VideoPresentation(server: server, playlist: [obj], startIndex: 0, directoryPath: node.parent)
+                    if appState.preferredPlayer == .system {
+                        videoPresentation = VideoPresentation(server: server, playlist: [obj], startIndex: 0, directoryPath: node.parent)
+                    } else {
+                        Task { await openVideoInExternalPlayer(node: node, object: obj, app: appState.preferredPlayer) }
+                    }
                 } else if obj.isImage {
                     galleryPresentation = GalleryPresentation(server: server, items: [obj], startIndex: 0, directoryPath: node.parent)
                 } else if obj.isAudio {
-                    Task {
-                        if let url = await resolveURL(for: node), let base = server.baseURL {
-                            let tok = PathUtils.isSameOrigin(url, base) ? appState.token(for: server) : nil
-                            let cryptCtx = appState.cryptContext(for: server, path: fullPath)
-                            AudioPlayerManager.shared.play(queue: [
-                                AudioTrackItem(
-                                    serverID: server.id,
-                                    serverName: server.displayName,
-                                    path: fullPath,
-                                    title: obj.name,
-                                    url: url,
-                                    sameOriginToken: tok,
-                                    cryptContext: cryptCtx
-                                )
-                            ], startIndex: 0)
-                        }
-                    }
+                    Task { await playAudioResult(node: node, object: obj) }
                 } else {
                     genericPreviewPresentation = GenericFilePreviewPresentation(
                         server: server,
@@ -365,8 +405,12 @@ struct GlobalSearchView: View {
                 Button {
                     Task { await downloadSearchResultOffline(node: node, object: obj) }
                 } label: {
-                    Label("下载离线缓存", systemImage: "arrow.down.circle")
+                    Label(
+                        alreadyOffline ? "已离线缓存" : (isQueued ? "正在下载中..." : "下载离线缓存"),
+                        systemImage: alreadyOffline ? "checkmark.circle.fill" : "arrow.down.circle"
+                    )
                 }
+                .disabled(alreadyOffline || isQueued)
                 Button {
                     Task { await copySearchResultLink(node: node, object: obj) }
                 } label: {
@@ -374,6 +418,51 @@ struct GlobalSearchView: View {
                 }
             }
         }
+    }
+
+    private func openVideoInExternalPlayer(node: SearchResultNode, object: OpenListObject, app: ExternalPlayerApp) async {
+        guard let url = await resolveURL(for: node) else {
+            toastMessage = "无法获取该视频的直链地址。"
+            return
+        }
+        appState.recordHistory(server: server, path: node.fullPath, object: object)
+        if !ExternalPlayerLauncher.open(app, streamURL: url) {
+            toastMessage = "未安装 \(app.displayName)，或无法调起外部播放器。"
+        }
+    }
+
+    private func playAudioResult(node: SearchResultNode, object: OpenListObject) async {
+        let fullPath = node.fullPath
+        if let local = OfflineManager.shared.localURL(serverID: server.id, path: fullPath) {
+            AudioPlayerManager.shared.play(queue: [
+                AudioTrackItem(
+                    serverID: server.id,
+                    serverName: server.displayName,
+                    path: fullPath,
+                    title: object.name,
+                    url: local,
+                    sameOriginToken: nil
+                )
+            ], startIndex: 0)
+            return
+        }
+        guard let base = server.baseURL, let url = await resolveURL(for: node) else {
+            toastMessage = "无法解析音频播放地址。"
+            return
+        }
+        let tok = PathUtils.isSameOrigin(url, base) ? appState.token(for: server) : nil
+        let cryptCtx = appState.cryptContext(for: server, path: fullPath)
+        AudioPlayerManager.shared.play(queue: [
+            AudioTrackItem(
+                serverID: server.id,
+                serverName: server.displayName,
+                path: fullPath,
+                title: object.name,
+                url: url,
+                sameOriginToken: tok,
+                cryptContext: cryptCtx
+            )
+        ], startIndex: 0)
     }
 
     private func rowContent(node: SearchResultNode, object: OpenListObject) -> some View {
@@ -430,6 +519,7 @@ struct GlobalSearchView: View {
         if reset {
             currentPage = 1
             results = []
+            cachedFilteredResults = []
             totalCount = 0
             errorMessage = nil
         }
@@ -442,40 +532,42 @@ struct GlobalSearchView: View {
             }
         }
 
-        let parentPath = searchCurrentSubtreeOnly ? startParent : PathUtils.normalizePath(server.rootPath)
+        let parentPath = (canToggleSubtree && searchCurrentSubtreeOnly) ? startParent : PathUtils.normalizePath(server.rootPath)
         let folderPassword = appState.folderPassword(serverID: server.id, path: parentPath)
-        let apiScope: Int = {
-            switch scopeFilter {
-            case .folder: return 1
-            case .video, .image, .audio, .document, .archive: return 2
-            case .all: return 0
-            }
-        }()
+        let currentScope = apiScope(for: scopeFilter)
 
         do {
             let page = try await api.search(
                 parent: parentPath,
                 keywords: trimmed,
-                scope: apiScope,
+                scope: currentScope,
                 page: targetPage,
                 perPage: pageSize,
                 password: folderPassword
             )
             guard gen == searchGeneration else { return }
             currentPage = targetPage
+            lastExecutedAPIScope = currentScope
             if reset {
                 results = page.content
             } else {
                 results.append(contentsOf: page.content)
             }
             totalCount = page.total
+            recomputeFilteredResults()
         } catch {
             guard gen == searchGeneration else { return }
             let desc = error.localizedDescription
+            let formatted: String
             if desc.lowercased().contains("index") || desc.contains("500") {
-                errorMessage = "\(desc)\n\n提示：请确认 OpenList 后台「设置 → 索引」已启用并完成索引构建。"
+                formatted = "\(desc)\n\n提示：请确认 OpenList 后台「设置 → 索引」已启用并完成索引构建。"
             } else {
-                errorMessage = desc
+                formatted = desc
+            }
+            if results.isEmpty {
+                errorMessage = formatted
+            } else {
+                toastMessage = "加载更多失败：\(desc)"
             }
         }
     }

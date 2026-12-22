@@ -38,7 +38,6 @@ struct AmbientGlassBackground: View {
                 endRadius: 440
             )
         }
-        .drawingGroup(opaque: true)
         .ignoresSafeArea()
     }
 }
@@ -78,7 +77,7 @@ extension View {
                     ZStack {
                         Capsule().fill(clear ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.regularMaterial))
                         if let tint {
-                            Capsule().fill(tint.opacity(0.24))
+                            Capsule().fill(tint.opacity(0.88))
                         }
                     }
                 )

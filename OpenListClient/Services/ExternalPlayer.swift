@@ -32,6 +32,7 @@ enum ExternalPlayerLauncher {
         return true
     }
 
+    @MainActor
     static func installedApps() -> [ExternalPlayerApp] {
         ExternalPlayerApp.allCases.filter { app in
             guard app != .system else { return false }

@@ -8,10 +8,13 @@ import Photos
 private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDownloadDelegate {
     @Published var isDownloading: Bool = false
     @Published var progress: Double = 0
+    @Published var hasKnownTotalBytes: Bool = true
+    @Published var downloadedBytes: Int64 = 0
     @Published var statusText: String?
 
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
+    private var cryptTask: Task<Void, Never>?
     private var completion: ((Result<Void, Error>) -> Void)?
     private let progressThrottle = ProgressThrottle(minInterval: 0.12)
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -27,6 +30,8 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         self.completion = completion
         isDownloading = true
         progress = 0
+        hasKnownTotalBytes = true
+        downloadedBytes = 0
         statusText = "正在下载视频..."
 
         let cfg = URLSessionConfiguration.default
@@ -39,31 +44,151 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         let t = s.downloadTask(with: req)
         t.taskDescription = fileExtension.isEmpty ? "mp4" : fileExtension
         task = t
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "OpenListSaveVideo") { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.endBackgroundTask()
+        beginBackgroundTask()
+        t.resume()
+    }
+
+    func startCrypt(
+        cryptContext: CryptDirectContext,
+        virtualPath: String,
+        filename: String,
+        fileExtension: String,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        cancel()
+        self.completion = completion
+        isDownloading = true
+        progress = 0
+        hasKnownTotalBytes = true
+        downloadedBytes = 0
+        statusText = "正在解密下载视频..."
+        beginBackgroundTask()
+
+        let ext = fileExtension.isEmpty ? "mp4" : fileExtension
+        let dst = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openlist_save_\(UUID().uuidString).\(ext)")
+        let throttle = progressThrottle
+
+        cryptTask = Task { [weak self] in
+            do {
+                _ = try await CryptLocalProxyServer.shared.downloadDecryptedToFile(
+                    server: cryptContext.server,
+                    adminToken: cryptContext.adminToken,
+                    virtualPath: virtualPath,
+                    filename: filename,
+                    destinationURL: dst,
+                    profile: cryptContext.profile,
+                    password: cryptContext.password,
+                    salt: cryptContext.salt,
+                    onProgress: { [weak self] written, total in
+                        let hasTotal = total > 0
+                        let force = hasTotal && written >= total
+                        guard throttle.shouldEmit(taskID: -1, force: force) else { return }
+                        let ratio = hasTotal ? Double(written) / Double(total) : 0
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isDownloading else { return }
+                            self.downloadedBytes = written
+                            self.hasKnownTotalBytes = hasTotal
+                            if hasTotal {
+                                self.progress = min(1.0, max(0.0, ratio))
+                            }
+                        }
+                    }
+                )
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: dst)
+                    return
+                }
+                guard let self, self.isDownloading else {
+                    try? FileManager.default.removeItem(at: dst)
+                    return
+                }
+                self.saveTempVideoToPhotos(dst, validateActive: { [weak self] in
+                    self?.isDownloading == true
+                })
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: dst)
+            } catch {
+                try? FileManager.default.removeItem(at: dst)
+                guard let self, self.isDownloading else { return }
+                self.finish(.failure(error))
             }
         }
-        t.resume()
     }
 
     func cancel() {
         task?.cancel()
         task = nil
+        cryptTask?.cancel()
+        cryptTask = nil
         progressThrottle.clearAll()
         session?.invalidateAndCancel()
         session = nil
         isDownloading = false
         progress = 0
+        hasKnownTotalBytes = true
+        downloadedBytes = 0
         statusText = nil
         completion = nil
         endBackgroundTask()
+    }
+
+    private func beginBackgroundTask() {
+        endBackgroundTask()
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "OpenListSaveVideo") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundTask()
+            }
+        }
     }
 
     private func endBackgroundTask() {
         guard backgroundTaskID != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTaskID)
         backgroundTaskID = .invalid
+    }
+
+    private func saveTempVideoToPhotos(_ dst: URL, validateActive: @escaping @MainActor () -> Bool) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                try? FileManager.default.removeItem(at: dst)
+                let err = NSError(
+                    domain: "OpenListClient",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "没有相册写入权限，请在系统设置中开启。"]
+                )
+                Task { @MainActor [weak self] in
+                    guard let self, validateActive() else { return }
+                    self.finish(.failure(err))
+                }
+                return
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self, validateActive() else {
+                    try? FileManager.default.removeItem(at: dst)
+                    return
+                }
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dst)
+                }) { success, error in
+                    try? FileManager.default.removeItem(at: dst)
+                    Task { @MainActor [weak self] in
+                        guard let self, validateActive() else { return }
+                        if success {
+                            self.finish(.success(()))
+                        } else {
+                            let err = error ?? NSError(
+                                domain: "OpenListClient",
+                                code: 2,
+                                userInfo: [NSLocalizedDescriptionKey: "该视频封装格式可能不被系统相册支持。"]
+                            )
+                            self.finish(.failure(err))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     nonisolated func urlSession(
@@ -73,13 +198,17 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        guard totalBytesExpectedToWrite > 0 else { return }
-        let force = totalBytesWritten >= totalBytesExpectedToWrite
+        let hasTotal = totalBytesExpectedToWrite > 0
+        let force = hasTotal && totalBytesWritten >= totalBytesExpectedToWrite
         guard progressThrottle.shouldEmit(taskID: downloadTask.taskIdentifier, force: force) else { return }
-        let ratio = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        let ratio = hasTotal ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) : 0
         Task { @MainActor [weak self] in
             guard let self, self.task === downloadTask else { return }
-            self.progress = min(1.0, max(0.0, ratio))
+            self.downloadedBytes = totalBytesWritten
+            self.hasKnownTotalBytes = hasTotal
+            if hasTotal {
+                self.progress = min(1.0, max(0.0, ratio))
+            }
         }
     }
 
@@ -120,47 +249,9 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
                 try? FileManager.default.removeItem(at: dst)
                 return
             }
-
-            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-                guard status == .authorized || status == .limited else {
-                    try? FileManager.default.removeItem(at: dst)
-                    let err = NSError(
-                        domain: "OpenListClient",
-                        code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: "没有相册写入权限，请在系统设置中开启。"]
-                    )
-                    Task { @MainActor [weak self] in
-                        guard let self, self.task === downloadTask else { return }
-                        self.finish(.failure(err))
-                    }
-                    return
-                }
-
-                Task { @MainActor [weak self] in
-                    guard let self, self.task === downloadTask else {
-                        try? FileManager.default.removeItem(at: dst)
-                        return
-                    }
-                    PHPhotoLibrary.shared().performChanges({
-                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dst)
-                    }) { success, error in
-                        try? FileManager.default.removeItem(at: dst)
-                        Task { @MainActor [weak self] in
-                            guard let self, self.task === downloadTask else { return }
-                            if success {
-                                self.finish(.success(()))
-                            } else {
-                                let err = error ?? NSError(
-                                    domain: "OpenListClient",
-                                    code: 2,
-                                    userInfo: [NSLocalizedDescriptionKey: "该视频封装格式可能不被系统相册支持。"]
-                                )
-                                self.finish(.failure(err))
-                            }
-                        }
-                    }
-                }
-            }
+            self.saveTempVideoToPhotos(dst, validateActive: { [weak self] in
+                self?.task === downloadTask
+            })
         }
     }
 
@@ -179,6 +270,7 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
     private func finish(_ result: Result<Void, Error>) {
         let cb = completion
         task = nil
+        cryptTask = nil
         session?.finishTasksAndInvalidate()
         session = nil
         isDownloading = false
@@ -209,7 +301,13 @@ private final class VideoPlayerController: ObservableObject {
     @Published var subtitleFiles: [OpenListObject] = []
     @Published var selectedSubtitle: OpenListObject?
     @Published var activeSubtitleText: String?
-    @Published var subtitleOffsetSeconds: Double = 0
+    @Published var subtitleOffsetSeconds: Double = 0 {
+        didSet {
+            if oldValue != subtitleOffsetSeconds {
+                updateSubtitleText()
+            }
+        }
+    }
     @Published var isPlaying: Bool = false
     @Published var currentTimeSeconds: Double = 0
     @Published var durationSeconds: Double = 0
@@ -221,6 +319,8 @@ private final class VideoPlayerController: ObservableObject {
     private var storyboardTask: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
     private var loadGeneration: Int = 0
+    private var subtitleGeneration: Int = 0
+    private var pendingResumeSeconds: Double?
     private var activeCryptSessionID: String?
 
     var onVideoEnded: (() -> Void)?
@@ -244,6 +344,7 @@ private final class VideoPlayerController: ObservableObject {
 
     func load(server: ServerConfig, directoryPath: String, object: OpenListObject, forceRestart: Bool = false) async {
         loadGeneration += 1
+        subtitleGeneration += 1
         let gen = loadGeneration
         teardownPlayerOnly(saveProgress: true)
 
@@ -268,6 +369,7 @@ private final class VideoPlayerController: ObservableObject {
         activeSubtitleText = nil
         subtitleCues = []
         subtitleOffsetSeconds = 0
+        pendingResumeSeconds = nil
         resumedFromSeconds = nil
         storyboardFrames = []
         isLoadingStoryboard = false
@@ -420,7 +522,6 @@ private final class VideoPlayerController: ObservableObject {
                 return
             }
 
-            let savedPos = player.map { CMTimeGetSeconds($0.currentTime()) } ?? 0
             teardownPlayerOnly(saveProgress: false)
             isUsingTranscode = true
             transcodeProfile = resp.profile
@@ -430,7 +531,7 @@ private final class VideoPlayerController: ObservableObject {
                 server: server,
                 itemPath: currentPath,
                 object: object,
-                forceRestart: savedPos < 5,
+                forceRestart: false,
                 isTranscode: true
             )
         } catch OpenListAPIError.httpStatus(404, _) {
@@ -447,6 +548,8 @@ private final class VideoPlayerController: ObservableObject {
     }
 
     func selectSubtitle(_ subtitle: OpenListObject?) async {
+        subtitleGeneration += 1
+        let subGen = subtitleGeneration
         guard let subtitle else {
             selectedSubtitle = nil
             subtitleCues = []
@@ -466,13 +569,13 @@ private final class VideoPlayerController: ObservableObject {
            !info.rawURL.isEmpty {
             subURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
         }
-        guard gen == loadGeneration, !Task.isCancelled else { return }
+        guard gen == loadGeneration, subGen == subtitleGeneration, !Task.isCancelled else { return }
         if subURL == nil {
             subURL = PathUtils.directDownloadURL(base: baseURL, path: subPath, sign: subtitle.sign.isEmpty ? nil : subtitle.sign)
         }
         guard let url = subURL else { return }
         guard let data = try? await api.downloadData(from: url) else { return }
-        guard gen == loadGeneration, !Task.isCancelled else { return }
+        guard gen == loadGeneration, subGen == subtitleGeneration, !Task.isCancelled else { return }
         let cues = SubtitleParser.parse(data: data)
         if !cues.isEmpty {
             selectedSubtitle = subtitle
@@ -482,8 +585,10 @@ private final class VideoPlayerController: ObservableObject {
     }
 
     func restartFromBeginning() {
+        pendingResumeSeconds = nil
         resumedFromSeconds = nil
         seekTo(0)
+        player?.defaultRate = playbackRate
         player?.play()
         if playbackRate != 1.0 {
             player?.rate = playbackRate
@@ -497,6 +602,7 @@ private final class VideoPlayerController: ObservableObject {
             player.pause()
             isPlaying = false
         } else {
+            player.defaultRate = playbackRate
             player.play()
             if playbackRate != 1.0 {
                 player.rate = playbackRate
@@ -507,6 +613,7 @@ private final class VideoPlayerController: ObservableObject {
 
     func seekTo(_ seconds: Double) {
         guard let player else { return }
+        pendingResumeSeconds = nil
         let clamped = max(0, durationSeconds > 0 ? min(durationSeconds, seconds) : seconds)
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         currentTimeSeconds = clamped
@@ -523,6 +630,7 @@ private final class VideoPlayerController: ObservableObject {
 
     func setPlaybackRate(_ rate: Float) {
         playbackRate = rate
+        player?.defaultRate = rate
         if isPlaying {
             player?.rate = rate
         }
@@ -530,7 +638,11 @@ private final class VideoPlayerController: ObservableObject {
 
     func teardown(saveProgress: Bool) {
         loadGeneration += 1
+        subtitleGeneration += 1
         teardownPlayerOnly(saveProgress: saveProgress)
+        if AudioPlayerManager.shared.currentTrack == nil {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func startPlayback(
@@ -541,7 +653,7 @@ private final class VideoPlayerController: ObservableObject {
         forceRestart: Bool,
         isTranscode: Bool
     ) {
-        AudioPlayerManager.shared.pause()
+        AudioPlayerManager.shared.suspendForExternalPlayback()
         configureAudioSession()
 
         let token = appState?.token(for: server)
@@ -553,18 +665,16 @@ private final class VideoPlayerController: ObservableObject {
         let item = AVPlayerItem(asset: asset)
         let newPlayer = AVPlayer(playerItem: item)
         newPlayer.automaticallyWaitsToMinimizeStalling = true
+        newPlayer.defaultRate = playbackRate
 
         if !forceRestart,
            appState?.autoResumePlayback == true,
            let saved = appState?.playbackProgress(serverID: server.id, path: itemPath),
            saved.shouldOfferResume {
-            let resumeTime = CMTime(seconds: saved.positionSeconds, preferredTimescale: 600)
+            pendingResumeSeconds = saved.positionSeconds
             resumedFromSeconds = saved.positionSeconds
-            newPlayer.seek(
-                to: resumeTime,
-                toleranceBefore: CMTime(seconds: 2, preferredTimescale: 600),
-                toleranceAfter: CMTime(seconds: 2, preferredTimescale: 600)
-            ) { _ in }
+        } else {
+            pendingResumeSeconds = nil
         }
 
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
@@ -574,9 +684,31 @@ private final class VideoPlayerController: ObservableObject {
                 case .readyToPlay:
                     self.isLoading = false
                     self.errorMessage = nil
+                    if let resumeSec = self.pendingResumeSeconds {
+                        let dur = CMTimeGetSeconds(observedItem.duration)
+                        let clampedResume: Double
+                        if dur.isFinite && dur > 5 {
+                            clampedResume = min(max(0, resumeSec), max(0, dur - 2))
+                        } else {
+                            clampedResume = max(0, resumeSec)
+                        }
+                        let resumeTime = CMTime(seconds: clampedResume, preferredTimescale: 600)
+                        self.player?.seek(
+                            to: resumeTime,
+                            toleranceBefore: CMTime(seconds: 2, preferredTimescale: 600),
+                            toleranceAfter: CMTime(seconds: 2, preferredTimescale: 600)
+                        ) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.player?.currentItem === observedItem else { return }
+                                self.pendingResumeSeconds = nil
+                                self.updateSubtitleText()
+                            }
+                        }
+                    }
                     AppLogger.shared.info("Video", "Item readyToPlay path=\(self.currentPath)")
                 case .failed:
                     self.isLoading = false
+                    self.pendingResumeSeconds = nil
                     let nsErr = observedItem.error as NSError?
                     if let events = observedItem.errorLog()?.events, !events.isEmpty {
                         let summary = events.suffix(3).map { ev in
@@ -649,6 +781,7 @@ private final class VideoPlayerController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.pendingResumeSeconds = nil
                 self?.persistProgressIfNeeded(force: true)
                 self?.onVideoEnded?()
             }
@@ -699,6 +832,7 @@ private final class VideoPlayerController: ObservableObject {
             isLoadingStoryboard = true
             let token = appState?.token(for: server)
             let ext = object.fileExtension
+            let gen = loadGeneration
             storyboardTask = Task { [weak self] in
                 let frames = await ThumbnailLoader.shared.extractStoryboardFrames(
                     url: url,
@@ -709,8 +843,9 @@ private final class VideoPlayerController: ObservableObject {
                 )
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    self?.storyboardFrames = frames
-                    self?.isLoadingStoryboard = false
+                    guard let self, gen == self.loadGeneration else { return }
+                    self.storyboardFrames = frames
+                    self.isLoadingStoryboard = false
                 }
             }
         }
@@ -724,6 +859,7 @@ private final class VideoPlayerController: ObservableObject {
         if saveProgress {
             persistProgressIfNeeded(force: true)
         }
+        pendingResumeSeconds = nil
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()
@@ -755,7 +891,7 @@ private final class VideoPlayerController: ObservableObject {
             if activeSubtitleText != nil { activeSubtitleText = nil }
             return
         }
-        let t = CMTimeGetSeconds(player.currentTime()) + subtitleOffsetSeconds
+        let t = CMTimeGetSeconds(player.currentTime()) - subtitleOffsetSeconds
         let next = SubtitleParser.activeCue(in: subtitleCues, at: t)
         if next != activeSubtitleText {
             activeSubtitleText = next
@@ -763,7 +899,8 @@ private final class VideoPlayerController: ObservableObject {
     }
 
     private func persistProgressIfNeeded(force: Bool) {
-        guard let player,
+        guard pendingResumeSeconds == nil,
+              let player,
               let server = currentServer,
               let object = currentObject,
               let appState else { return }
@@ -800,6 +937,7 @@ struct VideoPlayerView: View {
 
     @State private var overrideUseAether: Bool?
     @State private var activeIndex: Int
+    @State private var isFullscreen: Bool = false
 
     init(server: ServerConfig, directoryPath: String, playlist: [OpenListObject], startIndex: Int) {
         self.server = server
@@ -809,11 +947,15 @@ struct VideoPlayerView: View {
         _activeIndex = State(initialValue: max(0, min(startIndex, max(0, playlist.count - 1))))
     }
 
-    private var useAether: Bool {
+    private func shouldUseAether(for index: Int) -> Bool {
         if let overrideUseAether { return overrideUseAether }
-        let idx = max(0, min(activeIndex, max(0, playlist.count - 1)))
+        let idx = max(0, min(index, max(0, playlist.count - 1)))
         let ext = playlist.indices.contains(idx) ? playlist[idx].fileExtension : ""
         return appState.builtInPlayerEngine.shouldUseAether(forExtension: ext)
+    }
+
+    private var useAether: Bool {
+        shouldUseAether(for: activeIndex)
     }
 
     var body: some View {
@@ -824,7 +966,12 @@ struct VideoPlayerView: View {
                     directoryPath: directoryPath,
                     playlist: playlist,
                     startIndex: activeIndex,
-                    onIndexChange: { activeIndex = $0 },
+                    isFullscreen: $isFullscreen,
+                    onIndexChange: { nextIndex in
+                        let willStay = shouldUseAether(for: nextIndex)
+                        activeIndex = nextIndex
+                        return willStay
+                    },
                     onSwitchToAVPlayer: {
                         overrideUseAether = false
                     }
@@ -835,12 +982,23 @@ struct VideoPlayerView: View {
                     directoryPath: directoryPath,
                     playlist: playlist,
                     startIndex: activeIndex,
-                    onIndexChange: { activeIndex = $0 },
+                    isFullscreen: $isFullscreen,
+                    onIndexChange: { nextIndex in
+                        let willStay = !shouldUseAether(for: nextIndex)
+                        activeIndex = nextIndex
+                        return willStay
+                    },
                     onSwitchToAether: {
                         overrideUseAether = true
                     }
                 )
             }
+        }
+        .onAppear {
+            OrientationHelper.unlockAll()
+        }
+        .onDisappear {
+            OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
         }
     }
 }
@@ -853,7 +1011,8 @@ private struct AVVideoPlayerView: View {
     let directoryPath: String
     let playlist: [OpenListObject]
     let startIndex: Int
-    var onIndexChange: ((Int) -> Void)? = nil
+    @Binding var isFullscreen: Bool
+    var onIndexChange: ((Int) -> Bool)? = nil
     var onSwitchToAether: (() -> Void)? = nil
 
     @StateObject private var controller = VideoPlayerController()
@@ -866,7 +1025,6 @@ private struct AVVideoPlayerView: View {
     @State private var showShareSheet: Bool = false
     @State private var toastMessage: String?
     @State private var videoGravity: VideoGravityMode = .fit
-    @State private var isFullscreen: Bool = false
     @State private var useSystemPlayer: Bool = false
     @State private var pipController: AVPictureInPictureController?
 
@@ -875,13 +1033,15 @@ private struct AVVideoPlayerView: View {
         directoryPath: String,
         playlist: [OpenListObject],
         startIndex: Int,
-        onIndexChange: ((Int) -> Void)? = nil,
+        isFullscreen: Binding<Bool>,
+        onIndexChange: ((Int) -> Bool)? = nil,
         onSwitchToAether: (() -> Void)? = nil
     ) {
         self.server = server
         self.directoryPath = directoryPath
         self.playlist = playlist
         self.startIndex = startIndex
+        self._isFullscreen = isFullscreen
         self.onIndexChange = onIndexChange
         self.onSwitchToAether = onSwitchToAether
         _currentIndex = State(initialValue: max(0, min(startIndex, max(0, playlist.count - 1))))
@@ -900,6 +1060,15 @@ private struct AVVideoPlayerView: View {
     private var isFav: Bool {
         guard let obj = currentObject else { return false }
         return appState.isFavorite(serverID: server.id, path: currentPath, isFolder: obj.isFolder)
+    }
+
+    private var externalShareableURL: URL? {
+        guard let url = controller.remoteShareURL ?? controller.streamURL else { return nil }
+        if url.isFileURL { return nil }
+        if let host = url.host?.lowercased(), host == "127.0.0.1" || host == "localhost" || host == "::1" {
+            return nil
+        }
+        return url
     }
 
     var body: some View {
@@ -1072,14 +1241,10 @@ private struct AVVideoPlayerView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             AppLogger.shared.info("Video", "VideoPlayerView appear dir=\(directoryPath) count=\(playlist.count) startIndex=\(startIndex) name=\(currentObject?.name ?? "nil")")
-            OrientationHelper.unlockAll()
             controller.configure(appState: appState)
             controller.onVideoEnded = {
                 if appState.autoPlayNext, currentIndex < playlist.count - 1 {
-                    currentIndex += 1
-                    onIndexChange?(currentIndex)
-                    activeLoadTask?.cancel()
-                    activeLoadTask = Task { await loadCurrentVideo() }
+                    switchEpisode(to: currentIndex + 1, saveCurrentProgress: false)
                 }
             }
             activeLoadTask?.cancel()
@@ -1089,7 +1254,7 @@ private struct AVVideoPlayerView: View {
             activeLoadTask?.cancel()
             activeTranscodeTask?.cancel()
             resumePillTask?.cancel()
-            OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
+            cleanupPiP()
             downloader.cancel()
             controller.teardown(saveProgress: true)
         }
@@ -1121,7 +1286,7 @@ private struct AVVideoPlayerView: View {
                 activeLoadTask?.cancel()
                 activeTranscodeTask?.cancel()
                 resumePillTask?.cancel()
-                OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
+                cleanupPiP()
                 downloader.cancel()
                 controller.teardown(saveProgress: true)
                 dismiss()
@@ -1203,6 +1368,7 @@ private struct AVVideoPlayerView: View {
                         Button {
                             activeLoadTask?.cancel()
                             activeTranscodeTask?.cancel()
+                            cleanupPiP()
                             controller.teardown(saveProgress: true)
                             onSwitchToAether()
                         } label: {
@@ -1280,12 +1446,23 @@ private struct AVVideoPlayerView: View {
                     Text(downloader.statusText ?? "正在下载...")
                         .font(.caption.weight(.semibold))
                     Spacer()
-                    Text("\(Int(downloader.progress * 100))%")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(.secondary)
+                    if downloader.hasKnownTotalBytes {
+                        Text("\(Int(downloader.progress * 100))%")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text(Formatters.byteCount(downloader.downloadedBytes))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
                 }
-                ProgressView(value: downloader.progress)
-                    .tint(.accentColor)
+                if downloader.hasKnownTotalBytes {
+                    ProgressView(value: downloader.progress)
+                        .tint(.accentColor)
+                } else {
+                    ProgressView()
+                        .tint(.accentColor)
+                }
             }
             Button("取消") {
                 downloader.cancel()
@@ -1420,10 +1597,7 @@ private struct AVVideoPlayerView: View {
         AdaptiveGlassContainer(spacing: 12) {
             HStack(spacing: 12) {
                 Button {
-                    currentIndex = max(0, currentIndex - 1)
-                    onIndexChange?(currentIndex)
-                    activeLoadTask?.cancel()
-                    activeLoadTask = Task { await loadCurrentVideo() }
+                    switchEpisode(to: max(0, currentIndex - 1))
                 } label: {
                     Label("上一个", systemImage: "backward.fill")
                         .font(.subheadline.weight(.medium))
@@ -1434,10 +1608,7 @@ private struct AVVideoPlayerView: View {
                 .disabled(currentIndex <= 0)
 
                 Button {
-                    currentIndex = min(playlist.count - 1, currentIndex + 1)
-                    onIndexChange?(currentIndex)
-                    activeLoadTask?.cancel()
-                    activeLoadTask = Task { await loadCurrentVideo() }
+                    switchEpisode(to: min(playlist.count - 1, currentIndex + 1))
                 } label: {
                     Label("下一个", systemImage: "forward.fill")
                         .font(.subheadline.weight(.medium))
@@ -1463,11 +1634,7 @@ private struct AVVideoPlayerView: View {
                     HStack(spacing: 8) {
                         ForEach(ExternalPlayerApp.allCases.filter { $0 != .system }) { playerApp in
                             Button {
-                                guard let url = controller.remoteShareURL ?? controller.streamURL else {
-                                    showToast("直链尚未就绪")
-                                    return
-                                }
-                                _ = ExternalPlayerLauncher.open(playerApp, streamURL: url)
+                                openInExternalPlayer(playerApp)
                             } label: {
                                 Label(playerApp.displayName, systemImage: "play.circle.fill")
                                     .font(.caption.weight(.semibold))
@@ -1542,6 +1709,7 @@ private struct AVVideoPlayerView: View {
                         Button("Aether 引擎") {
                             activeLoadTask?.cancel()
                             activeTranscodeTask?.cancel()
+                            cleanupPiP()
                             controller.teardown(saveProgress: true)
                             onSwitchToAether()
                         }
@@ -1556,14 +1724,14 @@ private struct AVVideoPlayerView: View {
                         .adaptiveGlassButton(prominent: onSwitchToAether == nil)
                         .controlSize(.small)
                     }
-                    if let url = controller.remoteShareURL ?? controller.streamURL {
+                    if externalShareableURL != nil {
                         Button("Infuse") {
-                            _ = ExternalPlayerLauncher.open(.infuse, streamURL: url)
+                            openInExternalPlayer(.infuse)
                         }
                         .adaptiveGlassButton(prominent: false)
                         .controlSize(.small)
                         Button("VLC") {
-                            _ = ExternalPlayerLauncher.open(.vlc, streamURL: url)
+                            openInExternalPlayer(.vlc)
                         }
                         .adaptiveGlassButton(prominent: false)
                         .controlSize(.small)
@@ -1576,14 +1744,71 @@ private struct AVVideoPlayerView: View {
         .background(.black.opacity(0.84))
     }
 
+    private func switchEpisode(to index: Int, saveCurrentProgress: Bool = true) {
+        guard playlist.indices.contains(index), index != currentIndex else { return }
+        activeLoadTask?.cancel()
+        activeTranscodeTask?.cancel()
+        currentIndex = index
+        let stayInEngine = onIndexChange?(index) ?? true
+        if stayInEngine {
+            activeLoadTask = Task { await loadCurrentVideo() }
+        } else {
+            cleanupPiP()
+            controller.teardown(saveProgress: saveCurrentProgress)
+        }
+    }
+
+    private func cleanupPiP() {
+        if pipController?.isPictureInPictureActive == true {
+            pipController?.stopPictureInPicture()
+        }
+        pipController = nil
+    }
+
+    private func openInExternalPlayer(_ playerApp: ExternalPlayerApp) {
+        guard let url = externalShareableURL else {
+            if let raw = controller.remoteShareURL ?? controller.streamURL,
+               raw.isFileURL || raw.host?.lowercased() == "127.0.0.1" || raw.host?.lowercased() == "localhost" || raw.host == "::1" {
+                showToast("本地或加密代理流暂不支持外部播放器")
+            } else {
+                showToast("直链尚未就绪")
+            }
+            return
+        }
+        if !ExternalPlayerLauncher.open(playerApp, streamURL: url) {
+            showToast("未安装 \(playerApp.displayName) 或无法打开")
+        }
+    }
+
     private func loadCurrentVideo() async {
         guard let obj = currentObject else { return }
         await controller.load(server: server, directoryPath: directoryPath, object: obj)
     }
 
     private func saveVideoToPhotos(url: URL) {
-        guard let baseURL = server.baseURL else { return }
         let ext = currentObject?.fileExtension ?? "mp4"
+        if let ctx = appState.cryptContext(for: server, path: currentPath),
+           let obj = currentObject {
+            downloader.startCrypt(
+                cryptContext: ctx,
+                virtualPath: currentPath,
+                filename: obj.name,
+                fileExtension: ext
+            ) { result in
+                switch result {
+                case .success:
+                    showToast("视频已保存到相册")
+                case .failure(let error):
+                    showToast("保存失败：\(error.localizedDescription)")
+                }
+            }
+            return
+        }
+        if url.isFileURL || url.host?.lowercased() == "127.0.0.1" || url.host?.lowercased() == "localhost" || url.host == "::1" {
+            showToast("本地代理流暂不支持直接保存到相册")
+            return
+        }
+        guard let baseURL = server.baseURL else { return }
         downloader.start(
             url: url,
             serverBase: baseURL,

@@ -13,8 +13,8 @@ struct FileDetailFallbackSheet: View {
 
     @State private var showQuickLook: Bool = false
     @State private var showTextPreview: Bool = false
-    @State private var showShare: Bool = false
-    @State private var resolvedURL: URL?
+    @State private var shareItem: ShareSheetItem?
+    @State private var isPreparingShare: Bool = false
     @State private var toastMessage: String?
 
     init(
@@ -31,6 +31,11 @@ struct FileDetailFallbackSheet: View {
         self.localFileURL = localFileURL
     }
 
+    private var isEbook: Bool {
+        let ext = object.fileExtension.lowercased()
+        return ext == "epub" || ext == "mobi"
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -39,7 +44,7 @@ struct FileDetailFallbackSheet: View {
                 ScrollView {
                     VStack(spacing: 18) {
                         VStack(spacing: 12) {
-                            Image(systemName: object.fileExtension == "epub" ? "book.fill" : "doc.fill")
+                            Image(systemName: isEbook ? "book.fill" : "doc.fill")
                                 .font(.system(size: 46))
                                 .foregroundStyle(
                                     LinearGradient(colors: [.accentColor, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -106,28 +111,19 @@ struct FileDetailFallbackSheet: View {
                                 .adaptiveGlassButton(prominent: false)
                             }
 
-                            HStack(spacing: 10) {
-                                Button {
-                                    Task { await copyLink() }
-                                } label: {
-                                    Label("复制直链", systemImage: "doc.on.doc")
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 4)
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 10) {
+                                    copyLinkButton
+                                    shareFileButton
                                 }
-                                .adaptiveGlassButton(prominent: false)
-
-                                Button {
-                                    Task { await openShare() }
-                                } label: {
-                                    Label("分享 / 其他应用", systemImage: "square.and.arrow.up")
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 4)
+                                VStack(spacing: 10) {
+                                    copyLinkButton
+                                    shareFileButton
                                 }
-                                .adaptiveGlassButton(prominent: false)
                             }
                         }
 
-                        if object.fileExtension == "epub" || object.fileExtension == "mobi" {
+                        if isEbook {
                             Text("提示：电子书可点击「分享 / 其他应用」导入 Apple Books 或其他阅读器。")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
@@ -138,6 +134,7 @@ struct FileDetailFallbackSheet: View {
                             Text(toastMessage)
                                 .font(.caption.weight(.medium))
                                 .foregroundColor(.accentColor)
+                                .multilineTextAlignment(.center)
                         }
                     }
                     .padding(18)
@@ -168,12 +165,46 @@ struct FileDetailFallbackSheet: View {
                     localFileURL: localFileURL
                 )
             }
-            .sheet(isPresented: $showShare) {
-                if let url = resolvedURL ?? localFileURL {
-                    ActivityShareSheet(items: [url])
-                }
+            .sheet(item: $shareItem) { item in
+                ActivityShareSheet(items: item.items)
             }
         }
+    }
+
+    private var copyLinkButton: some View {
+        Button {
+            Task { await copyLink() }
+        } label: {
+            Label("复制直链", systemImage: "doc.on.doc")
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+        }
+        .adaptiveGlassButton(prominent: false)
+    }
+
+    private var shareFileButton: some View {
+        Button {
+            Task { await openShare() }
+        } label: {
+            Group {
+                if isPreparingShare {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                        Text("正在准备文件...")
+                            .lineLimit(1)
+                    }
+                } else {
+                    Label("分享 / 其他应用", systemImage: "square.and.arrow.up")
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+        }
+        .adaptiveGlassButton(prominent: false)
+        .disabled(isPreparingShare)
     }
 
     private func resolveURL() async -> URL? {
@@ -227,11 +258,83 @@ struct FileDetailFallbackSheet: View {
     }
 
     private func openShare() async {
-        resolvedURL = await resolveURL()
-        if resolvedURL != nil {
-            showShare = true
-        } else {
-            toastMessage = "无法获取分享链接。"
+        if let localFileURL {
+            if FileManager.default.fileExists(atPath: localFileURL.path) {
+                shareItem = ShareSheetItem(items: [localFileURL])
+            } else {
+                toastMessage = "本地文件已不存在。"
+            }
+            return
+        }
+        if let offlineURL = OfflineManager.shared.localURL(serverID: server.id, path: filePath),
+           FileManager.default.fileExists(atPath: offlineURL.path) {
+            shareItem = ShareSheetItem(items: [offlineURL])
+            return
+        }
+
+        let cacheKey = "share|\(server.id.uuidString)|\(filePath)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
+        if let cached = PreviewFileCache.shared.cachedFileURL(key: cacheKey, originalFilename: object.name),
+           FileManager.default.fileExists(atPath: cached.path) {
+            shareItem = ShareSheetItem(items: [cached])
+            return
+        }
+
+        isPreparingShare = true
+        toastMessage = "正在下载文件用于分享..."
+        defer { isPreparingShare = false }
+
+        do {
+            if let ctx = appState.cryptContext(for: server, path: filePath) {
+                let (loopbackURL, sid) = try await CryptLocalProxyServer.shared.preparePlaybackURL(
+                    server: ctx.server,
+                    adminToken: ctx.adminToken,
+                    virtualPath: filePath,
+                    filename: object.name,
+                    profile: ctx.profile,
+                    password: ctx.password,
+                    salt: ctx.salt
+                )
+                defer { CryptLocalProxyServer.shared.releaseSession(id: sid) }
+                var req = URLRequest(url: loopbackURL)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                let (tempURL, resp) = try await URLSession.shared.download(for: req)
+                defer { try? FileManager.default.removeItem(at: tempURL) }
+                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw NSError(domain: "FileDetailShare", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+                }
+                let storedURL = try PreviewFileCache.shared.storeDownloadedTempFile(tempURL, key: cacheKey, originalFilename: object.name)
+                toastMessage = nil
+                shareItem = ShareSheetItem(items: [storedURL])
+                return
+            }
+
+            guard let remoteURL = await resolveURL() else {
+                toastMessage = "无法获取文件下载地址。"
+                return
+            }
+            if remoteURL.isFileURL {
+                toastMessage = nil
+                shareItem = ShareSheetItem(items: [remoteURL])
+                return
+            }
+            var req = URLRequest(url: remoteURL)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            if let base = server.baseURL,
+               PathUtils.isSameOrigin(remoteURL, base),
+               let token = appState.token(for: server),
+               !token.isEmpty {
+                req.setValue(token, forHTTPHeaderField: "Authorization")
+            }
+            let (tempURL, resp) = try await URLSession.shared.download(for: req)
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw NSError(domain: "FileDetailShare", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+            }
+            let storedURL = try PreviewFileCache.shared.storeDownloadedTempFile(tempURL, key: cacheKey, originalFilename: object.name)
+            toastMessage = nil
+            shareItem = ShareSheetItem(items: [storedURL])
+        } catch {
+            toastMessage = "下载分享文件失败：\(error.localizedDescription)"
         }
     }
 }

@@ -1,16 +1,24 @@
 import Foundation
 
 enum Formatters {
-    static func byteCount(_ bytes: Int64) -> String {
-        guard bytes > 0 else { return "0 B" }
+    private static let formatterLock = NSLock()
+
+    private static let sharedByteCountFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
         formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+        return formatter
+    }()
+
+    static func byteCount(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "0 B" }
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return sharedByteCountFormatter.string(fromByteCount: bytes)
     }
 
     static func duration(_ seconds: Double) -> String {
-        guard seconds.isFinite && seconds >= 0 else { return "00:00" }
+        guard seconds.isFinite && seconds >= 0 && seconds < Double(Int.max) else { return "00:00" }
         let total = Int(seconds.rounded(.down))
         let h = total / 3600
         let m = (total % 3600) / 60
@@ -37,11 +45,15 @@ enum Formatters {
 
     static func date(_ date: Date) -> String {
         guard date > Date.distantPast else { return "—" }
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
         return displayDateFormatter.string(from: date)
     }
 
     static func shortDate(_ date: Date) -> String {
         guard date > Date.distantPast else { return "" }
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
         return shortDateFormatter.string(from: date)
     }
 
@@ -58,6 +70,9 @@ enum Formatters {
     }()
 
     static func parseOpenListDate(_ raw: String) -> Date {
+        guard !raw.isEmpty else { return .distantPast }
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
         if let d = isoWithFractional.date(from: raw) { return d }
         if let d = isoStandard.date(from: raw) { return d }
         // Handle Go timestamps with >3 fractional digits (nanoseconds)

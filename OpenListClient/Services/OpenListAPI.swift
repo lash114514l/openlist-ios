@@ -428,6 +428,9 @@ final class OpenListAPI {
         do {
             (data, response) = try await transferSession.upload(for: request, fromFile: fileURL)
         } catch {
+            if error is CancellationError || Task.isCancelled || (error as NSError).code == NSURLErrorCancelled {
+                throw CancellationError()
+            }
             throw OpenListAPIError.network(error)
         }
         let _: OpenListEnvelope<EmptyData> = try parseEnvelope(data: data, response: response)
@@ -525,6 +528,30 @@ final class OpenListAPI {
         return env.data?.isFavorite ?? false
     }
 
+    /// Chunked, bounded HTTP download using a per-task `URLSessionDataDelegate` on the shared pooled
+    /// `URLSession` so large responses never allocate byte-by-byte or exhaust RAM.
+    static func fetchBoundedData(
+        session: URLSession,
+        request: URLRequest,
+        maxBytes: Int,
+        acceptStatus: @escaping @Sendable (Int) -> Bool = { (200...299).contains($0) }
+    ) async throws -> (data: Data, response: URLResponse, hitLimit: Bool) {
+        let limit = max(1, maxBytes)
+        let delegate = OpenListBoundedDataDelegate(maxBytes: limit, acceptStatus: acceptStatus)
+        let task = session.dataTask(with: request)
+        delegate.bind(task: task)
+        task.delegate = delegate
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(continuation: continuation)
+            }
+        } onCancel: {
+            task.cancel()
+            delegate.cancel()
+        }
+    }
+
     func fetchRangeBytes(from url: URL, maxBytes: Int, attachTokenIfSameOrigin: Bool = true) async throws -> (data: Data, isTruncated: Bool) {
         let limit = max(1, maxBytes)
         var request = URLRequest(url: url)
@@ -533,22 +560,25 @@ final class OpenListAPI {
         if attachTokenIfSameOrigin, let token, PathUtils.isSameOrigin(url, baseURL) {
             request.setValue(token, forHTTPHeaderField: "Authorization")
         }
-        let (bytes, response) = try await session.bytes(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw OpenListAPIError.httpStatus(http.statusCode, "下载失败")
-        }
 
-        // Stream and stop immediately at `limit` so servers ignoring `Range` (returning 200 OK)
-        // cannot exhaust RAM on gigantic files.
-        var buffer = Data()
-        buffer.reserveCapacity(min(limit, 65_536))
-        var hitLimit = false
-        for try await byte in bytes {
-            if buffer.count >= limit {
-                hitLimit = true
-                break
+        let (buffer, response, hitLimit) = try await Self.fetchBoundedData(
+            session: session,
+            request: request,
+            maxBytes: limit,
+            acceptStatus: { (200...299).contains($0) }
+        )
+
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 416 {
+                if let cr = http.value(forHTTPHeaderField: "Content-Range")?.trimmingCharacters(in: .whitespaces),
+                   cr.hasSuffix("*/0") {
+                    return (Data(), false)
+                }
+                throw OpenListAPIError.httpStatus(http.statusCode, "下载失败")
             }
-            buffer.append(byte)
+            if !(200...299).contains(http.statusCode) {
+                throw OpenListAPIError.httpStatus(http.statusCode, "下载失败")
+            }
         }
 
         var truncated = hitLimit
@@ -684,23 +714,25 @@ final class OpenListAPI {
         let method = request.httpMethod ?? "GET"
         let endpoint = request.url?.path ?? ""
         let canRetry = method == "GET"
-            || endpoint == "/api/fs/list"
-            || endpoint == "/api/fs/get"
-            || endpoint == "/api/fs/link"
-            || endpoint == "/api/fs/search"
-            || endpoint.hasPrefix("/api/public/")
+            || endpoint.hasSuffix("/api/fs/list")
+            || endpoint.hasSuffix("/api/fs/get")
+            || endpoint.hasSuffix("/api/fs/link")
+            || endpoint.hasSuffix("/api/fs/search")
+            || endpoint.contains("/api/public/")
         let maxAttempts = canRetry ? 2 : 1
         let start = Date()
 
         var data = Data()
         var response: URLResponse?
         for attempt in 1...maxAttempts {
+            try Task.checkCancellation()
             do {
                 let (d, r) = try await session.data(for: request)
                 let status = (r as? HTTPURLResponse)?.statusCode ?? 200
                 if canRetry && attempt < maxAttempts && (status == 502 || status == 503 || status == 504 || status == 429) {
                     AppLogger.shared.warn("API", "\(method) \(endpoint) HTTP \(status), retrying (\(attempt)/\(maxAttempts - 1))")
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    try Task.checkCancellation()
+                    try await Task.sleep(nanoseconds: 250_000_000)
                     continue
                 }
                 data = d
@@ -708,20 +740,22 @@ final class OpenListAPI {
                 break
             } catch {
                 let nsErr = error as NSError
+                if error is CancellationError || Task.isCancelled || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+                    throw CancellationError()
+                }
                 let isTransient = nsErr.domain == NSURLErrorDomain && (
                     nsErr.code == NSURLErrorTimedOut
                     || nsErr.code == NSURLErrorNetworkConnectionLost
                     || nsErr.code == NSURLErrorCannotConnectToHost
                 )
-                if canRetry && attempt < maxAttempts && isTransient && !Task.isCancelled {
+                if canRetry && attempt < maxAttempts && isTransient {
                     AppLogger.shared.warn("API", "\(method) \(endpoint) transient error, retrying: \(error.localizedDescription)")
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    try Task.checkCancellation()
+                    try await Task.sleep(nanoseconds: 250_000_000)
                     continue
                 }
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
-                if nsErr.code != NSURLErrorCancelled {
-                    AppLogger.shared.error("API", "\(method) \(endpoint) failed in \(ms)ms: \(error.localizedDescription)")
-                }
+                AppLogger.shared.error("API", "\(method) \(endpoint) failed in \(ms)ms: \(error.localizedDescription)")
                 throw OpenListAPIError.network(error)
             }
         }
@@ -767,5 +801,152 @@ final class OpenListAPI {
             throw OpenListAPIError.twoFactorRequired(envelope.message)
         }
         throw OpenListAPIError.serverError(envelope.code, envelope.message)
+    }
+}
+
+/// Chunked per-task `URLSessionDataDelegate` used by `OpenListAPI.fetchBoundedData` on the shared
+/// pooled `URLSession`. Appends 16–64 KiB `Data` buffers directly without byte-by-byte `AsyncBytes`
+/// overhead, stops immediately when `maxBytes` is exceeded or status is rejected, and cancels cleanly
+/// on Swift Task cancellation.
+private final class OpenListBoundedDataDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxBytes: Int
+    private let acceptStatus: @Sendable (Int) -> Bool
+
+    private weak var boundTask: URLSessionDataTask?
+    private var continuation: CheckedContinuation<(data: Data, response: URLResponse, hitLimit: Bool), Error>?
+    private var cancelled = false
+    private var receivedResponse: URLResponse?
+    private var expectedLength: Int64 = -1
+    private var buffer = Data()
+
+    init(maxBytes: Int, acceptStatus: @escaping @Sendable (Int) -> Bool) {
+        self.maxBytes = max(1, maxBytes)
+        self.acceptStatus = acceptStatus
+        super.init()
+        self.buffer.reserveCapacity(min(self.maxBytes, 512 * 1024))
+    }
+
+    func bind(task: URLSessionDataTask) {
+        lock.lock()
+        boundTask = task
+        lock.unlock()
+    }
+
+    func start(continuation: CheckedContinuation<(data: Data, response: URLResponse, hitLimit: Bool), Error>) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.continuation = continuation
+        let task = boundTask
+        lock.unlock()
+        task?.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        receivedResponse = response
+        expectedLength = response.expectedContentLength
+        if let http = response as? HTTPURLResponse, !acceptStatus(http.statusCode) {
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: (Data(), response, false))
+            completionHandler(.cancel)
+            return
+        }
+        if expectedLength > 0 {
+            buffer.reserveCapacity(min(Int(min(expectedLength, Int64(maxBytes))), 2 * 1024 * 1024))
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard continuation != nil else {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        let remaining = maxBytes - buffer.count
+        if data.count > remaining {
+            if remaining > 0 {
+                buffer.append(data.prefix(remaining))
+            }
+            let outData = buffer
+            let outResp = receivedResponse ?? dataTask.response
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            dataTask.cancel()
+            if let outResp {
+                cont?.resume(returning: (outData, outResp, true))
+            } else {
+                cont?.resume(throwing: URLError(.badServerResponse))
+            }
+            return
+        }
+        buffer.append(data)
+        if buffer.count == maxBytes && expectedLength > Int64(maxBytes) {
+            let outData = buffer
+            let outResp = receivedResponse ?? dataTask.response
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            dataTask.cancel()
+            if let outResp {
+                cont?.resume(returning: (outData, outResp, true))
+            } else {
+                cont?.resume(throwing: URLError(.badServerResponse))
+            }
+            return
+        }
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        guard let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        continuation = nil
+        let wasCancelled = cancelled
+        let outData = buffer
+        let outResp = receivedResponse ?? task.response
+        lock.unlock()
+
+        if let error {
+            let nsErr = error as NSError
+            if wasCancelled || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
+                cont.resume(throwing: CancellationError())
+            } else {
+                cont.resume(throwing: error)
+            }
+            return
+        }
+        if let outResp {
+            cont.resume(returning: (outData, outResp, false))
+        } else {
+            cont.resume(throwing: URLError(.badServerResponse))
+        }
     }
 }

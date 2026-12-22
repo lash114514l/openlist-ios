@@ -1,8 +1,10 @@
 import SwiftUI
+import LocalAuthentication
 
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject private var lockManager = AppLockManager.shared
+    @ObservedObject private var offlineManager = OfflineManager.shared
 
     @State private var showAddServer: Bool = false
     @State private var editingServer: ServerConfig?
@@ -13,11 +15,36 @@ struct SettingsView: View {
     @State private var isProbingServers: Bool = false
     @State private var cacheAlertTitle: String?
     @State private var showHistoryClearedAlert: Bool = false
+    @State private var showClearOfflineConfirm: Bool = false
+    @State private var showClearHistoryConfirm: Bool = false
+    @State private var showClearFavoritesConfirm: Bool = false
+    @State private var pendingDeleteServers: [ServerConfig] = []
+    @State private var lockErrorMessage: String?
 
     private var appVersion: String {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return "\(ver) (\(build))"
+    }
+
+    private var appLockBinding: Binding<Bool> {
+        Binding(
+            get: { lockManager.isEnabled },
+            set: { newValue in
+                if newValue {
+                    let context = LAContext()
+                    var err: NSError?
+                    if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
+                        lockManager.isEnabled = true
+                    } else {
+                        lockManager.isEnabled = false
+                        lockErrorMessage = err?.localizedDescription ?? "当前设备未启用锁屏密码或生物识别，无法开启应用锁。"
+                    }
+                } else {
+                    lockManager.isEnabled = false
+                }
+            }
+        )
     }
 
     var body: some View {
@@ -27,7 +54,7 @@ struct SettingsView: View {
             Form {
             Section {
                 ForEach(appState.servers) { server in
-                    HStack {
+                    HStack(spacing: 10) {
                         Button {
                             appState.selectServer(server)
                         } label: {
@@ -60,26 +87,27 @@ struct SettingsView: View {
                                     .font(.caption2)
                                     .foregroundColor(.secondary)
                                 }
+                                Spacer(minLength: 4)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-
-                        Spacer()
 
                         Button {
                             editingServer = server
                         } label: {
                             Image(systemName: "info.circle")
                                 .foregroundColor(.accentColor)
+                                .frame(minWidth: 36, minHeight: 36)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("编辑服务器 \(server.displayName)")
                     }
                 }
                 .onDelete { offsets in
-                    let targets = offsets.map { appState.servers[$0] }
-                    for server in targets {
-                        appState.deleteServer(server)
-                    }
+                    pendingDeleteServers = offsets.map { appState.servers[$0] }
                 }
 
                 Button {
@@ -112,11 +140,13 @@ struct SettingsView: View {
                         Text(playerApp.displayName).tag(playerApp)
                     }
                 }
+                .pickerStyle(.navigationLink)
                 Picker("内置播放引擎", selection: $appState.builtInPlayerEngine) {
                     ForEach(BuiltInPlayerEngine.allCases) { engine in
                         Text(engine.displayName).tag(engine)
                     }
                 }
+                .pickerStyle(.navigationLink)
                 Toggle("自动续播上次进度", isOn: $appState.autoResumePlayback)
                 Toggle("自动连播下一集", isOn: $appState.autoPlayNext)
                 Toggle("播放失败时自动尝试服务端转码", isOn: $appState.autoTryTranscode)
@@ -207,7 +237,7 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("面容 ID / 密码应用锁", isOn: $lockManager.isEnabled)
+                Toggle("应用锁（生物识别 / 密码）", isOn: appLockBinding)
                 Toggle("允许蜂窝网络离线下载", isOn: $appState.allowsCellularOfflineDownload)
                 Toggle("后台下载完成时通知", isOn: $appState.notifyDownloadComplete)
                 NavigationLink {
@@ -231,17 +261,15 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                 }
                 Button("清空全部离线文件", role: .destructive) {
-                    OfflineManager.shared.clearAll()
-                    offlineSizeBytes = 0
+                    showClearOfflineConfirm = true
                 }
-                .disabled(offlineSizeBytes == 0)
+                .disabled(offlineSizeBytes == 0 && offlineManager.files.isEmpty)
                 Button("清空最近观看记录", role: .destructive) {
-                    appState.clearHistory()
-                    showHistoryClearedAlert = true
+                    showClearHistoryConfirm = true
                 }
                 .disabled(appState.history.isEmpty)
                 Button("清空全部收藏", role: .destructive) {
-                    appState.clearFavorites()
+                    showClearFavoritesConfirm = true
                 }
                 .disabled(appState.favorites.isEmpty)
             } header: {
@@ -281,10 +309,13 @@ struct SettingsView: View {
         }
         .navigationTitle("设置")
         .onAppear {
-            offlineSizeBytes = OfflineManager.shared.totalDiskBytes()
+            offlineSizeBytes = offlineManager.totalDiskBytes()
             Task {
                 await refreshDiskUsage()
             }
+        }
+        .onChange(of: offlineManager.files) { _, _ in
+            offlineSizeBytes = offlineManager.totalDiskBytes()
         }
         .sheet(isPresented: $showAddServer) {
             NavigationStack {
@@ -296,11 +327,72 @@ struct SettingsView: View {
                 ServerSetupView(editingServer: server, isInitialSetup: false)
             }
         }
+        .confirmationDialog(
+            "确定删除选中的服务器配置吗？关联的本机密钥与加密盘配置也将一并移除。",
+            isPresented: Binding(
+                get: { !pendingDeleteServers.isEmpty },
+                set: { if !$0 { pendingDeleteServers = [] } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("删除服务器", role: .destructive) {
+                let targets = pendingDeleteServers
+                pendingDeleteServers = []
+                for server in targets {
+                    appState.deleteServer(server)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteServers = []
+            }
+        }
+        .confirmationDialog(
+            "确定清空全部已下载的离线文件吗？此操作无法撤销。",
+            isPresented: $showClearOfflineConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("清空离线文件", role: .destructive) {
+                offlineManager.clearAll()
+                offlineSizeBytes = 0
+                cacheAlertTitle = "已清空全部离线文件"
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "确定清空全部最近观看记录吗？",
+            isPresented: $showClearHistoryConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("清空观看记录", role: .destructive) {
+                appState.clearHistory()
+                showHistoryClearedAlert = true
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "确定清空全部收藏项目吗？",
+            isPresented: $showClearFavoritesConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("清空全部收藏", role: .destructive) {
+                appState.clearFavorites()
+                cacheAlertTitle = "已清空全部收藏"
+            }
+            Button("取消", role: .cancel) {}
+        }
         .alert(cacheAlertTitle ?? "已清除缓存", isPresented: Binding(
             get: { cacheAlertTitle != nil },
             set: { if !$0 { cacheAlertTitle = nil } }
         )) {
             Button("确定", role: .cancel) { cacheAlertTitle = nil }
+        }
+        .alert("无法启用应用锁", isPresented: Binding(
+            get: { lockErrorMessage != nil },
+            set: { if !$0 { lockErrorMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) { lockErrorMessage = nil }
+        } message: {
+            Text(lockErrorMessage ?? "")
         }
         .alert("已清空最近记录", isPresented: $showHistoryClearedAlert) {
             Button("确定", role: .cancel) {}
@@ -313,7 +405,7 @@ struct SettingsView: View {
         }.value
         cacheSizeBytes = thumbs
         previewCacheSizeBytes = previews
-        offlineSizeBytes = OfflineManager.shared.totalDiskBytes()
+        offlineSizeBytes = offlineManager.totalDiskBytes()
     }
 
     private func probeAllServers() async {
@@ -329,6 +421,7 @@ struct SettingsView: View {
                     }
                     let start = Date()
                     var req = URLRequest(url: pingURL)
+                    req.cachePolicy = .reloadIgnoringLocalCacheData
                     req.timeoutInterval = 8
                     if let (_, resp) = try? await URLSession.shared.data(for: req),
                        let http = resp as? HTTPURLResponse,

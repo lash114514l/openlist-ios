@@ -35,14 +35,24 @@ final class AppLogger: @unchecked Sendable {
     private let maxEntries = 500
     private let maxFileBytes: UInt64 = 512 * 1024
     private var entries: [AppLogEntry] = []
+    private var osLoggers: [String: Logger] = [:]
+    private var updateNotificationScheduled = false
     private let logFileURL: URL
 
+    private static let formatterLock = NSLock()
     private static let timestampFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "HH:mm:ss.SSS"
         return df
     }()
+
+    private static let sensitiveQueryKeys: Set<String> = [
+        "sign", "pass", "password", "token", "authorization",
+        "access_token", "x-amz-signature", "x-amz-security-token",
+        "x-oss-signature", "sig", "signature", "apikey", "api_key",
+        "auth_key", "secret", "pwd"
+    ]
 
     private init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -52,18 +62,23 @@ final class AppLogger: @unchecked Sendable {
     }
 
     static func formatTimestamp(_ date: Date) -> String {
-        timestampFormatter.string(from: date)
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return timestampFormatter.string(from: date)
     }
 
-    /// Strips sensitive query values (sign/pass/token) before logging URLs.
+    /// Strips sensitive credentials (HTTP basic password & query secrets) before logging URLs.
     static func safeURLString(_ url: URL) -> String {
         guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url.host ?? url.lastPathComponent
         }
+        if comps.password != nil {
+            comps.password = "***"
+        }
         if let items = comps.queryItems, !items.isEmpty {
             comps.queryItems = items.map { item in
                 let lower = item.name.lowercased()
-                if lower == "sign" || lower == "pass" || lower == "token" || lower == "authorization" {
+                if sensitiveQueryKeys.contains(lower) {
                     return URLQueryItem(name: item.name, value: "***")
                 }
                 return item
@@ -108,6 +123,7 @@ final class AppLogger: @unchecked Sendable {
     func clear() {
         lock.lock()
         entries.removeAll()
+        updateNotificationScheduled = false
         lock.unlock()
         ioQueue.async { [logFileURL] in
             try? FileManager.default.removeItem(at: logFileURL)
@@ -119,14 +135,28 @@ final class AppLogger: @unchecked Sendable {
 
     private func record(level: AppLogLevel, category: String, message: String) {
         let entry = AppLogEntry(id: UUID(), timestamp: Date(), level: level, category: category, message: message)
+        let osLog: Logger
+        let shouldScheduleNotification: Bool
         lock.lock()
         entries.append(entry)
         if entries.count > maxEntries {
             entries.removeFirst(entries.count - maxEntries)
         }
+        if let cached = osLoggers[category] {
+            osLog = cached
+        } else {
+            let created = Logger(subsystem: subsystem, category: category)
+            osLoggers[category] = created
+            osLog = created
+        }
+        if !updateNotificationScheduled {
+            updateNotificationScheduled = true
+            shouldScheduleNotification = true
+        } else {
+            shouldScheduleNotification = false
+        }
         lock.unlock()
 
-        let osLog = Logger(subsystem: subsystem, category: category)
         switch level {
         case .debug: osLog.debug("\(message, privacy: .public)")
         case .info: osLog.info("\(message, privacy: .public)")
@@ -158,8 +188,14 @@ final class AppLogger: @unchecked Sendable {
             }
         }
 
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(name: Self.didUpdateNotification, object: nil)
+        if shouldScheduleNotification {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.updateNotificationScheduled = false
+                self.lock.unlock()
+                NotificationCenter.default.post(name: Self.didUpdateNotification, object: nil)
+            }
         }
     }
 }

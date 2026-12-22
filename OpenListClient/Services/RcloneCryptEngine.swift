@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Swift wrapper over `RcloneCryptCore.c` with per-profile derived key caching.
 final class RcloneCryptEngine: @unchecked Sendable {
@@ -14,6 +15,8 @@ final class RcloneCryptEngine: @unchecked Sendable {
 
     private static let cacheLock = NSLock()
     private static var engineCache: [String: RcloneCryptEngine] = [:]
+    private static var engineCacheOrder: [String] = []
+    private static let maxCachedEngines = 16
 
     static func revealIfNeeded(_ raw: String) -> String {
         guard raw.hasPrefix("___Obfuscated___") else { return raw }
@@ -26,12 +29,39 @@ final class RcloneCryptEngine: @unchecked Sendable {
         return String(decoding: out.prefix(Int(n)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
+    private static func makeCacheKey(profile: CryptProfile, revealedPW: String, revealedSalt: String) -> String {
+        var hasher = SHA256()
+        func feed(_ s: String) {
+            let bytes = Array(s.utf8)
+            var lengthLE = UInt64(bytes.count).littleEndian
+            withUnsafeBytes(of: &lengthLE) { hasher.update(bufferPointer: $0) }
+            if !bytes.isEmpty {
+                hasher.update(data: bytes)
+            }
+        }
+        feed(profile.id.uuidString)
+        feed(revealedPW)
+        feed(revealedSalt)
+        feed(profile.mountPath)
+        feed(profile.remotePath)
+        feed(profile.filenameEncryption)
+        feed(profile.directoryNameEncryption ? "1" : "0")
+        feed(profile.filenameEncoding)
+        feed(profile.encryptedSuffix)
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     static func engine(for profile: CryptProfile, password: String, salt: String) -> RcloneCryptEngine? {
         let revealedPW = revealIfNeeded(password)
         let revealedSalt = revealIfNeeded(salt)
-        let cacheKey = "\(profile.id.uuidString)|\(revealedPW.hashValue)|\(revealedSalt.hashValue)|\(profile.filenameEncryption)|\(profile.directoryNameEncryption)|\(profile.filenameEncoding)|\(profile.encryptedSuffix)"
+        let cacheKey = makeCacheKey(profile: profile, revealedPW: revealedPW, revealedSalt: revealedSalt)
         cacheLock.lock()
         if let hit = engineCache[cacheKey] {
+            if let idx = engineCacheOrder.firstIndex(of: cacheKey) {
+                engineCacheOrder.remove(at: idx)
+                engineCacheOrder.append(cacheKey)
+            }
             cacheLock.unlock()
             return hit
         }
@@ -59,7 +89,14 @@ final class RcloneCryptEngine: @unchecked Sendable {
 
         let created = RcloneCryptEngine(profile: profile, dataKey: dKey, nameKey: nKey, nameTweak: nTweak)
         cacheLock.lock()
+        if engineCache[cacheKey] == nil {
+            engineCacheOrder.append(cacheKey)
+        }
         engineCache[cacheKey] = created
+        while engineCacheOrder.count > maxCachedEngines {
+            let oldest = engineCacheOrder.removeFirst()
+            engineCache.removeValue(forKey: oldest)
+        }
         cacheLock.unlock()
         return created
     }
@@ -67,6 +104,7 @@ final class RcloneCryptEngine: @unchecked Sendable {
     static func clearCache() {
         cacheLock.lock()
         engineCache.removeAll()
+        engineCacheOrder.removeAll()
         cacheLock.unlock()
     }
 
@@ -77,10 +115,31 @@ final class RcloneCryptEngine: @unchecked Sendable {
         self.nameTweak = nameTweak
     }
 
+    /// Effective file suffix for `filename_encryption = off`:
+    /// `"none"` (case-insensitive) means no suffix (`""`), empty defaults to `".bin"`.
+    var effectiveEncryptedSuffix: String {
+        let trimmed = profile.encryptedSuffix.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return ".bin" }
+        if trimmed.lowercased() == "none" { return "" }
+        return trimmed
+    }
+
+    private func validatedEncodingMode() -> Int32? {
+        switch profile.filenameEncoding.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "base32":
+            return 0
+        case "base64":
+            return 1
+        default:
+            AppLogger.shared.warn("Crypt", "Unsupported filename_encoding=\(profile.filenameEncoding) for mount=\(profile.mountPath)")
+            return nil
+        }
+    }
+
     func encryptSegment(_ segment: String) -> String? {
         let bytes = Array(segment.utf8)
         guard !bytes.isEmpty else { return "" }
-        let encodingMode: Int32 = (profile.filenameEncoding.lowercased() == "base64") ? 1 : 0
+        guard let encodingMode = validatedEncodingMode() else { return nil }
         var out = [CChar](repeating: 0, count: 4096)
         let n = bytes.withUnsafeBufferPointer { ptr in
             rclone_crypt_encrypt_segment(nameKey, nameTweak, ptr.baseAddress, bytes.count, encodingMode, &out, out.count)
@@ -91,7 +150,7 @@ final class RcloneCryptEngine: @unchecked Sendable {
 
     func decryptSegment(_ segment: String) -> String? {
         guard !segment.isEmpty else { return "" }
-        let encodingMode: Int32 = (profile.filenameEncoding.lowercased() == "base64") ? 1 : 0
+        guard let encodingMode = validatedEncodingMode() else { return nil }
         var out = [UInt8](repeating: 0, count: 2048)
         let n = segment.withCString { cStr in
             rclone_crypt_decrypt_segment(nameKey, nameTweak, cStr, encodingMode, &out, out.count)
@@ -107,8 +166,8 @@ final class RcloneCryptEngine: @unchecked Sendable {
         let mode = profile.filenameEncryption.lowercased()
         if mode == "off" {
             guard !isDir else { return segment }
-            let suffix = profile.encryptedSuffix.isEmpty ? ".bin" : profile.encryptedSuffix
-            if segment.hasSuffix(suffix), segment.count > suffix.count {
+            let suffix = effectiveEncryptedSuffix
+            if !suffix.isEmpty, segment.hasSuffix(suffix), segment.count > suffix.count {
                 return String(segment.dropLast(suffix.count))
             }
             return segment
@@ -130,11 +189,26 @@ final class RcloneCryptEngine: @unchecked Sendable {
 
     /// Resolves either a virtual Crypt mount path (maps -> encrypted remote path) OR an already-raw
     /// encrypted remote path (returns normalized as-is) for `/api/fs/link`.
+    /// When both `mountPath` and `remotePath` match (e.g. `remotePath == "/"` or ancestor of `mountPath`),
+    /// the longer (more specific) prefix wins.
     func resolveEncryptedRemotePath(forPath path: String) -> String? {
-        if profile.remoteRelativePath(for: path) != nil {
+        let hasMount = profile.relativePath(for: path) != nil
+        let hasRemote = profile.remoteRelativePath(for: path) != nil
+        if hasMount && hasRemote {
+            let mountLen = profile.normalizedMountPath.count
+            let remoteLen = profile.normalizedRemotePath.count
+            if mountLen >= remoteLen {
+                return encryptedRemotePath(forVirtualPath: path)
+            }
             return PathUtils.normalizePath(path)
         }
-        return encryptedRemotePath(forVirtualPath: path)
+        if hasRemote {
+            return PathUtils.normalizePath(path)
+        }
+        if hasMount {
+            return encryptedRemotePath(forVirtualPath: path)
+        }
+        return nil
     }
 
     /// Maps a plaintext virtual path (e.g. `/vault/a/b/video.mp4`) to the encrypted underlying
@@ -148,7 +222,7 @@ final class RcloneCryptEngine: @unchecked Sendable {
         let mode = profile.filenameEncryption.lowercased()
         let encParts: [String]
         if mode == "off" {
-            let suffix = profile.encryptedSuffix.isEmpty ? ".bin" : profile.encryptedSuffix
+            let suffix = effectiveEncryptedSuffix
             var list = parts
             list[list.count - 1] = list[list.count - 1] + suffix
             encParts = list

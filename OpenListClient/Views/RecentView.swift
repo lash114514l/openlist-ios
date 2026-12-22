@@ -24,6 +24,7 @@ struct RecentView: View {
     @State private var galleryPresentation: GalleryPresentation?
     @State private var genericPreviewPresentation: GenericFilePreviewPresentation?
     @State private var showClearConfirm: Bool = false
+    @State private var alertMessage: String?
 
     private var canClearCurrentSegment: Bool {
         switch segment {
@@ -113,6 +114,49 @@ struct RecentView: View {
         .fullScreenCover(item: $genericPreviewPresentation) { pres in
             GenericFilePreviewDispatcher(presentation: pres)
         }
+        .alert("提示", isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) { alertMessage = nil }
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    private func openVideo(server: ServerConfig, path: String, object: OpenListObject) {
+        let dir = PathUtils.parentDirectory(of: path)
+        if appState.preferredPlayer == .system {
+            videoPresentation = VideoPresentation(server: server, playlist: [object], startIndex: 0, directoryPath: dir)
+            return
+        }
+        let targetApp = appState.preferredPlayer
+        Task {
+            guard let base = server.baseURL else {
+                alertMessage = "服务器地址无效。"
+                return
+            }
+            var resolved: URL?
+            if let api = appState.api(for: server),
+               let info = try? await api.getFile(
+                path: path,
+                password: appState.folderPassword(serverID: server.id, path: dir)
+               ),
+               !info.rawURL.isEmpty {
+                resolved = PathUtils.resolveMediaURL(info.rawURL, serverBase: base)
+            }
+            if resolved == nil {
+                resolved = PathUtils.directDownloadURL(base: base, path: path, sign: object.sign.isEmpty ? nil : object.sign)
+            }
+            guard let streamURL = resolved else {
+                alertMessage = "无法获取该视频的直链地址。"
+                return
+            }
+            appState.recordHistory(server: server, path: path, object: object)
+            if !ExternalPlayerLauncher.open(targetApp, streamURL: streamURL) {
+                alertMessage = "未安装 \(targetApp.displayName)，或无法调起外部播放器。"
+            }
+        }
     }
 
     @ViewBuilder
@@ -178,7 +222,7 @@ struct RecentView: View {
             let dir = PathUtils.parentDirectory(of: item.path)
             AppLogger.shared.info("Recent", "Open history item name=\(item.name) isVideo=\(item.isVideo) path=\(item.path) dir=\(dir) size=\(item.size) hasThumb=\(!item.thumb.isEmpty)")
             if item.isVideo {
-                videoPresentation = VideoPresentation(server: server, playlist: [obj], startIndex: 0, directoryPath: dir)
+                openVideo(server: server, path: item.path, object: obj)
             } else {
                 galleryPresentation = GalleryPresentation(server: server, items: [obj], startIndex: 0, directoryPath: dir)
             }
@@ -195,8 +239,16 @@ struct RecentView: View {
                     HStack(spacing: 6) {
                         Text(item.serverName)
                             .lineLimit(1)
-                        Text("·")
-                        Text(Formatters.date(item.lastOpenedAt))
+                        if matchedServer == nil {
+                            Text("· 服务器已删除")
+                                .foregroundColor(.orange)
+                                .lineLimit(1)
+                                .fixedSize()
+                        } else {
+                            Text("·")
+                            Text(Formatters.date(item.lastOpenedAt))
+                                .lineLimit(1)
+                        }
                     }
                     .font(.caption2)
                     .foregroundColor(.secondary)
@@ -209,16 +261,21 @@ struct RecentView: View {
                                 Text("\(Formatters.duration(item.positionSeconds)) / \(Formatters.duration(item.durationSeconds))")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
                             } else {
                                 Text(Formatters.duration(item.positionSeconds))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
                             }
                         }
                     }
                 }
             }
             .padding(.vertical, 2)
+            .opacity(matchedServer == nil ? 0.52 : 1.0)
         }
         .buttonStyle(.plain)
         .disabled(matchedServer == nil)
@@ -244,7 +301,7 @@ struct RecentView: View {
                 let dir = PathUtils.parentDirectory(of: item.path)
                 AppLogger.shared.info("Recent", "Open favorite item name=\(item.name) category=\(obj.category.rawValue) path=\(item.path) hasThumb=\(!item.thumb.isEmpty)")
                 if obj.isVideo {
-                    videoPresentation = VideoPresentation(server: server, playlist: [obj], startIndex: 0, directoryPath: dir)
+                    openVideo(server: server, path: item.path, object: obj)
                 } else if obj.isImage {
                     galleryPresentation = GalleryPresentation(server: server, items: [obj], startIndex: 0, directoryPath: dir)
                 } else if obj.isAudio {
@@ -275,7 +332,10 @@ struct RecentView: View {
                         if url == nil {
                             url = PathUtils.directDownloadURL(base: base, path: item.path, sign: item.sign.isEmpty ? nil : item.sign)
                         }
-                        guard let resolved = url else { return }
+                        guard let resolved = url else {
+                            alertMessage = "无法解析音频播放地址。"
+                            return
+                        }
                         let tok = PathUtils.isSameOrigin(resolved, base) ? appState.token(for: server) : nil
                         let cryptCtx = appState.cryptContext(for: server, path: item.path)
                         AudioPlayerManager.shared.play(queue: [
@@ -320,9 +380,16 @@ struct RecentView: View {
                     .lineLimit(1)
                 HStack(spacing: 6) {
                     Text(item.serverName)
-                    if !item.isFolder {
+                        .lineLimit(1)
+                    if matchedServer == nil {
+                        Text("· 服务器已删除")
+                            .foregroundColor(.orange)
+                            .lineLimit(1)
+                            .fixedSize()
+                    } else if !item.isFolder {
                         Text("·")
                         Text(Formatters.byteCount(item.size))
+                            .lineLimit(1)
                     }
                 }
                 .font(.caption2)
@@ -334,6 +401,7 @@ struct RecentView: View {
                 .foregroundColor(.yellow)
         }
         .padding(.vertical, 2)
+        .opacity(matchedServer == nil ? 0.52 : 1.0)
     }
 
     @ViewBuilder

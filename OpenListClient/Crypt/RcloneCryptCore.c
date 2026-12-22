@@ -7,6 +7,14 @@
  * Helpers
  * ============================================================================ */
 
+static void secure_zero(void *p, size_t n) {
+    if (!p || n == 0) return;
+    volatile unsigned char *vp = (volatile unsigned char *)p;
+    while (n--) {
+        *vp++ = 0;
+    }
+}
+
 static uint32_t load32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
@@ -147,27 +155,36 @@ static void hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, 
     sha256_update(&c, opad, 64);
     sha256_update(&c, inner, 32);
     sha256_final(&c, out);
+
+    secure_zero(kpad, sizeof(kpad));
+    secure_zero(ipad, sizeof(ipad));
+    secure_zero(opad, sizeof(opad));
+    secure_zero(inner, sizeof(inner));
 }
 
-static void pbkdf2_sha256_iter1(
+static int pbkdf2_sha256_iter1(
     const uint8_t *pw, size_t pw_len,
     const uint8_t *salt, size_t salt_len,
     uint8_t *dk, size_t dk_len
 ) {
+    if (salt_len > SIZE_MAX - 4) return -1;
     uint8_t *buf = (uint8_t *)malloc(salt_len + 4);
-    if (!buf) return;
+    if (!buf) return -1;
     if (salt_len > 0) memcpy(buf, salt, salt_len);
     uint32_t block = 1;
+    uint8_t u[32];
     while (dk_len > 0) {
         store32_be(buf + salt_len, block++);
-        uint8_t u[32];
         hmac_sha256(pw, pw_len, buf, salt_len + 4, u);
         size_t take = dk_len < 32 ? dk_len : 32;
         memcpy(dk, u, take);
         dk += take;
         dk_len -= take;
     }
+    secure_zero(u, sizeof(u));
+    secure_zero(buf, salt_len + 4);
     free(buf);
+    return 0;
 }
 
 /* ============================================================================
@@ -219,15 +236,20 @@ static int scrypt_derive_16384_8_1(
     const int r = 8;
     const size_t words = (size_t)(32 * r); /* 256 uint32_t = 1024 bytes */
     const size_t block_bytes = words * 4;
+    const size_t v_bytes = (size_t)N * block_bytes;
 
     uint8_t b_bytes[1024];
-    pbkdf2_sha256_iter1(pw, pw_len, salt, salt_len, b_bytes, block_bytes);
+    if (pbkdf2_sha256_iter1(pw, pw_len, salt, salt_len, b_bytes, block_bytes) != 0) {
+        secure_zero(b_bytes, sizeof(b_bytes));
+        return -1;
+    }
 
-    uint32_t *V = (uint32_t *)malloc((size_t)N * block_bytes);
+    uint32_t *V = (uint32_t *)malloc(v_bytes);
     uint32_t *X = (uint32_t *)malloc(block_bytes);
     uint32_t *Y = (uint32_t *)malloc(block_bytes);
     uint32_t *tmp = (uint32_t *)malloc(64);
     if (!V || !X || !Y || !tmp) {
+        secure_zero(b_bytes, sizeof(b_bytes));
         free(V); free(X); free(Y); free(tmp);
         return -1;
     }
@@ -249,10 +271,15 @@ static int scrypt_derive_16384_8_1(
     }
 
     for (size_t i = 0; i < words; i++) store32_le(b_bytes + i * 4, X[i]);
-    pbkdf2_sha256_iter1(pw, pw_len, b_bytes, block_bytes, dk, dk_len);
+    int rc = pbkdf2_sha256_iter1(pw, pw_len, b_bytes, block_bytes, dk, dk_len);
 
+    secure_zero(V, v_bytes);
+    secure_zero(X, block_bytes);
+    secure_zero(Y, block_bytes);
+    secure_zero(tmp, 64);
+    secure_zero(b_bytes, sizeof(b_bytes));
     free(V); free(X); free(Y); free(tmp);
-    return 0;
+    return rc;
 }
 
 /* ============================================================================
@@ -261,7 +288,7 @@ static int scrypt_derive_16384_8_1(
 
 static const uint8_t SALSA_SIGMA[16] = "expand 32-byte k";
 
-static void salsa20_core(uint8_t out[64], const uint8_t in[16], const uint8_t k[32], const uint8_t c[16], int hsalsa) {
+static void salsa20_core(uint8_t out[64], const uint8_t in[16], const uint8_t k[32], const uint8_t c[16]) {
     uint32_t j[16];
     j[0] = load32_le(c + 0);
     j[1] = load32_le(k + 0);
@@ -302,18 +329,7 @@ static void salsa20_core(uint8_t out[64], const uint8_t in[16], const uint8_t k[
         x[14] ^= rotl32(x[13] + x[12], 13); x[15] ^= rotl32(x[14] + x[13], 18);
     }
 
-    if (hsalsa) {
-        store32_le(out + 0,  x[0]  - j[0]);
-        store32_le(out + 4,  x[5]  - j[5]);
-        store32_le(out + 8,  x[10] - j[10]);
-        store32_le(out + 12, x[15] - j[15]);
-        store32_le(out + 16, x[6]  - j[6]);
-        store32_le(out + 20, x[7]  - j[7]);
-        store32_le(out + 24, x[8]  - j[8]);
-        store32_le(out + 28, x[9]  - j[9]);
-    } else {
-        for (int i = 0; i < 16; i++) store32_le(out + i * 4, x[i] + j[i]);
-    }
+    for (int i = 0; i < 16; i++) store32_le(out + i * 4, x[i] + j[i]);
 }
 
 static void hsalsa20_fix(uint8_t out[32], const uint8_t in[16], const uint8_t k[32], const uint8_t c[16]) {
@@ -375,7 +391,7 @@ static void salsa20_xor(
     uint8_t block[64];
     while (len > 0) {
         for (int i = 0; i < 8; i++) counter_nonce[8 + i] = (uint8_t)((ctr >> (i * 8)) & 0xff);
-        salsa20_core(block, counter_nonce, k, SALSA_SIGMA, 0);
+        salsa20_core(block, counter_nonce, k, SALSA_SIGMA);
         size_t take = len < 64 ? len : 64;
         for (size_t i = 0; i < take; i++) out[i] = in[i] ^ block[i];
         out += take;
@@ -383,6 +399,7 @@ static void salsa20_xor(
         len -= take;
         ctr++;
     }
+    secure_zero(block, sizeof(block));
 }
 
 /* Poly1305 (radix 2^26, public domain / Floodyberry style) */
@@ -741,6 +758,7 @@ static int aes256_eme_decrypt(const uint8_t key[32], const uint8_t tweak[16], co
 static int b32hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'v') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'V') return c - 'A' + 10;
     return -1;
 }
 
@@ -823,6 +841,15 @@ static int b64url_val(char c) {
     return -1;
 }
 
+static int b64url_strict_val(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '-') return 62;
+    if (c == '_') return 63;
+    return -1;
+}
+
 static int base64url_decode(const char *s, uint8_t *out, size_t cap) {
     size_t pos = 0;
     uint32_t buf = 0;
@@ -839,6 +866,26 @@ static int base64url_decode(const char *s, uint8_t *out, size_t cap) {
             out[pos++] = (uint8_t)((buf >> bits) & 0xff);
         }
     }
+    return (int)pos;
+}
+
+static int base64url_decode_nopad_strict(const char *s, uint8_t *out, size_t cap) {
+    size_t pos = 0;
+    uint32_t buf = 0;
+    int bits = 0;
+    for (; *s; s++) {
+        int v = b64url_strict_val(*s);
+        if (v < 0) return -1;
+        buf = (buf << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (pos >= cap) return -1;
+            out[pos++] = (uint8_t)((buf >> bits) & 0xff);
+        }
+    }
+    if (bits >= 6) return -1;
+    if (bits > 0 && ((buf & ((1u << bits) - 1u)) != 0)) return -1;
     return (int)pos;
 }
 
@@ -876,11 +923,13 @@ int rclone_obscure_reveal(const char *input, char *out_buf, size_t out_cap) {
     if (!raw) return -1;
     int raw_len = base64url_decode(input, raw, raw_cap);
     if (raw_len < 16) {
+        secure_zero(raw, raw_cap);
         free(raw);
         return -1;
     }
     int pt_len = raw_len - 16;
     if ((size_t)pt_len + 1 > out_cap) {
+        secure_zero(raw, raw_cap);
         free(raw);
         return -1;
     }
@@ -902,6 +951,10 @@ int rclone_obscure_reveal(const char *input, char *out_buf, size_t out_cap) {
         }
     }
     out_buf[pt_len] = '\0';
+    secure_zero(rk, sizeof(rk));
+    secure_zero(ks, sizeof(ks));
+    secure_zero(counter, sizeof(counter));
+    secure_zero(raw, raw_cap);
     free(raw);
     return pt_len;
 }
@@ -913,20 +966,21 @@ int rclone_crypt_derive_keys(
     uint8_t out_name_key[32],
     uint8_t out_name_tweak[16]
 ) {
-    uint8_t key[80];
+    uint8_t derived[80];
     if (password_len == 0) {
-        memset(key, 0, sizeof(key));
+        memset(derived, 0, sizeof(derived));
     } else {
         const uint8_t *effective_salt = (salt && salt_len > 0) ? salt : RCLONE_DEFAULT_SALT;
         size_t effective_salt_len = (salt && salt_len > 0) ? salt_len : sizeof(RCLONE_DEFAULT_SALT);
-        if (scrypt_derive_16384_8_1(password, password_len, effective_salt, effective_salt_len, key, sizeof(key)) != 0) {
+        if (scrypt_derive_16384_8_1(password, password_len, effective_salt, effective_salt_len, derived, sizeof(derived)) != 0) {
+            secure_zero(derived, sizeof(derived));
             return -1;
         }
     }
-    memcpy(out_data_key, key, 32);
-    memcpy(out_name_key, key + 32, 32);
-    memcpy(out_name_tweak, key + 64, 16);
-    memset(key, 0, sizeof(key));
+    memcpy(out_data_key, derived, 32);
+    memcpy(out_name_key, derived + 32, 32);
+    memcpy(out_name_tweak, derived + 64, 16);
+    secure_zero(derived, sizeof(derived));
     return 0;
 }
 
@@ -950,8 +1004,10 @@ int rclone_crypt_encrypt_segment(
     memcpy(padded, plaintext, plaintext_len);
     memset(padded + plaintext_len, (int)pad, pad);
     if (aes256_eme_encrypt(name_key, name_tweak, padded, padded_len, encrypted) != 0) {
+        secure_zero(padded, padded_len);
         return -1;
     }
+    secure_zero(padded, padded_len);
     if (encoding_mode == 1) {
         return base64url_encode_nopad(encrypted, padded_len, out_buf, out_cap);
     }
@@ -971,11 +1027,7 @@ int rclone_crypt_decrypt_segment(
     uint8_t decoded[2048];
     int dec_len;
     if (encoding_mode == 1) {
-        /* Reject padding/whitespace for strict segment decoding */
-        for (const char *p = encoded; *p; p++) {
-            if (b64url_val(*p) < 0) return -1;
-        }
-        dec_len = base64url_decode(encoded, decoded, sizeof(decoded));
+        dec_len = base64url_decode_nopad_strict(encoded, decoded, sizeof(decoded));
     } else {
         dec_len = base32hex_decode_nopad(encoded, decoded, sizeof(decoded));
     }
@@ -985,24 +1037,29 @@ int rclone_crypt_decrypt_segment(
 
     uint8_t padded[2048];
     if (aes256_eme_decrypt(name_key, name_tweak, decoded, (size_t)dec_len, padded) != 0) {
+        secure_zero(padded, (size_t)dec_len);
         return -1;
     }
 
     uint8_t pad = padded[dec_len - 1];
     if (pad == 0 || pad > 16 || (int)pad > dec_len) {
+        secure_zero(padded, (size_t)dec_len);
         return -1;
     }
     for (int i = 0; i < (int)pad; i++) {
         if (padded[dec_len - 1 - i] != pad) {
+            secure_zero(padded, (size_t)dec_len);
             return -1;
         }
     }
 
     int pt_len = dec_len - (int)pad;
     if (pt_len <= 0 || (size_t)pt_len > out_cap) {
+        secure_zero(padded, (size_t)dec_len);
         return -1;
     }
     memcpy(out_buf, padded, (size_t)pt_len);
+    secure_zero(padded, (size_t)dec_len);
     return pt_len;
 }
 
@@ -1022,23 +1079,24 @@ int rclone_crypt_decrypt_block(
     uint8_t subkey[32];
     hsalsa20_fix(subkey, nonce, data_key, SALSA_SIGMA);
 
-    /* First 32 bytes of XSalsa20 keystream form the Poly1305 one-time key */
-    uint8_t poly_key[32];
-    uint8_t zeros[32] = {0};
-    salsa20_xor(poly_key, zeros, 32, nonce + 16, subkey, 0);
-
-    size_t msg_len = ct_len - RCLONE_BLOCK_HEADER_SIZE;
-    uint8_t expected_tag[16];
-    poly1305_mac(expected_tag, ciphertext + RCLONE_BLOCK_HEADER_SIZE, msg_len, poly_key);
-
-    uint8_t diff = 0;
-    for (int i = 0; i < 16; i++) diff |= expected_tag[i] ^ ciphertext[i];
-    if (diff != 0) return -1;
-
-    /* Decrypt message starting at byte offset 32 of block 0 of Salsa20 keystream */
+    /* Compute Salsa20 block 0 once: bytes 0..31 are the Poly1305 one-time key,
+       bytes 32..63 decrypt the first up to 32 bytes of payload. */
     uint8_t head_ks[64];
     uint8_t head_zeros[64] = {0};
     salsa20_xor(head_ks, head_zeros, 64, nonce + 16, subkey, 0);
+
+    size_t msg_len = ct_len - RCLONE_BLOCK_HEADER_SIZE;
+    uint8_t expected_tag[16];
+    poly1305_mac(expected_tag, ciphertext + RCLONE_BLOCK_HEADER_SIZE, msg_len, head_ks);
+
+    uint8_t diff = 0;
+    for (int i = 0; i < 16; i++) diff |= expected_tag[i] ^ ciphertext[i];
+    if (diff != 0) {
+        secure_zero(subkey, sizeof(subkey));
+        secure_zero(head_ks, sizeof(head_ks));
+        return -1;
+    }
+
     size_t first = msg_len < 32 ? msg_len : 32;
     for (size_t i = 0; i < first; i++) {
         out_pt[i] = ciphertext[RCLONE_BLOCK_HEADER_SIZE + i] ^ head_ks[32 + i];
@@ -1046,6 +1104,8 @@ int rclone_crypt_decrypt_block(
     if (msg_len > 32) {
         salsa20_xor(out_pt + 32, ciphertext + RCLONE_BLOCK_HEADER_SIZE + 32, msg_len - 32, nonce + 16, subkey, 1);
     }
+    secure_zero(subkey, sizeof(subkey));
+    secure_zero(head_ks, sizeof(head_ks));
     return 0;
 }
 

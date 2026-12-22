@@ -1,23 +1,29 @@
 import SwiftUI
 import UIKit
+import Combine
 
 struct LogViewerView: View {
     @State private var entries: [AppLogEntry] = []
+    @State private var cachedCategories: [String] = ["全部"]
+    @State private var cachedFilteredEntries: [AppLogEntry] = []
     @State private var selectedLevel: AppLogLevel? = nil
     @State private var selectedCategory: String = "全部"
     @State private var searchText: String = ""
-    @State private var showShare: Bool = false
-    @State private var shareURL: URL?
+    @State private var shareItem: ShareSheetItem?
     @State private var toastMessage: String?
 
-    private var categories: [String] {
-        let unique = Set(entries.map(\.category)).sorted()
-        return ["全部"] + unique
-    }
+    private let logUpdatePublisher = NotificationCenter.default
+        .publisher(for: AppLogger.didUpdateNotification)
+        .throttle(for: .milliseconds(250), scheduler: RunLoop.main, latest: true)
 
-    private var filteredEntries: [AppLogEntry] {
+    private func recomputeCaches() {
+        let unique = Set(entries.map(\.category)).sorted()
+        cachedCategories = ["全部"] + unique
+        if selectedCategory != "全部" && !unique.contains(selectedCategory) {
+            selectedCategory = "全部"
+        }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return entries.reversed().filter { entry in
+        cachedFilteredEntries = entries.reversed().filter { entry in
             if let selectedLevel, entry.level != selectedLevel { return false }
             if selectedCategory != "全部", entry.category != selectedCategory { return false }
             if !q.isEmpty {
@@ -36,7 +42,7 @@ struct LogViewerView: View {
             VStack(spacing: 0) {
                 filterBar
 
-                if filteredEntries.isEmpty {
+                if cachedFilteredEntries.isEmpty {
                     EmptyStateView(
                         systemImage: "doc.text.magnifyingglass",
                         title: "暂无日志",
@@ -44,7 +50,7 @@ struct LogViewerView: View {
                     )
                 } else {
                     List {
-                        ForEach(filteredEntries) { entry in
+                        ForEach(cachedFilteredEntries) { entry in
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
                                     Text(entry.level.rawValue)
@@ -87,30 +93,30 @@ struct LogViewerView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 9)
-                        .adaptiveGlassCapsule(tint: .black.opacity(0.45), clear: true)
+                        .background(Color.black.opacity(0.82), in: Capsule())
+                        .shadow(color: .black.opacity(0.22), radius: 8, x: 0, y: 4)
                         .padding(.bottom, 22)
                 }
             }
         }
-        .navigationTitle("运行日志（\(filteredEntries.count)）")
+        .navigationTitle("运行日志（\(cachedFilteredEntries.count)）")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "搜索日志内容")
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
-                    let text = filteredEntries.reversed().map(\.formattedLine).joined(separator: "\n")
+                    let text = cachedFilteredEntries.reversed().map(\.formattedLine).joined(separator: "\n")
                     UIPasteboard.general.string = text
-                    showToast("已复制 \(filteredEntries.count) 条日志")
+                    showToast("已复制 \(cachedFilteredEntries.count) 条日志")
                 } label: {
                     Image(systemName: "doc.on.doc")
                 }
-                .disabled(filteredEntries.isEmpty)
+                .disabled(cachedFilteredEntries.isEmpty)
 
                 Menu {
                     Button {
                         if let url = AppLogger.shared.fileURLForShare() {
-                            shareURL = url
-                            showShare = true
+                            shareItem = ShareSheetItem(items: [url])
                         } else {
                             showToast("暂无可导出的日志文件")
                         }
@@ -120,6 +126,7 @@ struct LogViewerView: View {
 
                     Button {
                         entries = AppLogger.shared.snapshot()
+                        recomputeCaches()
                     } label: {
                         Label("刷新", systemImage: "arrow.clockwise")
                     }
@@ -129,6 +136,7 @@ struct LogViewerView: View {
                     Button(role: .destructive) {
                         AppLogger.shared.clear()
                         entries = []
+                        recomputeCaches()
                         showToast("已清空日志")
                     } label: {
                         Label("清空日志", systemImage: "trash")
@@ -138,17 +146,20 @@ struct LogViewerView: View {
                 }
             }
         }
-        .sheet(isPresented: $showShare) {
-            if let shareURL {
-                ActivityShareSheet(items: [shareURL])
-            }
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(items: item.items)
         }
         .onAppear {
             entries = AppLogger.shared.snapshot()
+            recomputeCaches()
         }
-        .onReceive(NotificationCenter.default.publisher(for: AppLogger.didUpdateNotification)) { _ in
+        .onReceive(logUpdatePublisher) { _ in
             entries = AppLogger.shared.snapshot()
+            recomputeCaches()
         }
+        .onChange(of: selectedLevel) { _, _ in recomputeCaches() }
+        .onChange(of: selectedCategory) { _, _ in recomputeCaches() }
+        .onChange(of: searchText) { _, _ in recomputeCaches() }
     }
 
     private var filterBar: some View {
@@ -161,7 +172,7 @@ struct LogViewerView: View {
 
                 Divider().frame(height: 16)
 
-                ForEach(categories, id: \.self) { cat in
+                ForEach(cachedCategories, id: \.self) { cat in
                     Button {
                         selectedCategory = cat
                     } label: {

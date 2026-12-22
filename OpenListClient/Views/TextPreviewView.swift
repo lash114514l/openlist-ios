@@ -14,6 +14,7 @@ struct TextPreviewView: View {
     @State private var rawContent: String = ""
     @State private var displayContent: String = ""
     @State private var cachedLines: [String] = []
+    @State private var matchingLineIndices: Set<Int> = []
     @State private var encodingName: String = "UTF-8"
     @State private var isTruncated: Bool = false
     @State private var isLoading: Bool = true
@@ -27,6 +28,8 @@ struct TextPreviewView: View {
     @State private var resolvedShareURL: URL?
     @State private var showShare: Bool = false
     @State private var toastMessage: String?
+    @State private var activeLoadTask: Task<Void, Never>?
+    @State private var searchTask: Task<Void, Never>?
 
     private let directLimitBytes: Int64 = 2 * 1024 * 1024
     private let previewChunkBytes: Int = 512 * 1024
@@ -43,14 +46,6 @@ struct TextPreviewView: View {
         self.object = object
         self.directURLOverride = directURLOverride
         self.localFileURL = localFileURL
-    }
-
-    private var matchingLineCount: Int {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return 0 }
-        return cachedLines.reduce(0) { count, line in
-            count + (line.lowercased().contains(q) ? 1 : 0)
-        }
     }
 
     var body: some View {
@@ -74,7 +69,7 @@ struct TextPreviewView: View {
                         title: "无法预览",
                         description: errorMessage,
                         actionTitle: "重试",
-                        action: { Task { await loadContent(allowFullLargeFile: false) } }
+                        action: { startLoad(allowFullLargeFile: false) }
                     )
                 } else {
                     VStack(spacing: 0) {
@@ -105,9 +100,16 @@ struct TextPreviewView: View {
             .navigationTitle(object.name)
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchQuery, prompt: "文内搜索")
+            .onChange(of: searchQuery) { _, _ in
+                scheduleSearchUpdate()
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") {
+                        activeLoadTask?.cancel()
+                        searchTask?.cancel()
+                        dismiss()
+                    }
                 }
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     if object.isMarkdown {
@@ -121,7 +123,7 @@ struct TextPreviewView: View {
                     }
 
                     Menu {
-                        if object.isJSON {
+                        if object.isJSON && !isTruncated {
                             Button {
                                 prettyJSON.toggle()
                                 Task { await refreshDisplayContent() }
@@ -154,9 +156,9 @@ struct TextPreviewView: View {
                         Divider()
                         Button {
                             UIPasteboard.general.string = displayContent
-                            showToast("已复制全部文本")
+                            showToast(isTruncated ? "已复制当前预览内容" : "已复制全部文本")
                         } label: {
-                            Label("复制全文", systemImage: "doc.on.doc")
+                            Label(isTruncated ? "复制当前预览内容" : "复制全文", systemImage: "doc.on.doc")
                         }
                         if resolvedShareURL != nil {
                             Button {
@@ -167,7 +169,7 @@ struct TextPreviewView: View {
                         }
                         if isTruncated {
                             Button {
-                                Task { await loadContent(allowFullLargeFile: true) }
+                                startLoad(allowFullLargeFile: true)
                             } label: {
                                 Label("强行加载完整文件", systemImage: "arrow.down.doc")
                             }
@@ -182,11 +184,17 @@ struct TextPreviewView: View {
                     ActivityShareSheet(items: [url])
                 }
             }
-            .task {
+            .onAppear {
                 fontSize = CGFloat(appState.textPreviewFontSize)
                 wrapLines = appState.textPreviewWrapLines
                 renderMarkdown = object.isMarkdown
-                await loadContent(allowFullLargeFile: false)
+                startLoad(allowFullLargeFile: false)
+            }
+            .onDisappear {
+                activeLoadTask?.cancel()
+                activeLoadTask = nil
+                searchTask?.cancel()
+                searchTask = nil
             }
         }
     }
@@ -200,11 +208,11 @@ struct TextPreviewView: View {
                     badgePill(Formatters.byteCount(object.size), icon: "internaldrive")
                 }
                 if !searchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-                    badgePill("匹配 \(matchingLineCount) 行", icon: "magnifyingglass", tint: .cyan)
+                    badgePill("匹配 \(matchingLineIndices.count) 行", icon: "magnifyingglass", tint: .cyan)
                 }
                 if isTruncated {
                     Button {
-                        Task { await loadContent(allowFullLargeFile: true) }
+                        startLoad(allowFullLargeFile: true)
                     } label: {
                         badgePill("已截断前 512 KB · 点此加载全部", icon: "exclamationmark.circle.fill", tint: .orange)
                     }
@@ -240,13 +248,13 @@ struct TextPreviewView: View {
     }
 
     private var codeOrTextBody: some View {
-        let queryLower = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isMono = object.isCode || object.isJSON || object.isPlist
 
         return ScrollView([.vertical, wrapLines ? [] : .horizontal]) {
             LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(cachedLines.enumerated()), id: \.offset) { idx, line in
-                    let isMatch = !queryLower.isEmpty && line.lowercased().contains(queryLower)
+                ForEach(cachedLines.indices, id: \.self) { idx in
+                    let line = cachedLines[idx]
+                    let isMatch = matchingLineIndices.contains(idx)
                     HStack(alignment: .top, spacing: 10) {
                         if showLineNumbers {
                             Text("\(idx + 1)")
@@ -277,11 +285,22 @@ struct TextPreviewView: View {
         .adaptiveSoftScrollEdge()
     }
 
+    private func startLoad(allowFullLargeFile: Bool) {
+        activeLoadTask?.cancel()
+        activeLoadTask = Task {
+            await loadContent(allowFullLargeFile: allowFullLargeFile)
+        }
+    }
+
     private func loadContent(allowFullLargeFile: Bool) async {
         isLoading = true
         errorMessage = nil
         isTruncated = false
-        defer { isLoading = false }
+        defer {
+            if !Task.isCancelled {
+                isLoading = false
+            }
+        }
 
         // 1. Local file (offline or cached) — chunk large files unless user opted in
         if let localURL = localFileURL ?? OfflineManager.shared.localURL(serverID: server.id, path: filePath) {
@@ -304,6 +323,7 @@ struct TextPreviewView: View {
                     return .failure(error)
                 }
             }.value
+            guard !Task.isCancelled else { return }
             switch loadResult {
             case .success(let (data, truncated)):
                 await applyLoadedData(data, truncated: truncated)
@@ -313,7 +333,40 @@ struct TextPreviewView: View {
             return
         }
 
-        // 2. Remote fetch
+        // 2. Direct rclone Crypt decryption when inside a Crypt drive.
+        if directURLOverride == nil, let ctx = appState.cryptContext(for: server, path: filePath) {
+            resolvedShareURL = nil
+            let useRange = !allowFullLargeFile && (object.size <= 0 || object.size > directLimitBytes)
+            let maxBytes = useRange ? previewChunkBytes : 20 * 1024 * 1024
+            do {
+                let data = try await CryptLocalProxyServer.shared.fetchDecryptedData(
+                    server: ctx.server,
+                    adminToken: ctx.adminToken,
+                    virtualPath: filePath,
+                    filename: object.name,
+                    profile: ctx.profile,
+                    password: ctx.password,
+                    salt: ctx.salt,
+                    maxBytes: maxBytes
+                )
+                guard !Task.isCancelled else { return }
+                let truncated: Bool
+                if object.size > 0 {
+                    truncated = object.size > Int64(data.count)
+                } else {
+                    truncated = data.count >= maxBytes
+                }
+                await applyLoadedData(data, truncated: truncated)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = "解密加载失败：\(error.localizedDescription)"
+            }
+            return
+        }
+
+        // 3. Remote fetch
         guard let baseURL = server.baseURL, let api = appState.api(for: server) else {
             errorMessage = "服务器地址无效。"
             return
@@ -325,10 +378,12 @@ struct TextPreviewView: View {
             if let info = try? await api.getFile(path: filePath, password: folderPwd), !info.rawURL.isEmpty {
                 targetURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
             }
+            guard !Task.isCancelled else { return }
         }
         if targetURL == nil {
             targetURL = PathUtils.directDownloadURL(base: baseURL, path: filePath, sign: object.sign.isEmpty ? nil : object.sign)
         }
+        guard !Task.isCancelled else { return }
         guard let url = targetURL else {
             errorMessage = "无法解析文件地址。"
             return
@@ -340,12 +395,17 @@ struct TextPreviewView: View {
             let useRange = !allowFullLargeFile && (object.size <= 0 || object.size > directLimitBytes)
             if useRange {
                 let result = try await api.fetchRangeBytes(from: url, maxBytes: previewChunkBytes)
+                guard !Task.isCancelled else { return }
                 await applyLoadedData(result.data, truncated: result.isTruncated)
             } else {
                 let data = try await api.downloadData(from: url)
+                guard !Task.isCancelled else { return }
                 await applyLoadedData(data, truncated: false)
             }
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
     }
@@ -363,8 +423,9 @@ struct TextPreviewView: View {
         }
 
         let decoded = await Task.detached(priority: .userInitiated) {
-            TextEncodingDetector.decode(data)
+            TextEncodingDetector.decode(data, isTruncated: truncated)
         }.value
+        guard !Task.isCancelled else { return }
         guard let decoded else {
             errorMessage = "未能识别该文件的文本编码（可能是二进制文件）。"
             return
@@ -390,8 +451,34 @@ struct TextPreviewView: View {
             }
             return (output, output.components(separatedBy: "\n"))
         }.value
+        guard !Task.isCancelled else { return }
         displayContent = formatted
         cachedLines = splitLines
+        scheduleSearchUpdate()
+    }
+
+    private func scheduleSearchUpdate() {
+        searchTask?.cancel()
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            matchingLineIndices = []
+            return
+        }
+        let lines = cachedLines
+        searchTask = Task {
+            let matches = await Task.detached(priority: .userInitiated) { () -> Set<Int> in
+                var result = Set<Int>()
+                for idx in lines.indices {
+                    if Task.isCancelled { return [] }
+                    if lines[idx].localizedCaseInsensitiveContains(q) {
+                        result.insert(idx)
+                    }
+                }
+                return result
+            }.value
+            guard !Task.isCancelled else { return }
+            matchingLineIndices = matches
+        }
     }
 
     private func showToast(_ text: String) {
@@ -410,7 +497,9 @@ private struct MarkdownDocumentView: View {
     let markdown: String
     let baseFontSize: CGFloat
 
-    private enum Block: Identifiable {
+    @State private var blocks: [Block] = []
+
+    private enum Block: Identifiable, Sendable {
         case heading(id: Int, level: Int, text: String)
         case code(id: Int, language: String, body: String)
         case quote(id: Int, text: String)
@@ -431,7 +520,7 @@ private struct MarkdownDocumentView: View {
         }
     }
 
-    private var blocks: [Block] {
+    private static func parseBlocks(_ markdown: String) -> [Block] {
         var result: [Block] = []
         let lines = markdown.components(separatedBy: "\n")
         var i = 0
@@ -515,60 +604,73 @@ private struct MarkdownDocumentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        LazyVStack(alignment: .leading, spacing: 10) {
             ForEach(blocks) { block in
-                switch block {
-                case .heading(_, let level, let text):
-                    let size: CGFloat = level == 1 ? baseFontSize + 9 : (level == 2 ? baseFontSize + 5 : baseFontSize + 2)
-                    Text(inlineMarkdown(text))
-                        .font(.system(size: size, weight: .bold))
-                        .padding(.top, level == 1 ? 6 : 3)
-                        .textSelection(.enabled)
-                case .code(_, let language, let bodyText):
-                    VStack(alignment: .leading, spacing: 4) {
-                        if !language.isEmpty {
-                            Text(language.uppercased())
-                                .font(.caption2.bold())
-                                .foregroundColor(.secondary)
-                        }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            Text(bodyText)
-                                .font(.system(size: max(11, baseFontSize - 2), design: .monospaced))
-                                .textSelection(.enabled)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.06))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                case .quote(_, let text):
-                    HStack(alignment: .top, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(Color.accentColor.opacity(0.65))
-                            .frame(width: 3)
-                        Text(inlineMarkdown(text))
-                            .font(.system(size: baseFontSize - 1))
-                            .foregroundColor(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    .padding(.vertical, 2)
-                case .bullet(_, let text):
-                    HStack(alignment: .top, spacing: 8) {
-                        Text("•")
-                            .font(.system(size: baseFontSize, weight: .bold))
-                            .foregroundColor(.accentColor)
-                        Text(inlineMarkdown(text))
-                            .font(.system(size: baseFontSize))
-                            .textSelection(.enabled)
-                    }
-                case .divider:
-                    Divider().padding(.vertical, 4)
-                case .paragraph(_, let text):
-                    Text(inlineMarkdown(text))
-                        .font(.system(size: baseFontSize))
+                blockView(block)
+            }
+        }
+        .task(id: markdown) {
+            let source = markdown
+            let parsed = await Task.detached(priority: .userInitiated) {
+                Self.parseBlocks(source)
+            }.value
+            guard !Task.isCancelled else { return }
+            blocks = parsed
+        }
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: Block) -> some View {
+        switch block {
+        case .heading(_, let level, let text):
+            let size: CGFloat = level == 1 ? baseFontSize + 9 : (level == 2 ? baseFontSize + 5 : baseFontSize + 2)
+            Text(inlineMarkdown(text))
+                .font(.system(size: size, weight: .bold))
+                .padding(.top, level == 1 ? 6 : 3)
+                .textSelection(.enabled)
+        case .code(_, let language, let bodyText):
+            VStack(alignment: .leading, spacing: 4) {
+                if !language.isEmpty {
+                    Text(language.uppercased())
+                        .font(.caption2.bold())
+                        .foregroundColor(.secondary)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(bodyText)
+                        .font(.system(size: max(11, baseFontSize - 2), design: .monospaced))
                         .textSelection(.enabled)
                 }
             }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        case .quote(_, let text):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.accentColor.opacity(0.65))
+                    .frame(width: 3)
+                Text(inlineMarkdown(text))
+                    .font(.system(size: baseFontSize - 1))
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+            }
+            .padding(.vertical, 2)
+        case .bullet(_, let text):
+            HStack(alignment: .top, spacing: 8) {
+                Text("•")
+                    .font(.system(size: baseFontSize, weight: .bold))
+                    .foregroundColor(.accentColor)
+                Text(inlineMarkdown(text))
+                    .font(.system(size: baseFontSize))
+                    .textSelection(.enabled)
+            }
+        case .divider:
+            Divider().padding(.vertical, 4)
+        case .paragraph(_, let text):
+            Text(inlineMarkdown(text))
+                .font(.system(size: baseFontSize))
+                .textSelection(.enabled)
         }
     }
 

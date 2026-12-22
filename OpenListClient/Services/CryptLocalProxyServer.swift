@@ -29,6 +29,16 @@ actor DirectLinkCache {
         if entries.count > 256 {
             let now = Date()
             entries = entries.filter { $0.value.expiresAt > now }
+            if entries.count > 256 {
+                let overflow = entries.count - 256
+                let oldestKeys = entries
+                    .sorted { $0.value.expiresAt < $1.value.expiresAt }
+                    .prefix(overflow)
+                    .map(\.key)
+                for k in oldestKeys {
+                    entries.removeValue(forKey: k)
+                }
+            }
         }
     }
 
@@ -38,6 +48,174 @@ actor DirectLinkCache {
 
     func clearAll() {
         entries.removeAll()
+    }
+}
+
+/// Chunked per-task `URLSessionDataDelegate` that streams 16–64 KiB `Data` buffers directly from
+/// a shared pooled `URLSession` without byte-by-byte `AsyncBytes` overhead, rejecting unexpected
+/// full-file `200 OK` responses on headers and cancelling cleanly on Swift Task cancellation.
+private final class BoundedRangeFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let hardLimit: Int
+    private let rejectFull200: Bool
+    private let rejectLarge200: Bool
+
+    private weak var boundTask: URLSessionDataTask?
+    private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+    private var cancelled = false
+    private var receivedResponse: URLResponse?
+    private var buffer = Data()
+
+    init(hardLimit: Int, rejectFull200: Bool, rejectLarge200: Bool) {
+        self.hardLimit = max(1, hardLimit)
+        self.rejectFull200 = rejectFull200
+        self.rejectLarge200 = rejectLarge200
+        super.init()
+        self.buffer.reserveCapacity(min(self.hardLimit, 2 * 1024 * 1024))
+    }
+
+    func bind(task: URLSessionDataTask) {
+        lock.lock()
+        boundTask = task
+        lock.unlock()
+    }
+
+    func start(continuation: CheckedContinuation<(Data, URLResponse), Error>) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.continuation = continuation
+        let task = boundTask
+        lock.unlock()
+        task?.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let cont = continuation
+        continuation = nil
+        let task = boundTask
+        lock.unlock()
+        task?.cancel()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    private func finish(_ result: Result<(Data, URLResponse), Error>) {
+        lock.lock()
+        guard let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        continuation = nil
+        lock.unlock()
+        cont.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        if cancelled || continuation == nil {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        receivedResponse = response
+        lock.unlock()
+
+        guard let http = response as? HTTPURLResponse else {
+            finish(.success((Data(), response)))
+            completionHandler(.cancel)
+            return
+        }
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            // Do not buffer arbitrary error bodies.
+            finish(.success((Data(), response)))
+            completionHandler(.cancel)
+            return
+        }
+        if http.statusCode == 200 {
+            if rejectFull200 {
+                finish(.failure(NSError(
+                    domain: "CryptProxy",
+                    code: 6,
+                    userInfo: [NSLocalizedDescriptionKey: "上游未返回 206 Range"]
+                )))
+                completionHandler(.cancel)
+                return
+            }
+            let cl = http.expectedContentLength
+            if rejectLarge200 && cl > Int64(hardLimit) {
+                finish(.failure(NSError(
+                    domain: "CryptProxy",
+                    code: 6,
+                    userInfo: [NSLocalizedDescriptionKey: "上游忽略 Range 返回了完整大文件"]
+                )))
+                completionHandler(.cancel)
+                return
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+        var finishedPayload: (Data, URLResponse)?
+        lock.lock()
+        if cancelled || continuation == nil {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        let remaining = hardLimit - buffer.count
+        if remaining > 0 {
+            if data.count <= remaining {
+                buffer.append(data)
+            } else {
+                buffer.append(data.prefix(remaining))
+            }
+        }
+        if buffer.count >= hardLimit, let resp = receivedResponse {
+            finishedPayload = (buffer, resp)
+            buffer = Data()
+        }
+        lock.unlock()
+
+        if let payload = finishedPayload {
+            finish(.success(payload))
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        task.delegate = nil
+        lock.lock()
+        let isCancelled = cancelled
+        let resp = receivedResponse
+        let data = buffer
+        buffer = Data()
+        lock.unlock()
+
+        if let error {
+            if isCancelled || (error as NSError).code == NSURLErrorCancelled {
+                finish(.failure(CancellationError()))
+            } else {
+                finish(.failure(error))
+            }
+            return
+        }
+        if let resp {
+            finish(.success((data, resp)))
+        } else {
+            finish(.failure(URLError(.badServerResponse)))
+        }
     }
 }
 
@@ -78,6 +256,7 @@ actor CryptFileSession {
     private var blockCache: [UInt64: Data] = [:]
     private var cacheOrder: [UInt64] = []
     private let maxCachedBlocks = 256 // ~16 MB plaintext cache
+    private let maxBlocksPerFetch: UInt64 = 64 // 4 MiB per Range fetch
     private var lastFetchedEndBlock: UInt64?
     private var sequentialStreak: Int = 0
     private var linkCacheKey: String { "\(serverBase.absoluteString)|\(remoteEncryptedPath)" }
@@ -151,7 +330,12 @@ actor CryptFileSession {
             for (k, v) in activeHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
             do {
-                let (d, resp) = try await Self.fetchBoundedRangeData(session: httpSession, request: req, expectedMaxBytes: initialEnd + 1)
+                let (d, resp) = try await Self.fetchBoundedRangeData(
+                    session: httpSession,
+                    request: req,
+                    expectedMaxBytes: initialEnd + 1,
+                    rejectFull200: false
+                )
                 guard let http = resp as? HTTPURLResponse else {
                     throw OpenListAPIError.httpStatus(-1, "直连响应异常")
                 }
@@ -193,6 +377,18 @@ actor CryptFileSession {
         }
         guard data.count >= RcloneCryptEngine.fileHeaderSize, engine.checkMagic(data) else {
             throw NSError(domain: "CryptProxy", code: 2, userInfo: [NSLocalizedDescriptionKey: "不是有效的 RCLONE 加密文件头"])
+        }
+
+        // Reject chunked 200 OK responses lacking both Content-Range and Content-Length when
+        // truncated at initialEnd + 1, because the true total encrypted size cannot be inferred.
+        let hasContentRange = http.value(forHTTPHeaderField: "Content-Range") != nil
+        let hasContentLength = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) != nil
+        if http.statusCode == 200 && !hasContentRange && !hasContentLength && data.count >= initialEnd + 1 {
+            throw NSError(
+                domain: "CryptProxy",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "上游返回无长度 chunked 200 响应，无法确定加密文件大小"]
+            )
         }
 
         let encTotal = Self.parseTotalSize(from: http, fallbackCount: Int64(data.count))
@@ -243,8 +439,8 @@ actor CryptFileSession {
     }
 
     /// Reads and decrypts plaintext bytes in `[start, endInclusive]` directly from upstream.
-    /// Uses adaptive sequential read-ahead (256 KiB -> 1 MiB -> 2 MiB) so streaming callers like
-    /// `AetherEngine`'s `AVIO` make 16x-32x fewer HTTPS Range round-trips to Google Drive.
+    /// Captures all required blocks into a local dictionary so >16 MiB reads and concurrent
+    /// actor reentrancy can never lose blocks to LRU eviction before assembly.
     func readDecryptedRange(start: Int64, endInclusive: Int64) async throws -> Data {
         let meta = try await ensureMetadata()
         guard meta.plaintextSize > 0 else { return Data() }
@@ -258,52 +454,91 @@ actor CryptFileSession {
         let maxFileBlock = totalFileBlocks > 0 ? totalFileBlocks - 1 : 0
         let isSmallStreamRead = (lastBlock - firstBlock + 1) <= 4
 
-        // Fetch any missing contiguous block range in one Range request (with read-ahead for small stream reads).
+        // Snapshot already-cached blocks before any `await` so subsequent evictions cannot drop them.
+        var collected: [UInt64: Data] = [:]
+        collected.reserveCapacity(Int(lastBlock - firstBlock + 1))
+        var missingRanges: [(UInt64, UInt64)] = []
         var missingStart: UInt64?
+
         for b in firstBlock...lastBlock {
-            if blockCache[b] == nil {
-                if missingStart == nil { missingStart = b }
-            } else if let ms = missingStart {
-                try await fetchAndCacheBlocks(from: ms, to: b - 1)
-                missingStart = nil
+            if let cached = blockCache[b] {
+                collected[b] = cached
+                if let ms = missingStart {
+                    missingRanges.append((ms, b - 1))
+                    missingStart = nil
+                }
+            } else if missingStart == nil {
+                missingStart = b
             }
         }
         if let ms = missingStart {
-            var fetchEnd = lastBlock
-            if isSmallStreamRead {
-                let isSequential = (lastFetchedEndBlock != nil && ms == lastFetchedEndBlock! + 1)
-                    || (lastFetchedEndBlock != nil && ms > lastFetchedEndBlock! && ms <= lastFetchedEndBlock! + 2)
-                if isSequential {
-                    sequentialStreak = min(4, sequentialStreak + 1)
-                } else {
-                    sequentialStreak = 0
+            missingRanges.append((ms, lastBlock))
+        }
+
+        for (rangeIdx, range) in missingRanges.enumerated() {
+            let isLastMissingRange = (rangeIdx == missingRanges.count - 1)
+            var cursorBlock = range.0
+            while cursorBlock <= range.1 {
+                // Re-check blockCache after prior suspension points in case a concurrent caller populated it.
+                if let cached = blockCache[cursorBlock] {
+                    collected[cursorBlock] = cached
+                    cursorBlock += 1
+                    continue
                 }
-                let aheadBlocks: UInt64
-                switch sequentialStreak {
-                case 0: aheadBlocks = 4   // 256 KiB on cold/random seek
-                case 1: aheadBlocks = 16  // 1 MiB
-                default: aheadBlocks = 32 // 2 MiB on sustained sequential playback
-                }
-                let targetEnd = min(maxFileBlock, ms + aheadBlocks - 1)
-                if targetEnd > fetchEnd {
-                    // Never overshoot across already-cached blocks.
-                    var extended = fetchEnd
-                    var probe = fetchEnd + 1
-                    while probe <= targetEnd && blockCache[probe] == nil {
-                        extended = probe
-                        if probe == targetEnd { break }
-                        probe += 1
+                let subStart = cursorBlock
+                var subEnd = min(range.1, subStart + maxBlocksPerFetch - 1)
+                var probe = subStart + 1
+                while probe <= subEnd {
+                    if let cached = blockCache[probe] {
+                        collected[probe] = cached
+                        subEnd = probe - 1
+                        break
                     }
-                    fetchEnd = extended
+                    probe += 1
                 }
+
+                var fetchEnd = subEnd
+                if isSmallStreamRead && isLastMissingRange && subEnd == range.1 {
+                    let isSequential = (lastFetchedEndBlock != nil && subStart == lastFetchedEndBlock! + 1)
+                        || (lastFetchedEndBlock != nil && subStart > lastFetchedEndBlock! && subStart <= lastFetchedEndBlock! + 2)
+                    if isSequential {
+                        sequentialStreak = min(4, sequentialStreak + 1)
+                    } else {
+                        sequentialStreak = 0
+                    }
+                    let aheadBlocks: UInt64
+                    switch sequentialStreak {
+                    case 0: aheadBlocks = 4   // 256 KiB on cold/random seek
+                    case 1: aheadBlocks = 16  // 1 MiB
+                    default: aheadBlocks = 32 // 2 MiB on sustained sequential playback
+                    }
+                    let targetEnd = min(maxFileBlock, subStart + aheadBlocks - 1)
+                    if targetEnd > fetchEnd {
+                        var extended = fetchEnd
+                        var extProbe = fetchEnd + 1
+                        while extProbe <= targetEnd && blockCache[extProbe] == nil {
+                            extended = extProbe
+                            if extProbe == targetEnd { break }
+                            extProbe += 1
+                        }
+                        fetchEnd = extended
+                    }
+                }
+
+                let fetched = try await fetchAndCacheBlocks(from: subStart, to: fetchEnd)
+                for b in subStart...subEnd {
+                    if let blockData = fetched[b] {
+                        collected[b] = blockData
+                    }
+                }
+                cursorBlock = subEnd + 1
             }
-            try await fetchAndCacheBlocks(from: ms, to: fetchEnd)
         }
 
         var result = Data()
         result.reserveCapacity(wantedLen)
         for b in firstBlock...lastBlock {
-            guard let blockPT = blockCache[b] else {
+            guard let blockPT = collected[b] else {
                 throw NSError(domain: "CryptProxy", code: 5, userInfo: [NSLocalizedDescriptionKey: "解密块缺失 #\(b)"])
             }
             let blockOrigin = Int64(b) * Int64(RcloneCryptEngine.blockDataSize)
@@ -316,7 +551,7 @@ actor CryptFileSession {
         return result
     }
 
-    private func fetchAndCacheBlocks(from startBlock: UInt64, to endBlock: UInt64) async throws {
+    private func fetchAndCacheBlocks(from startBlock: UInt64, to endBlock: UInt64) async throws -> [UInt64: Data] {
         var meta = try await ensureMetadata()
         let encStart = Int64(RcloneCryptEngine.fileHeaderSize) + Int64(startBlock) * Int64(RcloneCryptEngine.blockSize)
         let encEndExcl = min(meta.encryptedSize, Int64(RcloneCryptEngine.fileHeaderSize) + Int64(endBlock + 1) * Int64(RcloneCryptEngine.blockSize))
@@ -341,7 +576,7 @@ actor CryptFileSession {
                     session: httpSession,
                     request: req,
                     expectedMaxBytes: expectedBytes,
-                    rejectUnrequestedFullBodyAtZero: encStart == 0
+                    rejectFull200: true
                 )
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
                 if (status == 401 || status == 403) && !authRetried {
@@ -355,11 +590,24 @@ actor CryptFileSession {
                     try await Task.sleep(nanoseconds: UInt64(transientAttempt) * 250_000_000)
                     continue
                 }
-                guard status == 206 || status == 200 else {
+                guard status == 206 else {
+                    if status == 200 {
+                        throw NSError(domain: "CryptProxy", code: 6, userInfo: [NSLocalizedDescriptionKey: "上游未返回 206 Range"])
+                    }
                     throw OpenListAPIError.httpStatus(status, "直连拉取密文块失败")
                 }
-                if status == 200 && encStart > 0 {
-                    throw NSError(domain: "CryptProxy", code: 6, userInfo: [NSLocalizedDescriptionKey: "上游未返回 206 Range"])
+                if data.count != expectedBytes {
+                    if transientAttempt < 2 {
+                        transientAttempt += 1
+                        AppLogger.shared.warn("Crypt", "Short range read (\(data.count)/\(expectedBytes)), retry \(transientAttempt)/2")
+                        try await Task.sleep(nanoseconds: UInt64(transientAttempt) * 250_000_000)
+                        continue
+                    }
+                    throw NSError(
+                        domain: "CryptProxy",
+                        code: 7,
+                        userInfo: [NSLocalizedDescriptionKey: "密文块长度不足 (\(data.count)/\(expectedBytes))"]
+                    )
                 }
                 ctData = data
                 succeeded = true
@@ -379,6 +627,8 @@ actor CryptFileSession {
             throw OpenListAPIError.httpStatus(-1, "直连拉取密文块重试耗尽")
         }
 
+        var decryptedBlocks: [UInt64: Data] = [:]
+        decryptedBlocks.reserveCapacity(Int(endBlock - startBlock + 1))
         var offset = 0
         for b in startBlock...endBlock {
             let expectedCT = min(RcloneCryptEngine.blockSize, ctData.count - offset)
@@ -390,42 +640,37 @@ actor CryptFileSession {
                 throw NSError(domain: "CryptProxy", code: 8, userInfo: [NSLocalizedDescriptionKey: "XSalsa20-Poly1305 解密校验失败（密钥或密文异常）"])
             }
             storeBlock(pt, for: b)
+            decryptedBlocks[b] = pt
             offset += expectedCT
         }
         lastFetchedEndBlock = endBlock
+        return decryptedBlocks
     }
 
     private static func fetchBoundedRangeData(
         session: URLSession,
         request: URLRequest,
         expectedMaxBytes: Int,
-        rejectUnrequestedFullBodyAtZero: Bool = false
+        rejectFull200: Bool = false
     ) async throws -> (Data, URLResponse) {
-        let (bytes, resp) = try await session.bytes(for: request)
-        guard let http = resp as? HTTPURLResponse else {
-            return (Data(), resp)
-        }
-        guard http.statusCode == 200 || http.statusCode == 206 else {
-            // Do not buffer arbitrary error bodies.
-            return (Data(), resp)
-        }
         let hardLimit = max(expectedMaxBytes, 64 * 1024)
-        if http.statusCode == 200 {
-            let cl = http.expectedContentLength
-            if cl > Int64(hardLimit) && (rejectUnrequestedFullBodyAtZero || expectedMaxBytes <= 512 * 1024) {
-                throw NSError(domain: "CryptProxy", code: 6, userInfo: [NSLocalizedDescriptionKey: "上游忽略 Range 返回了完整大文件"])
+        let delegate = BoundedRangeFetchDelegate(
+            hardLimit: hardLimit,
+            rejectFull200: rejectFull200,
+            rejectLarge200: expectedMaxBytes <= 512 * 1024
+        )
+        let task = session.dataTask(with: request)
+        delegate.bind(task: task)
+        task.delegate = delegate
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(continuation: continuation)
             }
+        } onCancel: {
+            task.cancel()
+            delegate.cancel()
         }
-        var out = Data()
-        out.reserveCapacity(min(hardLimit, 2 * 1024 * 1024))
-        for try await byte in bytes {
-            if Task.isCancelled { throw CancellationError() }
-            if out.count >= hardLimit {
-                break
-            }
-            out.append(byte)
-        }
-        return (out, resp)
     }
 
     private static func isTransientNetworkError(_ error: Error) -> Bool {
@@ -499,6 +744,18 @@ actor CryptFileSession {
 final class CryptLocalProxyServer: @unchecked Sendable {
     static let shared = CryptLocalProxyServer()
 
+    private struct ActiveConnectionEntry {
+        let connection: NWConnection
+        var sessionID: String?
+        var task: Task<Void, Never>?
+    }
+
+    private enum ParsedRange {
+        case none
+        case satisfiable(start: Int64, end: Int64)
+        case unsatisfiable
+    }
+
     private let queue = DispatchQueue(label: "com.openlistclient.cryptproxy", qos: .userInitiated)
     private let lock = NSLock()
     private var listener: NWListener?
@@ -507,6 +764,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
     private var listenerWaiters: [CheckedContinuation<UInt16, Error>] = []
     private var sessions: [String: CryptFileSession] = [:]
     private var sessionOrder: [String] = []
+    private var activeConnections: [UUID: ActiveConnectionEntry] = [:]
     private let maxSessions = 12
     private let chunkBatchBytes: Int64 = 1024 * 1024 // Stream in 1 MiB decrypted slices
 
@@ -548,16 +806,30 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         _ = try await session.ensureMetadata()
 
         let activePort = try await ensureListenerStarted()
+        var evictedSessions: [CryptFileSession] = []
+        var evictedConnections: [ActiveConnectionEntry] = []
         lock.lock()
         sessions[sid] = session
         sessionOrder.append(sid)
         while sessionOrder.count > maxSessions {
             let old = sessionOrder.removeFirst()
             if let oldSess = sessions.removeValue(forKey: old) {
-                Task { await oldSess.invalidate() }
+                evictedSessions.append(oldSess)
+            }
+            for (cid, entry) in activeConnections where entry.sessionID == old {
+                evictedConnections.append(entry)
+                activeConnections.removeValue(forKey: cid)
             }
         }
         lock.unlock()
+
+        for entry in evictedConnections {
+            entry.task?.cancel()
+            entry.connection.cancel()
+        }
+        for oldSess in evictedSessions {
+            Task { await oldSess.invalidate() }
+        }
 
         let encodedName = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "video.mp4"
         guard let localURL = URL(string: "http://127.0.0.1:\(activePort)/crypt/\(sid)/\(encodedName)") else {
@@ -594,10 +866,25 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         )
         defer { Task { await session.invalidate() } }
         let meta = try await session.ensureMetadata()
-        let end = min(meta.plaintextSize - 1, Int64(maxBytes - 1))
+        let end = min(meta.plaintextSize - 1, Int64(max(1, maxBytes) - 1))
         guard end >= 0 else { return Data() }
-        // Fetch remaining cover/image bytes in a single Range request instead of serial 1 MiB RTTs.
-        return try await session.readDecryptedRange(start: 0, endInclusive: end)
+
+        // Read in bounded 4 MiB chunks so large images don't churn the 16 MiB block cache.
+        let chunkSize: Int64 = 4 * 1024 * 1024
+        var result = Data()
+        result.reserveCapacity(Int(end + 1))
+        var cursor: Int64 = 0
+        while cursor <= end {
+            try Task.checkCancellation()
+            let sliceEnd = min(end, cursor + chunkSize - 1)
+            let chunk = try await session.readDecryptedRange(start: cursor, endInclusive: sliceEnd)
+            guard !chunk.isEmpty else {
+                throw NSError(domain: "CryptProxy", code: 7, userInfo: [NSLocalizedDescriptionKey: "解密数据读取提前结束"])
+            }
+            result.append(chunk)
+            cursor += Int64(chunk.count)
+        }
+        return result
     }
 
     func downloadDecryptedToFile(
@@ -632,7 +919,13 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         try? fm.removeItem(at: destinationURL)
         fm.createFile(atPath: destinationURL.path, contents: nil)
         let handle = try FileHandle(forWritingTo: destinationURL)
-        defer { try? handle.close() }
+        var completed = false
+        defer {
+            try? handle.close()
+            if !completed {
+                try? fm.removeItem(at: destinationURL)
+            }
+        }
 
         var cursor: Int64 = 0
         let total = meta.plaintextSize
@@ -640,18 +933,32 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             try Task.checkCancellation()
             let batchEnd = min(total - 1, cursor + chunkBatchBytes - 1)
             let chunk = try await session.readDecryptedRange(start: cursor, endInclusive: batchEnd)
+            guard !chunk.isEmpty else {
+                throw NSError(domain: "CryptProxy", code: 7, userInfo: [NSLocalizedDescriptionKey: "解密下载提前结束"])
+            }
             try handle.write(contentsOf: chunk)
             cursor += Int64(chunk.count)
             onProgress(cursor, total)
         }
+        completed = true
         return total
     }
 
     func releaseSession(id: String) {
+        var matchingEntries: [ActiveConnectionEntry] = []
         lock.lock()
         let removed = sessions.removeValue(forKey: id)
         sessionOrder.removeAll { $0 == id }
+        for (cid, entry) in activeConnections where entry.sessionID == id {
+            matchingEntries.append(entry)
+            activeConnections.removeValue(forKey: cid)
+        }
         lock.unlock()
+
+        for entry in matchingEntries {
+            entry.task?.cancel()
+            entry.connection.cancel()
+        }
         if let removed {
             Task { await removed.invalidate() }
         }
@@ -661,6 +968,13 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return sessions[id]
+    }
+
+    private func removeTrackedConnection(_ connID: UUID) {
+        lock.lock()
+        let entry = activeConnections.removeValue(forKey: connID)
+        lock.unlock()
+        entry?.task?.cancel()
     }
 
     private func ensureListenerStarted() async throws -> UInt16 {
@@ -729,21 +1043,39 @@ final class CryptLocalProxyServer: @unchecked Sendable {
                                 finishAll(.success(boundPort))
                             } else {
                                 self.lock.lock()
-                                self.listener = nil
-                                self.port = 0
+                                if self.listener === nwListener {
+                                    self.listener = nil
+                                    self.port = 0
+                                }
                                 self.lock.unlock()
+                                nwListener.cancel()
                                 finishAll(.failure(NSError(domain: "CryptProxy", code: 21, userInfo: [NSLocalizedDescriptionKey: "本地代理端口绑定失败"])))
                             }
+                        case .waiting(let err):
+                            AppLogger.shared.warn("Crypt", "Local proxy listener waiting: \(err.localizedDescription); resetting listener")
+                            self.lock.lock()
+                            if self.listener === nwListener {
+                                self.listener = nil
+                                self.port = 0
+                            }
+                            self.lock.unlock()
+                            nwListener.cancel()
+                            finishAll(.failure(err))
                         case .failed(let err):
                             self.lock.lock()
-                            self.listener = nil
-                            self.port = 0
+                            if self.listener === nwListener {
+                                self.listener = nil
+                                self.port = 0
+                            }
                             self.lock.unlock()
+                            nwListener.cancel()
                             finishAll(.failure(err))
                         case .cancelled:
                             self.lock.lock()
-                            self.listener = nil
-                            self.port = 0
+                            if self.listener === nwListener {
+                                self.listener = nil
+                                self.port = 0
+                            }
                             self.lock.unlock()
                             finishAll(.failure(CancellationError()))
                         default:
@@ -766,17 +1098,31 @@ final class CryptLocalProxyServer: @unchecked Sendable {
     }
 
     private func handleConnection(_ connection: NWConnection) {
+        let connID = UUID()
+        lock.lock()
+        activeConnections[connID] = ActiveConnectionEntry(connection: connection, sessionID: nil, task: nil)
+        lock.unlock()
+
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.removeTrackedConnection(connID)
+            default:
+                break
+            }
+        }
         connection.start(queue: queue)
-        receiveHTTPRequest(on: connection, buffer: Data())
+        receiveHTTPRequest(on: connection, connID: connID, buffer: Data())
     }
 
-    private func receiveHTTPRequest(on connection: NWConnection, buffer: Data) {
+    private func receiveHTTPRequest(on connection: NWConnection, connID: UUID, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
             guard let self else {
                 connection.cancel()
                 return
             }
             if error != nil {
+                self.removeTrackedConnection(connID)
                 connection.cancel()
                 return
             }
@@ -785,18 +1131,29 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             if let range = acc.range(of: Data("\r\n\r\n".utf8)) {
                 let headerData = acc[..<range.lowerBound]
                 let headerText = String(decoding: headerData, as: UTF8.self)
-                Task {
-                    await self.processRequest(headerText, on: connection)
+                let task = Task { [weak self] in
+                    guard let self else { return }
+                    await self.processRequest(headerText, on: connection, connID: connID)
                 }
+                self.lock.lock()
+                if self.activeConnections[connID] != nil {
+                    self.activeConnections[connID]?.task = task
+                } else {
+                    task.cancel()
+                }
+                self.lock.unlock()
             } else if isComplete || acc.count > 65536 {
+                self.removeTrackedConnection(connID)
                 connection.cancel()
             } else {
-                self.receiveHTTPRequest(on: connection, buffer: acc)
+                self.receiveHTTPRequest(on: connection, connID: connID, buffer: acc)
             }
         }
     }
 
-    private func processRequest(_ rawHeaders: String, on connection: NWConnection) async {
+    private func processRequest(_ rawHeaders: String, on connection: NWConnection, connID: UUID) async {
+        defer { removeTrackedConnection(connID) }
+
         let lines = rawHeaders.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else {
             sendSimple(connection, status: "400 Bad Request")
@@ -812,12 +1169,24 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             sendSimple(connection, status: "405 Method Not Allowed")
             return
         }
-        let pathParts = String(parts[1]).split(separator: "?")[0].split(separator: "/")
-        guard pathParts.count >= 2, pathParts[0] == "crypt",
-              let session = lookupSession(String(pathParts[1])) else {
+        let rawTarget = String(parts[1])
+        let pathOnly = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        let pathParts = pathOnly.split(separator: "/")
+        guard pathParts.count >= 2, pathParts[0] == "crypt" else {
             sendSimple(connection, status: "404 Not Found")
             return
         }
+        let sessionID = String(pathParts[1])
+        guard let session = lookupSession(sessionID) else {
+            sendSimple(connection, status: "404 Not Found")
+            return
+        }
+
+        lock.lock()
+        if activeConnections[connID] != nil {
+            activeConnections[connID]?.sessionID = sessionID
+        }
+        lock.unlock()
 
         var rangeHeader: String?
         for line in lines.dropFirst() {
@@ -830,14 +1199,31 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             }
         }
 
+        var headersSent = false
         do {
+            try Task.checkCancellation()
             let meta = try await session.ensureMetadata()
             let total = meta.plaintextSize
             let parsedRange = Self.parseRange(rangeHeader, total: total)
-            let start = parsedRange?.start ?? 0
-            let end = parsedRange?.end ?? max(0, total - 1)
+
+            let start: Int64
+            let end: Int64
+            let isPartial: Bool
+            switch parsedRange {
+            case .none:
+                start = 0
+                end = max(0, total - 1)
+                isPartial = false
+            case .satisfiable(let s, let e):
+                start = s
+                end = e
+                isPartial = true
+            case .unsatisfiable:
+                sendRangeNotSatisfiable(connection, total: total)
+                return
+            }
+
             let contentLength = total == 0 ? 0 : (end - start + 1)
-            let isPartial = (parsedRange != nil)
 
             var responseHead = "HTTP/1.1 \(isPartial ? "206 Partial Content" : "200 OK")\r\n"
             responseHead += "Content-Type: \(meta.mimeType)\r\n"
@@ -848,6 +1234,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             }
             responseHead += "Connection: close\r\n\r\n"
 
+            headersSent = true
             guard await sendData(Data(responseHead.utf8), on: connection) else {
                 connection.cancel()
                 return
@@ -860,6 +1247,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
 
             var cursor = start
             while cursor <= end {
+                try Task.checkCancellation()
                 let batchEnd = min(end, cursor + chunkBatchBytes - 1)
                 let decrypted = try await session.readDecryptedRange(start: cursor, endInclusive: batchEnd)
                 if !(await sendData(decrypted, on: connection)) {
@@ -872,13 +1260,26 @@ final class CryptLocalProxyServer: @unchecked Sendable {
                 connection.cancel()
             })
         } catch {
-            AppLogger.shared.error("Crypt", "Proxy request failed: \(error.localizedDescription)")
-            sendSimple(connection, status: "502 Bad Gateway")
+            if !(error is CancellationError || Task.isCancelled) {
+                AppLogger.shared.error("Crypt", "Proxy request failed: \(error.localizedDescription)")
+            }
+            if headersSent || error is CancellationError || Task.isCancelled {
+                connection.cancel()
+            } else {
+                sendSimple(connection, status: "502 Bad Gateway")
+            }
         }
     }
 
     private func sendSimple(_ connection: NWConnection, status: String) {
         let resp = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    private func sendRangeNotSatisfiable(_ connection: NWConnection, total: Int64) {
+        let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\((max(0, total)))\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
             connection.cancel()
         })
@@ -892,18 +1293,33 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         }
     }
 
-    private static func parseRange(_ header: String?, total: Int64) -> (start: Int64, end: Int64)? {
-        guard let header, header.lowercased().hasPrefix("bytes="), total > 0 else { return nil }
-        let spec = header.dropFirst(6).split(separator: ",")[0].trimmingCharacters(in: .whitespaces)
-        let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
-        guard bounds.count == 2 else { return nil }
-        if bounds[0].isEmpty, let suffix = Int64(bounds[1]), suffix > 0 {
-            let start = max(0, total - suffix)
-            return (start, total - 1)
+    private static func parseRange(_ header: String?, total: Int64) -> ParsedRange {
+        guard let rawHeader = header?.trimmingCharacters(in: .whitespaces), !rawHeader.isEmpty else {
+            return .none
         }
-        guard let start = Int64(bounds[0]), start >= 0, start < total else { return nil }
-        let end = bounds[1].isEmpty ? (total - 1) : min(total - 1, Int64(bounds[1]) ?? (total - 1))
-        guard end >= start else { return nil }
-        return (start, end)
+        guard rawHeader.lowercased().hasPrefix("bytes=") else {
+            return .none
+        }
+        guard total > 0 else { return .unsatisfiable }
+        let afterPrefix = rawHeader.dropFirst(6)
+        guard let firstSpec = afterPrefix.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false).first else {
+            return .unsatisfiable
+        }
+        let spec = firstSpec.trimmingCharacters(in: .whitespaces)
+        let bounds = spec.split(separator: "-", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        guard bounds.count == 2 else { return .unsatisfiable }
+        if bounds[0].isEmpty {
+            guard let suffix = Int64(bounds[1]), suffix > 0 else { return .unsatisfiable }
+            let start = max(0, total - suffix)
+            return .satisfiable(start: start, end: total - 1)
+        }
+        guard let start = Int64(bounds[0]), start >= 0, start < total else { return .unsatisfiable }
+        if bounds[1].isEmpty {
+            return .satisfiable(start: start, end: total - 1)
+        }
+        guard let reqEnd = Int64(bounds[1]), reqEnd >= start else { return .unsatisfiable }
+        return .satisfiable(start: start, end: min(total - 1, reqEnd))
     }
 }

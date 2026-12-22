@@ -15,6 +15,7 @@ struct MediaLibraryView: View {
     @State private var loadGeneration: Int = 0
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
+    @State private var paginationError: String?
     @State private var selectedItem: MediaLibraryItem?
 
     private var posterColumns: [GridItem] {
@@ -71,11 +72,29 @@ struct MediaLibraryView: View {
                             }
                             .padding(14)
 
+                            if let paginationError {
+                                Label(paginationError, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundColor(.red)
+                                    .padding(.horizontal, 16)
+                                    .padding(.bottom, 8)
+                            }
+
                             if Int64(items.count) < totalCount {
-                                Button("加载更多") {
+                                Button {
                                     Task { await loadMedia(reset: false) }
+                                } label: {
+                                    if isLoading {
+                                        HStack(spacing: 8) {
+                                            ProgressView()
+                                            Text("加载中...")
+                                        }
+                                    } else {
+                                        Text("加载更多")
+                                    }
                                 }
                                 .adaptiveGlassButton(prominent: false)
+                                .disabled(isLoading)
                                 .padding(.bottom, 24)
                             }
                         }
@@ -86,6 +105,13 @@ struct MediaLibraryView: View {
             .navigationTitle("媒体库海报墙")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $keyword, prompt: "搜索影片 / 剧集 / 图片")
+            .onChange(of: keyword) { oldVal, newVal in
+                let oldTrimmed = oldVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                let newTrimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !oldTrimmed.isEmpty && newTrimmed.isEmpty {
+                    Task { await loadMedia(reset: true) }
+                }
+            }
             .onSubmit(of: .search) {
                 Task { await loadMedia(reset: true) }
             }
@@ -101,6 +127,14 @@ struct MediaLibraryView: View {
                     coverURL: resolvedCoverURL(for: item)
                 )
             }
+            .alert("加载失败", isPresented: Binding(
+                get: { paginationError != nil },
+                set: { if !$0 { paginationError = nil } }
+            )) {
+                Button("确定", role: .cancel) { paginationError = nil }
+            } message: {
+                Text(paginationError ?? "")
+            }
             .task {
                 if let api = appState.api(for: server) {
                     status = try? await api.fetchMediaStatus()
@@ -115,7 +149,12 @@ struct MediaLibraryView: View {
             ZStack(alignment: .topTrailing) {
                 Color.clear
                     .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                    .overlay(posterImage(url: resolvedCoverURL(for: item)))
+                    .overlay(
+                        AuthenticatedPosterImage(
+                            server: server,
+                            url: resolvedCoverURL(for: item)
+                        )
+                    )
                     .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
@@ -140,41 +179,12 @@ struct MediaLibraryView: View {
                 .foregroundColor(.primary)
                 .lineLimit(1)
 
-            if !item.displayYear.isEmpty {
-                Text(item.displayYear)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.secondary)
-            }
+            Text(item.displayYear.isEmpty ? " " : item.displayYear)
+                .font(.caption2.monospacedDigit())
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .opacity(item.displayYear.isEmpty ? 0 : 1)
         }
-    }
-
-    @ViewBuilder
-    private func posterImage(url: URL?) -> some View {
-        if let url {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().aspectRatio(contentMode: .fill)
-                default:
-                    posterPlaceholder
-                }
-            }
-        } else {
-            posterPlaceholder
-        }
-    }
-
-    private var posterPlaceholder: some View {
-        LinearGradient(
-            colors: [Color(red: 0.10, green: 0.16, blue: 0.30), Color(red: 0.06, green: 0.10, blue: 0.20)],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-        .overlay(
-            Image(systemName: "film")
-                .font(.title2)
-                .foregroundColor(.white.opacity(0.3))
-        )
     }
 
     private func resolvedCoverURL(for item: MediaLibraryItem) -> URL? {
@@ -206,6 +216,7 @@ struct MediaLibraryView: View {
             items = []
             errorMessage = nil
         }
+        paginationError = nil
         isLoading = true
         defer {
             if gen == loadGeneration {
@@ -229,7 +240,77 @@ struct MediaLibraryView: View {
             totalCount = page.total
         } catch {
             guard gen == loadGeneration else { return }
-            errorMessage = error.localizedDescription
+            if items.isEmpty {
+                errorMessage = error.localizedDescription
+            } else {
+                paginationError = "加载更多失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+private struct AuthenticatedPosterImage: View {
+    @EnvironmentObject private var appState: AppState
+    let server: ServerConfig
+    let url: URL?
+
+    @State private var image: UIImage?
+
+    private var cacheKey: String? {
+        guard let url else { return nil }
+        return "media_poster|\(server.id.uuidString)|\(url.absoluteString)"
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.10, green: 0.16, blue: 0.30), Color(red: 0.06, green: 0.10, blue: 0.20)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .overlay(
+                Image(systemName: "film")
+                    .font(.title2)
+                    .foregroundColor(.white.opacity(0.3))
+            )
+
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            }
+        }
+        .onAppear {
+            if image == nil, let key = cacheKey {
+                image = DiskImageCache.shared.memoryImage(forKey: key)
+            }
+        }
+        .task(id: cacheKey) {
+            guard let url, let key = cacheKey else {
+                image = nil
+                return
+            }
+            if let mem = DiskImageCache.shared.memoryImage(forKey: key) {
+                image = mem
+                return
+            }
+            let diskHit = await Task.detached(priority: .utility) {
+                DiskImageCache.shared.image(forKey: key)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let diskHit {
+                image = diskHit
+                return
+            }
+            guard let api = appState.api(for: server) else { return }
+            guard let data = try? await api.downloadData(from: url) else { return }
+            guard !Task.isCancelled else { return }
+            let decoded = await Task.detached(priority: .utility) {
+                ThumbnailLoader.downsample(data: data, maxPixelSize: 640) ?? UIImage(data: data)
+            }.value
+            guard !Task.isCancelled, let decoded else { return }
+            DiskImageCache.shared.store(decoded, forKey: key)
+            image = decoded
         }
     }
 }
@@ -245,6 +326,7 @@ private struct MediaItemDetailSheet: View {
     @State private var videoPresentation: VideoPresentation?
     @State private var galleryPresentation: GalleryPresentation?
     @State private var isFavoritedOnServer: Bool = false
+    @State private var isLoadingEpisode: Bool = false
     @State private var statusMessage: String?
 
     var body: some View {
@@ -257,20 +339,9 @@ private struct MediaItemDetailSheet: View {
                         HStack(alignment: .top, spacing: 16) {
                             Color.clear
                                 .frame(width: 112, height: 168)
-                                .overlay {
-                                    if let coverURL {
-                                        AsyncImage(url: coverURL) { phase in
-                                            switch phase {
-                                            case .success(let image):
-                                                image.resizable().aspectRatio(contentMode: .fill)
-                                            default:
-                                                Color.secondary.opacity(0.2)
-                                            }
-                                        }
-                                    } else {
-                                        Color.secondary.opacity(0.2)
-                                    }
-                                }
+                                .overlay(
+                                    AuthenticatedPosterImage(server: server, url: coverURL)
+                                )
                                 .clipped()
                                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
@@ -298,10 +369,16 @@ private struct MediaItemDetailSheet: View {
                                     Button {
                                         Task { await playEpisode(index: item.parsedEpisodes.first?.index ?? 0) }
                                     } label: {
-                                        Label(item.mediaType == "image" ? "查看" : "播放", systemImage: "play.fill")
-                                            .font(.subheadline.weight(.semibold))
+                                        if isLoadingEpisode {
+                                            ProgressView()
+                                                .padding(.horizontal, 8)
+                                        } else {
+                                            Label(item.mediaType == "image" ? "查看" : "播放", systemImage: "play.fill")
+                                                .font(.subheadline.weight(.semibold))
+                                        }
                                     }
                                     .adaptiveGlassButton(prominent: true)
+                                    .disabled(isLoadingEpisode)
 
                                     Button {
                                         Task { await toggleServerFavorite() }
@@ -346,6 +423,7 @@ private struct MediaItemDetailSheet: View {
                                                 .adaptiveGlassCapsule(interactive: true)
                                         }
                                         .buttonStyle(.plain)
+                                        .disabled(isLoadingEpisode)
                                     }
                                 }
                             }
@@ -396,19 +474,49 @@ private struct MediaItemDetailSheet: View {
     }
 
     private func playEpisode(index: Int) async {
+        guard !isLoadingEpisode else { return }
         guard let api = appState.api(for: server) else { return }
+        isLoadingEpisode = true
+        statusMessage = nil
+        defer { isLoadingEpisode = false }
         do {
             let stream = try await api.mediaStreamURL(itemID: item.id, episode: index)
             let resolvedPath = stream.path.isEmpty ? item.fullPath : stream.path
             let dir = PathUtils.parentDirectory(of: resolvedPath)
+            let fileLeaf = (resolvedPath as NSString).lastPathComponent
+            let displayName = stream.name.isEmpty ? fileLeaf : stream.name
+            let rawName = (!fileLeaf.isEmpty && displayName != fileLeaf) ? fileLeaf : nil
             let obj = OpenListObject(
-                name: stream.name.isEmpty ? (resolvedPath as NSString).lastPathComponent : stream.name,
+                name: displayName,
                 size: item.fileSize,
                 isDir: false,
-                type: item.mediaType == "image" ? OpenListFileKind.image.rawValue : OpenListFileKind.video.rawValue
+                type: item.mediaType == "image" ? OpenListFileKind.image.rawValue : OpenListFileKind.video.rawValue,
+                rawName: rawName
             )
             if item.mediaType == "image" {
                 galleryPresentation = GalleryPresentation(server: server, items: [obj], startIndex: 0, directoryPath: dir)
+            } else if appState.preferredPlayer != .system {
+                guard let base = server.baseURL else {
+                    statusMessage = "服务器地址无效。"
+                    return
+                }
+                var streamURL: URL? = stream.url.isEmpty ? nil : PathUtils.resolveMediaURL(stream.url, serverBase: base)
+                if streamURL == nil {
+                    let folderPwd = appState.folderPassword(serverID: server.id, path: dir)
+                    if let info = try? await api.getFile(path: resolvedPath, password: folderPwd), !info.rawURL.isEmpty {
+                        streamURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: base)
+                    } else {
+                        streamURL = PathUtils.directDownloadURL(base: base, path: resolvedPath, sign: nil)
+                    }
+                }
+                guard let url = streamURL else {
+                    statusMessage = "无法解析外部播放器直链。"
+                    return
+                }
+                appState.recordHistory(server: server, path: resolvedPath, object: obj)
+                if !ExternalPlayerLauncher.open(appState.preferredPlayer, streamURL: url) {
+                    statusMessage = "未安装 \(appState.preferredPlayer.displayName)，或无法调起外部播放器。"
+                }
             } else {
                 videoPresentation = VideoPresentation(server: server, playlist: [obj], startIndex: 0, directoryPath: dir)
             }

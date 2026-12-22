@@ -26,6 +26,7 @@ struct ArchiveBrowserView: View {
     @State private var errorMessage: String?
 
     @State private var previewPresentation: GenericFilePreviewPresentation?
+    @State private var nestedArchiveFallback: GenericFilePreviewPresentation?
     @State private var comicReaderPresentation: ComicArchivePresentation?
     @State private var toastMessage: String?
 
@@ -191,6 +192,15 @@ struct ArchiveBrowserView: View {
             .fullScreenCover(item: $previewPresentation) { pres in
                 GenericFilePreviewDispatcher(presentation: pres)
             }
+            .sheet(item: $nestedArchiveFallback) { pres in
+                FileDetailFallbackSheet(
+                    server: pres.server,
+                    filePath: pres.filePath,
+                    object: pres.object,
+                    directURLOverride: pres.directURLOverride,
+                    localFileURL: pres.localFileURL
+                )
+            }
             .fullScreenCover(item: $comicReaderPresentation) { comic in
                 ArchiveComicReaderView(
                     server: server,
@@ -325,7 +335,13 @@ struct ArchiveBrowserView: View {
               var comps = URLComponents(url: resolvedBase, resolvingAgainstBaseURL: false) else {
             return nil
         }
-        var items = [URLQueryItem(name: "inner", value: PathUtils.normalizePath(innerPath))]
+        var items = comps.queryItems ?? []
+        items.removeAll { item in
+            item.name == "inner"
+                || (item.name == "pass" && !archivePassword.isEmpty)
+                || (item.name == "sign" && !archiveSign.isEmpty)
+        }
+        items.append(URLQueryItem(name: "inner", value: PathUtils.normalizePath(innerPath)))
         if !archivePassword.isEmpty {
             items.append(URLQueryItem(name: "pass", value: archivePassword))
         }
@@ -352,12 +368,17 @@ struct ArchiveBrowserView: View {
             return
         }
         let syntheticPath = "\(archivePath)!\(innerPath)"
-        previewPresentation = GenericFilePreviewPresentation(
+        let pres = GenericFilePreviewPresentation(
             server: server,
             filePath: syntheticPath,
             object: entry,
             directURLOverride: url
         )
+        if entry.isArchive || entry.category == .archive {
+            nestedArchiveFallback = pres
+        } else {
+            previewPresentation = pres
+        }
     }
 
     private func openComicReader(startIndex: Int) {
@@ -384,6 +405,21 @@ private struct ComicArchivePresentation: Identifiable {
     let id = UUID()
     let pages: [ComicPageItem]
     let startIndex: Int
+}
+
+private enum ComicPageImageCache {
+    static let shared: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 12
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+
+    static func cost(for image: UIImage) -> Int {
+        let w = Int(image.size.width * image.scale)
+        let h = Int(image.size.height * image.scale)
+        return max(1, w * h * 4)
+    }
 }
 
 /// Lightweight comic / image-archive reader reusing native UIScrollView zoom.
@@ -413,17 +449,26 @@ private struct ArchiveComicReaderView: View {
             Color.black.ignoresSafeArea()
 
             if verticalMode {
-                ScrollView {
-                    LazyVStack(spacing: 4) {
-                        ForEach(Array(pages.enumerated()), id: \.offset) { idx, page in
-                            ComicPageLoaderView(server: server, url: page.url) {
-                                withAnimation { showHUD.toggle() }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(Array(pages.enumerated()), id: \.offset) { idx, page in
+                                ComicPageLoaderView(server: server, url: page.url) {
+                                    withAnimation { showHUD.toggle() }
+                                }
+                                .id(idx)
+                                .onAppear { currentIndex = idx }
                             }
-                            .onAppear { currentIndex = idx }
+                        }
+                    }
+                    .ignoresSafeArea()
+                    .onAppear {
+                        let target = max(0, min(currentIndex, max(0, pages.count - 1)))
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(target, anchor: .top)
                         }
                     }
                 }
-                .ignoresSafeArea()
             } else {
                 TabView(selection: $currentIndex) {
                     ForEach(Array(pages.enumerated()), id: \.offset) { idx, page in
@@ -485,12 +530,13 @@ private struct ComicPageLoaderView: View {
 
     @State private var image: UIImage?
     @State private var failed: Bool = false
+    @State private var reloadToken: Int = 0
 
     var body: some View {
         ZStack {
             if let image {
                 if zoomable {
-                    ZoomableImageView(image: image, onSingleTap: onTap)
+                    ZoomableImageView(image: image, imageIdentity: url.absoluteString, onSingleTap: onTap)
                         .ignoresSafeArea()
                 } else {
                     Image(uiImage: image)
@@ -499,12 +545,18 @@ private struct ComicPageLoaderView: View {
                         .onTapGesture(perform: onTap)
                 }
             } else if failed {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle")
                         .foregroundColor(.yellow)
                     Text("页面加载失败")
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.75))
+                    Button("重试") {
+                        failed = false
+                        reloadToken += 1
+                    }
+                    .font(.caption.weight(.semibold))
+                    .adaptiveGlassButton(prominent: false)
                 }
                 .frame(minHeight: 220)
             } else {
@@ -513,8 +565,14 @@ private struct ComicPageLoaderView: View {
                     .frame(minHeight: 220)
             }
         }
-        .task(id: url) {
+        .task(id: "\(url.absoluteString)#\(reloadToken)") {
+            if let cached = ComicPageImageCache.shared.object(forKey: url as NSURL) {
+                image = cached
+                failed = false
+                return
+            }
             guard image == nil, let api = appState.api(for: server) else { return }
+            failed = false
             do {
                 let data = try await api.downloadData(from: url)
                 guard !Task.isCancelled else { return }
@@ -523,6 +581,11 @@ private struct ComicPageLoaderView: View {
                 }.value
                 guard !Task.isCancelled else { return }
                 if let decoded {
+                    ComicPageImageCache.shared.setObject(
+                        decoded,
+                        forKey: url as NSURL,
+                        cost: ComicPageImageCache.cost(for: decoded)
+                    )
                     image = decoded
                 } else {
                     failed = true
@@ -532,6 +595,9 @@ private struct ComicPageLoaderView: View {
                     failed = true
                 }
             }
+        }
+        .onDisappear {
+            image = nil
         }
     }
 }

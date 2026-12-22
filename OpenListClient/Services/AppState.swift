@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 struct CryptDirectContext: Sendable {
     let server: ServerConfig
@@ -90,9 +91,13 @@ final class AppState: ObservableObject {
     private var tokenCacheLoaded: Set<UUID> = []
     private var cryptPasswordCache: [UUID: String] = [:]
     private var cryptSaltCache: [UUID: String] = [:]
+    // O(1) lookup structures decoupled from @Published notifications.
+    private var favoriteIDSet: Set<String> = []
+    private var latestHistoryByID: [String: WatchHistoryItem] = [:]
     private let persistQueue = DispatchQueue(label: "com.openlistclient.appstate.persist", qos: .utility)
     private var historyPersistWorkItem: DispatchWorkItem?
     private var pendingHistorySnapshot: [WatchHistoryItem]?
+    private let lifecycleObserverBag = LifecycleObserverBag()
 
     private typealias Keys = AppStorageKeys
 
@@ -139,15 +144,30 @@ final class AppState: ObservableObject {
         if let data = ud.data(forKey: Keys.history),
            let decoded = try? JSONDecoder().decode([WatchHistoryItem].self, from: data) {
             history = decoded
+            latestHistoryByID = Dictionary(decoded.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }
         if let data = ud.data(forKey: Keys.favorites),
            let decoded = try? JSONDecoder().decode([FavoriteItem].self, from: data) {
             favorites = decoded
+            favoriteIDSet = Set(decoded.map(\.id))
         }
         if let data = ud.data(forKey: Keys.cryptProfiles),
            let decoded = try? JSONDecoder().decode([CryptProfile].self, from: data) {
             cryptProfiles = decoded
         }
+
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            UIApplication.willResignActiveNotification,
+            UIApplication.didEnterBackgroundNotification
+        ]
+        lifecycleObserverBag.store(names.map { name in
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.flushPendingHistory()
+                }
+            }
+        })
     }
 
     var activeServer: ServerConfig? {
@@ -160,10 +180,19 @@ final class AppState: ObservableObject {
         if tokenCacheLoaded.contains(server.id) {
             return tokenCache[server.id]
         }
-        let fetched = KeychainStore.get(KeychainStore.tokenKey(serverID: server.id))
-        tokenCacheLoaded.insert(server.id)
-        if let fetched { tokenCache[server.id] = fetched }
-        return fetched
+        switch KeychainStore.getResult(KeychainStore.tokenKey(serverID: server.id)) {
+        case .found(let fetched):
+            tokenCacheLoaded.insert(server.id)
+            tokenCache[server.id] = fetched
+            return fetched
+        case .notFound:
+            tokenCacheLoaded.insert(server.id)
+            tokenCache.removeValue(forKey: server.id)
+            return nil
+        case .error:
+            // Do not cache transient Keychain errors (e.g. device locked) so subsequent reads retry.
+            return nil
+        }
     }
 
     func api(for server: ServerConfig) -> OpenListAPI? {
@@ -207,6 +236,10 @@ final class AppState: ObservableObject {
         }
         activeServerID = config.id
         persistServers()
+        Task {
+            await DirectLinkCache.shared.clearAll()
+            await ThumbnailLoader.shared.resetFailures()
+        }
     }
 
     func updateToken(_ token: String, for serverID: UUID) {
@@ -214,9 +247,18 @@ final class AppState: ObservableObject {
         tokenCache[serverID] = token
         tokenCacheLoaded.insert(serverID)
         objectWillChange.send()
+        Task {
+            await DirectLinkCache.shared.clearAll()
+            await ThumbnailLoader.shared.resetFailures()
+        }
     }
 
     func deleteServer(_ config: ServerConfig) {
+        if AudioPlayerManager.shared.currentTrack?.serverID == config.id
+            || AudioPlayerManager.shared.queue.contains(where: { $0.serverID == config.id }) {
+            AudioPlayerManager.shared.stop()
+        }
+
         servers.removeAll { $0.id == config.id }
         KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
         KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
@@ -230,13 +272,33 @@ final class AppState: ObservableObject {
             cryptSaltCache.removeValue(forKey: p.id)
         }
         cryptProfiles.removeAll { $0.serverID == config.id }
+        if !removedProfiles.isEmpty {
+            RcloneCryptEngine.clearCache()
+        }
         persistCryptProfiles()
+
+        // Prune history and favorites belonging to the deleted server.
+        historyPersistWorkItem?.cancel()
+        historyPersistWorkItem = nil
+        pendingHistorySnapshot = nil
+        history.removeAll { $0.serverID == config.id }
+        latestHistoryByID = latestHistoryByID.filter { $0.value.serverID != config.id }
+        persistHistory()
+
+        favorites.removeAll { $0.serverID == config.id }
+        favoriteIDSet = Set(favorites.map(\.id))
+        persistFavorites()
+
         let prefix = "\(config.id.uuidString)|"
         folderPasswords = folderPasswords.filter { !$0.key.hasPrefix(prefix) }
         if activeServerID == config.id {
             activeServerID = servers.first?.id
         }
         persistServers()
+        Task {
+            await DirectLinkCache.shared.clearAll()
+            await ThumbnailLoader.shared.resetFailures()
+        }
     }
 
     func selectServer(_ config: ServerConfig) {
@@ -282,7 +344,7 @@ final class AppState: ObservableObject {
     ) {
         let normalized = PathUtils.normalizePath(path)
         let id = "\(server.id.uuidString)|\(normalized)"
-        let existing = history.first(where: { $0.id == id })
+        let existing = latestHistoryByID[id] ?? history.first(where: { $0.id == id })
         let nextPos: Double = resetPosition ? 0 : (positionSeconds > 0 ? positionSeconds : (existing?.positionSeconds ?? 0))
         let nextDur = durationSeconds > 0 ? durationSeconds : (existing?.durationSeconds ?? 0)
         let updated = WatchHistoryItem(
@@ -298,6 +360,7 @@ final class AppState: ObservableObject {
             durationSeconds: nextDur,
             lastOpenedAt: Date()
         )
+        latestHistoryByID[id] = updated
         // Avoid broadcasting full AppState objectWillChange for tiny periodic ticks on the head item.
         if !resetPosition,
            let head = history.first, head.id == id,
@@ -312,7 +375,10 @@ final class AppState: ObservableObject {
         history.removeAll { $0.id == id }
         history.insert(updated, at: 0)
         if history.count > 100 {
-            history = Array(history.prefix(100))
+            let trimmed = Array(history.prefix(100))
+            history = trimmed
+            let retainedIDs = Set(trimmed.map(\.id))
+            latestHistoryByID = latestHistoryByID.filter { retainedIDs.contains($0.key) }
         }
         pendingHistorySnapshot = history
         scheduleDebouncedHistoryPersist()
@@ -329,6 +395,13 @@ final class AppState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
     }
 
+    func flushPendingHistory() {
+        historyPersistWorkItem?.cancel()
+        historyPersistWorkItem = nil
+        guard pendingHistorySnapshot != nil else { return }
+        persistHistory()
+    }
+
     private func persistHistory() {
         let snapshot = pendingHistorySnapshot ?? history
         pendingHistorySnapshot = nil
@@ -341,7 +414,7 @@ final class AppState: ObservableObject {
 
     func playbackProgress(serverID: UUID, path: String) -> WatchHistoryItem? {
         let id = "\(serverID.uuidString)|\(PathUtils.normalizePath(path))"
-        return history.first(where: { $0.id == id })
+        return latestHistoryByID[id] ?? history.first(where: { $0.id == id })
     }
 
     func clearHistory() {
@@ -349,6 +422,7 @@ final class AppState: ObservableObject {
         historyPersistWorkItem = nil
         pendingHistorySnapshot = nil
         history.removeAll()
+        latestHistoryByID.removeAll()
         persistHistory()
     }
 
@@ -357,13 +431,14 @@ final class AppState: ObservableObject {
         historyPersistWorkItem = nil
         pendingHistorySnapshot = nil
         history.removeAll { $0.id == item.id }
+        latestHistoryByID.removeValue(forKey: item.id)
         persistHistory()
     }
 
     func isFavorite(serverID: UUID, path: String, isFolder: Bool) -> Bool {
         let normalized = PathUtils.normalizePath(path)
         let id = "\(serverID.uuidString)|\(isFolder ? "D" : "F")|\(normalized)"
-        return favorites.contains(where: { $0.id == id })
+        return favoriteIDSet.contains(id)
     }
 
     @discardableResult
@@ -372,6 +447,7 @@ final class AppState: ObservableObject {
         let id = "\(server.id.uuidString)|\(object.isFolder ? "D" : "F")|\(normalized)"
         if let idx = favorites.firstIndex(where: { $0.id == id }) {
             favorites.remove(at: idx)
+            favoriteIDSet.remove(id)
             persistFavorites()
             return false
         }
@@ -389,17 +465,20 @@ final class AppState: ObservableObject {
             addedAt: Date()
         )
         favorites.insert(item, at: 0)
+        favoriteIDSet.insert(id)
         persistFavorites()
         return true
     }
 
     func removeFavorite(_ item: FavoriteItem) {
         favorites.removeAll { $0.id == item.id }
+        favoriteIDSet.remove(item.id)
         persistFavorites()
     }
 
     func clearFavorites() {
         favorites.removeAll()
+        favoriteIDSet.removeAll()
         persistFavorites()
     }
 
@@ -429,6 +508,7 @@ final class AppState: ObservableObject {
         }
         RcloneCryptEngine.clearCache()
         persistCryptProfiles()
+        Task { await DirectLinkCache.shared.clearAll() }
     }
 
     func deleteCryptProfile(_ profile: CryptProfile) {
@@ -439,20 +519,35 @@ final class AppState: ObservableObject {
         cryptSaltCache.removeValue(forKey: profile.id)
         RcloneCryptEngine.clearCache()
         persistCryptProfiles()
+        Task { await DirectLinkCache.shared.clearAll() }
     }
 
     func cryptPassword(for profileID: UUID) -> String {
         if let cached = cryptPasswordCache[profileID] { return cached }
-        let fetched = KeychainStore.get(KeychainStore.cryptPasswordKey(profileID: profileID)) ?? ""
-        cryptPasswordCache[profileID] = fetched
-        return fetched
+        switch KeychainStore.getResult(KeychainStore.cryptPasswordKey(profileID: profileID)) {
+        case .found(let fetched):
+            cryptPasswordCache[profileID] = fetched
+            return fetched
+        case .notFound:
+            cryptPasswordCache[profileID] = ""
+            return ""
+        case .error:
+            return ""
+        }
     }
 
     func cryptSalt(for profileID: UUID) -> String {
         if let cached = cryptSaltCache[profileID] { return cached }
-        let fetched = KeychainStore.get(KeychainStore.cryptSaltKey(profileID: profileID)) ?? ""
-        cryptSaltCache[profileID] = fetched
-        return fetched
+        switch KeychainStore.getResult(KeychainStore.cryptSaltKey(profileID: profileID)) {
+        case .found(let fetched):
+            cryptSaltCache[profileID] = fetched
+            return fetched
+        case .notFound:
+            cryptSaltCache[profileID] = ""
+            return ""
+        case .error:
+            return ""
+        }
     }
 
     func matchingCryptProfile(serverID: UUID, path: String) -> CryptProfile? {
@@ -468,8 +563,20 @@ final class AppState: ObservableObject {
     }
 
     func cryptContext(for server: ServerConfig, path: String) -> CryptDirectContext? {
-        guard let profile = matchingCryptProfile(serverID: server.id, path: path)
-                ?? matchingCryptRemoteProfile(serverID: server.id, path: path) else { return nil }
+        let mountMatch = matchingCryptProfile(serverID: server.id, path: path)
+        let remoteMatch = matchingCryptRemoteProfile(serverID: server.id, path: path)
+        let profile: CryptProfile?
+        switch (mountMatch, remoteMatch) {
+        case let (m?, r?):
+            profile = m.normalizedMountPath.count >= r.normalizedRemotePath.count ? m : r
+        case let (m?, nil):
+            profile = m
+        case let (nil, r?):
+            profile = r
+        case (nil, nil):
+            profile = nil
+        }
+        guard let profile else { return nil }
         let pw = cryptPassword(for: profile.id)
         let salt = cryptSalt(for: profile.id)
         return CryptDirectContext(
@@ -486,25 +593,56 @@ final class AppState: ObservableObject {
     }
 
     private func persistCryptProfiles() {
-        if let data = try? JSONEncoder().encode(cryptProfiles) {
-            UserDefaults.standard.set(data, forKey: Keys.cryptProfiles)
+        let snapshot = cryptProfiles
+        persistQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: Keys.cryptProfiles)
+            }
         }
     }
 
     private func persistServers() {
-        if let data = try? JSONEncoder().encode(servers) {
-            UserDefaults.standard.set(data, forKey: Keys.servers)
-        }
-        if let activeServerID {
-            UserDefaults.standard.set(activeServerID.uuidString, forKey: Keys.activeServerID)
-        } else {
-            UserDefaults.standard.removeObject(forKey: Keys.activeServerID)
+        let snapshot = servers
+        let activeID = activeServerID
+        persistQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: Keys.servers)
+            }
+            if let activeID {
+                UserDefaults.standard.set(activeID.uuidString, forKey: Keys.activeServerID)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.activeServerID)
+            }
         }
     }
 
     private func persistFavorites() {
-        if let data = try? JSONEncoder().encode(favorites) {
-            UserDefaults.standard.set(data, forKey: Keys.favorites)
+        let snapshot = favorites
+        persistQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: Keys.favorites)
+            }
+        }
+    }
+}
+
+private final class LifecycleObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var observers: [NSObjectProtocol] = []
+
+    func store(_ items: [NSObjectProtocol]) {
+        lock.lock()
+        observers.append(contentsOf: items)
+        lock.unlock()
+    }
+
+    deinit {
+        lock.lock()
+        let toRemove = observers
+        observers.removeAll()
+        lock.unlock()
+        for observer in toRemove {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 }

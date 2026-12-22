@@ -9,13 +9,19 @@ final class AppLockManager: ObservableObject {
 
     @Published var isEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(isEnabled, forKey: "openlist.appLockEnabled")
+            UserDefaults.standard.set(isEnabled, forKey: AppStorageKeys.appLockEnabled)
             if !isEnabled {
                 isLocked = false
+                isPrivacyShieldActive = false
             }
         }
     }
     @Published var isLocked: Bool = false {
+        didSet {
+            syncLockWindow()
+        }
+    }
+    @Published var isPrivacyShieldActive: Bool = false {
         didSet {
             syncLockWindow()
         }
@@ -25,10 +31,48 @@ final class AppLockManager: ObservableObject {
     private var lockWindow: UIWindow?
     private var isAuthenticating: Bool = false
 
+    var biometryPrompt: (title: String, icon: String) {
+        let context = LAContext()
+        var err: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)
+        switch context.biometryType {
+        case .faceID:
+            return ("使用面容 ID / 密码解锁", "faceid")
+        case .touchID:
+            return ("使用触控 ID / 密码解锁", "touchid")
+        case .opticID:
+            return ("使用视控 ID / 密码解锁", "opticid")
+        case .none:
+            return ("使用设备密码解锁", "lock.open.fill")
+        @unknown default:
+            return ("使用设备密码解锁", "lock.open.fill")
+        }
+    }
+
     private init() {
-        let enabled = UserDefaults.standard.bool(forKey: "openlist.appLockEnabled")
+        let enabled = UserDefaults.standard.bool(forKey: AppStorageKeys.appLockEnabled)
         isEnabled = enabled
         isLocked = enabled
+    }
+
+    func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            isPrivacyShieldActive = false
+            lockIfNeeded()
+        case .inactive:
+            if isEnabled && !isLocked {
+                isPrivacyShieldActive = true
+            }
+        case .active:
+            isPrivacyShieldActive = false
+            syncLockWindow()
+            if isEnabled && isLocked && !isAuthenticating {
+                authenticate()
+            }
+        @unknown default:
+            break
+        }
     }
 
     func lockIfNeeded() {
@@ -39,13 +83,16 @@ final class AppLockManager: ObservableObject {
         }
     }
 
-    /// Presents the lock overlay in a dedicated top-level UIWindow so it always covers
+    /// Presents the lock/privacy overlay in a dedicated top-level UIWindow so it always covers
     /// SwiftUI sheets and fullScreenCovers (video player, image gallery, PDF viewer, etc.).
     func syncLockWindow() {
-        if isLocked {
+        let shouldShowOverlay = isLocked || isPrivacyShieldActive
+        if shouldShowOverlay {
             if let existing = lockWindow {
                 existing.isHidden = false
-                existing.makeKeyAndVisible()
+                if isLocked {
+                    existing.makeKeyAndVisible()
+                }
                 return
             }
             let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -60,18 +107,29 @@ final class AppLockManager: ObservableObject {
             let host = UIHostingController(rootView: AppLockOverlayView(lockManager: self))
             host.view.backgroundColor = .clear
             window.rootViewController = host
-            window.makeKeyAndVisible()
+            if isLocked {
+                window.makeKeyAndVisible()
+            } else {
+                window.isHidden = false
+            }
             lockWindow = window
         } else if let existing = lockWindow {
+            let scene = existing.windowScene
             existing.isHidden = true
             existing.rootViewController = nil
             lockWindow = nil
+            if let mainWindow = scene?.windows.first(where: { $0 !== existing && !$0.isHidden }) {
+                mainWindow.makeKey()
+            }
         }
     }
 
-    func authenticate() {
+    func authenticate(userInitiated: Bool = false) {
         guard isEnabled else {
             isLocked = false
+            return
+        }
+        guard userInitiated || UIApplication.shared.applicationState == .active else {
             return
         }
         guard !isAuthenticating else { return }
@@ -79,14 +137,19 @@ final class AppLockManager: ObservableObject {
 
         let context = LAContext()
         var error: NSError?
-        let policy: LAPolicy = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error)
-            ? .deviceOwnerAuthentication
-            : .deviceOwnerAuthenticationWithBiometrics
+        let policy: LAPolicy = .deviceOwnerAuthentication
 
         guard context.canEvaluatePolicy(policy, error: &error) else {
             isAuthenticating = false
-            authError = error?.localizedDescription ?? "此设备未设置锁屏密码或生物识别。"
-            isLocked = false
+            if let nsError = error,
+               nsError.domain == LAErrorDomain,
+               nsError.code == LAError.passcodeNotSet.rawValue {
+                authError = "此设备未设置锁屏密码或生物识别。"
+                isLocked = false
+            } else {
+                // Fail closed on all other policy evaluation errors
+                authError = error?.localizedDescription ?? "无法验证身份，请稍后重试。"
+            }
             return
         }
 
@@ -96,6 +159,7 @@ final class AppLockManager: ObservableObject {
                 self.isAuthenticating = false
                 if success {
                     self.isLocked = false
+                    self.isPrivacyShieldActive = false
                     self.authError = nil
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 } else {
@@ -113,9 +177,48 @@ struct AppLockOverlayView: View {
         ZStack {
             AmbientGlassBackground()
 
-            VStack(spacing: 20) {
+            if lockManager.isLocked {
+                let prompt = lockManager.biometryPrompt
+                VStack(spacing: 20) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 52))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [.accentColor, .cyan],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 96, height: 96)
+                        .adaptiveGlassCircle()
+
+                    Text("OpenList 已锁定")
+                        .font(.title3.bold())
+
+                    if let authError = lockManager.authError {
+                        Text(authError)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    }
+
+                    Button {
+                        lockManager.authenticate(userInitiated: true)
+                    } label: {
+                        Label(prompt.title, systemImage: prompt.icon)
+                            .fontWeight(.semibold)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                    }
+                    .adaptiveGlassButton(prominent: true)
+                }
+                .padding(32)
+                .specularCard(cornerRadius: 28)
+                .padding(.horizontal, 28)
+            } else {
                 Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 52))
+                    .font(.system(size: 48))
                     .foregroundStyle(
                         LinearGradient(
                             colors: [.accentColor, .cyan],
@@ -123,36 +226,14 @@ struct AppLockOverlayView: View {
                             endPoint: .bottomTrailing
                         )
                     )
-                    .frame(width: 96, height: 96)
+                    .frame(width: 92, height: 92)
                     .adaptiveGlassCircle()
-
-                Text("OpenList 已锁定")
-                    .font(.title3.bold())
-
-                if let authError = lockManager.authError {
-                    Text(authError)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                }
-
-                Button {
-                    lockManager.authenticate()
-                } label: {
-                    Label("使用面容 / 密码解锁", systemImage: "faceid")
-                        .fontWeight(.semibold)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                }
-                .adaptiveGlassButton(prominent: true)
             }
-            .padding(32)
-            .specularCard(cornerRadius: 28)
-            .padding(.horizontal, 28)
         }
         .onAppear {
-            lockManager.authenticate()
+            if lockManager.isLocked && UIApplication.shared.applicationState == .active {
+                lockManager.authenticate()
+            }
         }
     }
 }

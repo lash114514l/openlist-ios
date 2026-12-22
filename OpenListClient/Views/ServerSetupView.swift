@@ -20,6 +20,8 @@ struct ServerSetupView: View {
     @State private var isTesting: Bool = false
     @State private var errorMessage: String?
     @State private var statusMessage: String?
+    @State private var hasPopulated: Bool = false
+    @State private var saveTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
@@ -102,6 +104,7 @@ struct ServerSetupView: View {
                     if needsTwoFactor {
                         TextField("二步验证码 (6 位 OTP)", text: $otpCode)
                             .keyboardType(.numberPad)
+                            .textContentType(.oneTimeCode)
                     }
                 case .token:
                     SecureField("OpenList Token（无需 Bearer 前缀）", text: $token)
@@ -155,6 +158,7 @@ struct ServerSetupView: View {
             .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
         }
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .adaptiveSoftScrollEdge()
         }
         .navigationTitle(editingServer == nil ? "添加服务器" : "编辑服务器")
@@ -162,14 +166,24 @@ struct ServerSetupView: View {
         .toolbar {
             if !isInitialSetup {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        saveTask?.cancel()
+                        saveTask = nil
+                        dismiss()
+                    }
                 }
             }
         }
         .onAppear(perform: populateIfEditing)
+        .onDisappear {
+            saveTask?.cancel()
+            saveTask = nil
+        }
     }
 
     private func populateIfEditing() {
+        guard !hasPopulated else { return }
+        hasPopulated = true
         guard let editingServer else { return }
         name = editingServer.name
         baseURLString = editingServer.baseURLString
@@ -207,12 +221,17 @@ struct ServerSetupView: View {
 
         let normalizedRoot = PathUtils.normalizePath(rootPath)
         isTesting = true
+        saveTask?.cancel()
 
-        Task {
-            defer { isTesting = false }
+        saveTask = Task {
+            defer {
+                isTesting = false
+                saveTask = nil
+            }
             do {
                 let probeAPI = OpenListAPI(baseURL: baseURL, token: nil)
                 let settings = (try? await probeAPI.fetchPublicSettings()) ?? [:]
+                guard !Task.isCancelled else { return }
                 let siteTitle = settings["site_title"]
                 let version = settings["version"]
                 let mediaEnabled = settings["media_enabled"] == "true"
@@ -223,7 +242,11 @@ struct ServerSetupView: View {
                 switch authMode {
                 case .guest:
                     let guestAPI = OpenListAPI(baseURL: baseURL, token: nil)
-                    _ = try await guestAPI.listDirectory(path: normalizedRoot)
+                    do {
+                        _ = try await guestAPI.listDirectory(path: normalizedRoot)
+                    } catch OpenListAPIError.passwordRequired {
+                        // Folder is password-protected; guest access to server succeeded.
+                    }
                 case .password:
                     let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
                     let obtainedToken = try await probeAPI.loginHash(
@@ -231,6 +254,7 @@ struct ServerSetupView: View {
                         password: password,
                         otpCode: otpCode.trimmingCharacters(in: .whitespacesAndNewlines)
                     )
+                    guard !Task.isCancelled else { return }
                     resolvedToken = obtainedToken
                     resolvedPassword = password
                     let authedAPI = OpenListAPI(baseURL: baseURL, token: obtainedToken)
@@ -243,6 +267,7 @@ struct ServerSetupView: View {
                     let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
                     let authedAPI = OpenListAPI(baseURL: baseURL, token: cleanToken)
                     _ = try await authedAPI.currentUser()
+                    guard !Task.isCancelled else { return }
                     do {
                         _ = try await authedAPI.listDirectory(path: normalizedRoot)
                     } catch OpenListAPIError.passwordRequired {
@@ -251,6 +276,7 @@ struct ServerSetupView: View {
                     resolvedToken = cleanToken
                 }
 
+                guard !Task.isCancelled else { return }
                 let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                 let config = ServerConfig(
                     id: editingServer?.id ?? UUID(),
@@ -269,10 +295,14 @@ struct ServerSetupView: View {
                 if !isInitialSetup {
                     dismiss()
                 }
+            } catch is CancellationError {
+                return
             } catch OpenListAPIError.twoFactorRequired(let msg) {
+                guard !Task.isCancelled else { return }
                 needsTwoFactor = true
                 errorMessage = "请输入 2FA 验证码（\(msg)）"
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
             }
         }

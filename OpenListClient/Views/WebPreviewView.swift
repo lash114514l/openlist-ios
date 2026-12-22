@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 struct WebPreviewView: View {
@@ -19,6 +20,9 @@ struct WebPreviewView: View {
     @State private var showSourceSheet: Bool = false
     @State private var showShare: Bool = false
     @State private var shareURL: URL?
+    @State private var activeLoadTask: Task<Void, Never>?
+
+    private let maxWebPreviewBytes: Int = 10 * 1024 * 1024
 
     init(
         server: ServerConfig,
@@ -47,7 +51,7 @@ struct WebPreviewView: View {
                         title: "无法预览",
                         description: errorMessage,
                         actionTitle: "重试",
-                        action: { Task { await loadWebContent() } }
+                        action: { startLoad() }
                     )
                 } else if let htmlContent {
                     VStack(spacing: 0) {
@@ -83,7 +87,10 @@ struct WebPreviewView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") {
+                        activeLoadTask?.cancel()
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
@@ -118,25 +125,108 @@ struct WebPreviewView: View {
                     ActivityShareSheet(items: [shareURL])
                 }
             }
-            .task {
+            .onAppear {
                 allowJavaScript = appState.allowWebPreviewJS
-                await loadWebContent()
+                startLoad()
+            }
+            .onDisappear {
+                activeLoadTask?.cancel()
+                activeLoadTask = nil
             }
         }
+    }
+
+    private func startLoad() {
+        activeLoadTask?.cancel()
+        activeLoadTask = Task { await loadWebContent() }
     }
 
     private func loadWebContent() async {
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            if !Task.isCancelled {
+                isLoading = false
+            }
+        }
+
+        let maxBytes = maxWebPreviewBytes
 
         if let local = localFileURL ?? OfflineManager.shared.localURL(serverID: server.id, path: filePath) {
             shareURL = local
-            if let data = try? Data(contentsOf: local),
-               let decoded = TextEncodingDetector.decode(data) {
+            let localResult = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
+                do {
+                    let attrs = try FileManager.default.attributesOfItem(atPath: local.path)
+                    let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                    if size > Int64(maxBytes) {
+                        return .failure(NSError(
+                            domain: "WebPreview",
+                            code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "文件超过 10 MB 上限，无法直接渲染网页预览，请点击右上角查看源码。"]
+                        ))
+                    }
+                    let data = try Data(contentsOf: local)
+                    guard let decoded = TextEncodingDetector.decode(data) else {
+                        return .failure(NSError(
+                            domain: "WebPreview",
+                            code: 2,
+                            userInfo: [NSLocalizedDescriptionKey: "未能解码该文件内容。"]
+                        ))
+                    }
+                    return .success(decoded.text)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            switch localResult {
+            case .success(let text):
+                htmlContent = text
+            case .failure(let err):
+                errorMessage = "读取本地文件失败：\(err.localizedDescription)"
+            }
+            return
+        }
+
+        if object.size > Int64(maxBytes) {
+            errorMessage = "文件超过 10 MB 上限，无法直接渲染网页预览，请点击右上角查看源码。"
+            return
+        }
+
+        // Direct rclone Crypt decryption when inside a Crypt drive.
+        if directURLOverride == nil, let ctx = appState.cryptContext(for: server, path: filePath) {
+            shareURL = nil
+            baseURLForRelativeAssets = nil
+            do {
+                let data = try await CryptLocalProxyServer.shared.fetchDecryptedData(
+                    server: ctx.server,
+                    adminToken: ctx.adminToken,
+                    virtualPath: filePath,
+                    filename: object.name,
+                    profile: ctx.profile,
+                    password: ctx.password,
+                    salt: ctx.salt,
+                    maxBytes: maxBytes + 1
+                )
+                guard !Task.isCancelled else { return }
+                if data.count > maxBytes {
+                    errorMessage = "文件超过 10 MB 上限，无法直接渲染网页预览，请点击右上角查看源码。"
+                    return
+                }
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    TextEncodingDetector.decode(data)
+                }.value
+                guard !Task.isCancelled else { return }
+                guard let decoded else {
+                    errorMessage = "未能解码该文件内容。"
+                    return
+                }
                 htmlContent = decoded.text
-            } else {
-                errorMessage = "读取本地文件失败。"
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = "加载失败：\(error.localizedDescription)"
             }
             return
         }
@@ -152,6 +242,7 @@ struct WebPreviewView: View {
             if let info = try? await api.getFile(path: filePath, password: folderPwd), !info.rawURL.isEmpty {
                 targetURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: base)
             }
+            guard !Task.isCancelled else { return }
         }
         if targetURL == nil {
             targetURL = PathUtils.directDownloadURL(base: base, path: filePath, sign: object.sign.isEmpty ? nil : object.sign)
@@ -164,13 +255,26 @@ struct WebPreviewView: View {
         baseURLForRelativeAssets = nil
 
         do {
-            let data = try await api.downloadData(from: url)
-            guard let decoded = TextEncodingDetector.decode(data) else {
+            let result = try await api.fetchRangeBytes(from: url, maxBytes: maxBytes)
+            guard !Task.isCancelled else { return }
+            if result.isTruncated {
+                errorMessage = "文件超过 10 MB 上限，无法直接渲染网页预览，请点击右上角查看源码。"
+                return
+            }
+            let data = result.data
+            let decoded = await Task.detached(priority: .userInitiated) {
+                TextEncodingDetector.decode(data)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard let decoded else {
                 errorMessage = "未能解码该文件内容。"
                 return
             }
             htmlContent = decoded.text
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
     }
@@ -194,6 +298,7 @@ private struct SandboxedWebView: UIViewRepresentable {
         config.websiteDataStore = .nonPersistent()
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .systemBackground
         return webView
@@ -226,9 +331,32 @@ private struct SandboxedWebView: UIViewRepresentable {
         webView.loadHTMLString(html, baseURL: baseURL)
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
         var lastContent: String?
         var lastIsSVG: Bool?
         var lastBaseURL: URL?
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.allow)
+                return
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "about" || scheme == "data" {
+                decisionHandler(.allow)
+                return
+            }
+            if navigationAction.navigationType == .linkActivated,
+               (scheme == "http" || scheme == "https" || scheme == "mailto") {
+                DispatchQueue.main.async {
+                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                }
+            }
+            decisionHandler(.cancel)
+        }
     }
 }

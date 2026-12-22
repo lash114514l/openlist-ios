@@ -125,10 +125,18 @@ struct ExpandedAudioPlayerSheet: View {
                             ),
                             in: 0...max(audio.duration, 1),
                             onEditingChanged: { editing in
-                                if !editing {
+                                if editing {
+                                    if !isDraggingSlider {
+                                        sliderTime = audio.duration > 0 ? min(audio.currentTime, audio.duration) : 0
+                                    }
+                                    isDraggingSlider = true
+                                } else {
+                                    let wasDragging = isDraggingSlider
                                     let target = sliderTime
                                     isDraggingSlider = false
-                                    audio.seek(to: target)
+                                    if wasDragging {
+                                        audio.seek(to: target)
+                                    }
                                 }
                             }
                         )
@@ -167,7 +175,7 @@ struct ExpandedAudioPlayerSheet: View {
                                     .adaptiveGlassCircle(tint: .accentColor.opacity(0.45), interactive: true)
                             }
                             .buttonStyle(.plain)
-                            .disabled(audio.currentIndex <= 0 && audio.currentTime <= 3)
+                            .disabled(audio.currentTrack == nil)
 
                             Button {
                                 audio.playNext()

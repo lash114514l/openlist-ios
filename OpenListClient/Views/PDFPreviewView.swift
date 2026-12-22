@@ -27,6 +27,13 @@ struct PDFPreviewView: View {
     @State private var showShare: Bool = false
     @State private var remoteURLForOffline: URL?
     @State private var toastMessage: String?
+    @State private var loadTask: Task<Void, Never>?
+    @State private var openTask: Task<Void, Never>?
+    @State private var searchTask: Task<Void, Never>?
+    @State private var isDecryptingCrypt: Bool = false
+    @State private var cryptProgress: Double = 0
+    @State private var cryptBytesWritten: Int64 = 0
+    @State private var cryptTotalBytes: Int64 = 0
 
     init(
         server: ServerConfig,
@@ -96,18 +103,23 @@ struct PDFPreviewView: View {
                         .adaptiveGlassCapsule(interactive: true)
                         .padding(.bottom, showThumbnails ? 74 : 18)
                     }
-                } else if downloader.isDownloading {
+                } else if downloader.isDownloading || isDecryptingCrypt {
+                    let activeProgress = isDecryptingCrypt ? cryptProgress : downloader.progress
+                    let activeWritten = isDecryptingCrypt ? cryptBytesWritten : downloader.bytesWritten
+                    let activeTotal = isDecryptingCrypt ? cryptTotalBytes : downloader.totalBytes
                     VStack(spacing: 14) {
-                        ProgressView(value: downloader.progress)
+                        ProgressView(value: activeProgress)
                             .tint(.cyan)
                             .frame(width: 210)
-                        Text("正在下载 PDF（\(Int(downloader.progress * 100))%）")
+                        Text(isDecryptingCrypt
+                             ? "正在解密下载 PDF（\(Int(activeProgress * 100))%）"
+                             : "正在下载 PDF（\(Int(activeProgress * 100))%）")
                             .font(.subheadline.weight(.medium).monospacedDigit())
-                        Text("\(Formatters.byteCount(downloader.bytesWritten)) / \(Formatters.byteCount(max(downloader.totalBytes, object.size)))")
+                        Text("\(Formatters.byteCount(activeWritten)) / \(Formatters.byteCount(max(activeTotal, object.size)))")
                             .font(.caption2.monospacedDigit())
                             .foregroundColor(.secondary)
                         Button("取消") {
-                            downloader.cancel()
+                            cancelAllTasks()
                             dismiss()
                         }
                         .adaptiveGlassButton(prominent: false)
@@ -120,7 +132,7 @@ struct PDFPreviewView: View {
                         title: "PDF 加载失败",
                         description: errorMessage,
                         actionTitle: "重试",
-                        action: { Task { await startLoading() } }
+                        action: { triggerLoad() }
                     )
                 } else {
                     ProgressView("正在打开 PDF...")
@@ -147,6 +159,7 @@ struct PDFPreviewView: View {
             }
             .onChange(of: searchText) { _, newValue in
                 if newValue.trimmingCharacters(in: .whitespaces).isEmpty {
+                    searchTask?.cancel()
                     searchMatches = []
                     currentSelection = nil
                 }
@@ -154,7 +167,7 @@ struct PDFPreviewView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
-                        downloader.cancel()
+                        cancelAllTasks()
                         dismiss()
                     }
                 }
@@ -174,26 +187,28 @@ struct PDFPreviewView: View {
                         } label: {
                             Label(singlePageMode ? "切换为连续滚动" : "切换为分页翻阅", systemImage: singlePageMode ? "scroll" : "book")
                         }
-                        if let remote = remoteURLForOffline, !remote.isFileURL {
+                        if let ctx = appState.cryptContext(for: server, path: filePath), directURLOverride == nil {
                             Button {
-                                if let ctx = appState.cryptContext(for: server, path: filePath) {
-                                    OfflineManager.shared.enqueueCryptDirect(
-                                        server: server,
-                                        path: filePath,
-                                        object: object,
-                                        cryptContext: ctx
-                                    )
-                                    showToast("已加入直连加密离线队列")
-                                } else {
-                                    OfflineManager.shared.enqueue(
-                                        server: server,
-                                        path: filePath,
-                                        object: object,
-                                        remoteURL: remote,
-                                        token: appState.token(for: server)
-                                    )
-                                    showToast("已加入离线下载队列")
-                                }
+                                OfflineManager.shared.enqueueCryptDirect(
+                                    server: server,
+                                    path: filePath,
+                                    object: object,
+                                    cryptContext: ctx
+                                )
+                                showToast("已加入直连加密离线队列")
+                            } label: {
+                                Label("下载离线缓存", systemImage: "arrow.down.circle")
+                            }
+                        } else if let remote = remoteURLForOffline, !remote.isFileURL {
+                            Button {
+                                OfflineManager.shared.enqueue(
+                                    server: server,
+                                    path: filePath,
+                                    object: object,
+                                    remoteURL: remote,
+                                    token: appState.token(for: server)
+                                )
+                                showToast("已加入离线下载队列")
                             } label: {
                                 Label("下载离线缓存", systemImage: "arrow.down.circle")
                             }
@@ -215,13 +230,29 @@ struct PDFPreviewView: View {
                     ActivityShareSheet(items: [url])
                 }
             }
-            .task {
-                await startLoading()
+            .onAppear {
+                triggerLoad()
             }
             .onDisappear {
-                downloader.cancel()
+                cancelAllTasks()
             }
         }
+    }
+
+    private func triggerLoad() {
+        loadTask?.cancel()
+        loadTask = Task { await startLoading() }
+    }
+
+    private func cancelAllTasks() {
+        loadTask?.cancel()
+        loadTask = nil
+        openTask?.cancel()
+        openTask = nil
+        searchTask?.cancel()
+        searchTask = nil
+        isDecryptingCrypt = false
+        downloader.cancel()
     }
 
     private func startLoading() async {
@@ -230,6 +261,69 @@ struct PDFPreviewView: View {
             openLocalPDF(providedLocal)
             return
         }
+
+        let cacheKey = "\(server.id.uuidString)|\(filePath)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
+
+        // Direct rclone Crypt decryption into PreviewFileCache when inside a Crypt drive.
+        if directURLOverride == nil, let ctx = appState.cryptContext(for: server, path: filePath) {
+            if let cached = PreviewFileCache.shared.cachedFileURL(key: cacheKey, originalFilename: object.name) {
+                openLocalPDF(cached)
+                return
+            }
+            isDecryptingCrypt = true
+            cryptProgress = 0
+            cryptBytesWritten = 0
+            cryptTotalBytes = max(0, object.size)
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ol_crypt_pdf_\(UUID().uuidString)_\(object.name)")
+            let filename = object.name
+            let throttle = ProgressThrottle(minInterval: 0.12)
+            do {
+                _ = try await CryptLocalProxyServer.shared.downloadDecryptedToFile(
+                    server: ctx.server,
+                    adminToken: ctx.adminToken,
+                    virtualPath: filePath,
+                    filename: filename,
+                    destinationURL: tempURL,
+                    profile: ctx.profile,
+                    password: ctx.password,
+                    salt: ctx.salt,
+                    onProgress: { written, total in
+                        let force = total > 0 && written >= total
+                        guard throttle.shouldEmit(taskID: 1, force: force) else { return }
+                        Task { @MainActor in
+                            cryptBytesWritten = written
+                            cryptTotalBytes = total
+                            if total > 0 {
+                                cryptProgress = min(1.0, max(0.0, Double(written) / Double(total)))
+                            }
+                        }
+                    }
+                )
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    isDecryptingCrypt = false
+                    return
+                }
+                let stored = try await Task.detached(priority: .utility) {
+                    try PreviewFileCache.shared.storeDownloadedTempFile(tempURL, key: cacheKey, originalFilename: filename)
+                }.value
+                isDecryptingCrypt = false
+                guard !Task.isCancelled else { return }
+                openLocalPDF(stored)
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: tempURL)
+                isDecryptingCrypt = false
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+                isDecryptingCrypt = false
+                if !Task.isCancelled {
+                    errorMessage = "解密下载失败：\(error.localizedDescription)"
+                }
+            }
+            return
+        }
+
         guard let baseURL = server.baseURL else {
             errorMessage = "服务器地址无效。"
             return
@@ -240,16 +334,17 @@ struct PDFPreviewView: View {
             if let info = try? await api.getFile(path: filePath, password: folderPwd), !info.rawURL.isEmpty {
                 targetURL = PathUtils.resolveMediaURL(info.rawURL, serverBase: baseURL)
             }
+            guard !Task.isCancelled else { return }
         }
         if targetURL == nil {
             targetURL = PathUtils.directDownloadURL(base: baseURL, path: filePath, sign: object.sign.isEmpty ? nil : object.sign)
         }
+        guard !Task.isCancelled else { return }
         guard let url = targetURL else {
             errorMessage = "无法解析 PDF 下载地址。"
             return
         }
         remoteURLForOffline = url
-        let cacheKey = "\(server.id.uuidString)|\(filePath)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
         downloader.fetch(
             key: cacheKey,
             originalFilename: object.name,
@@ -267,26 +362,49 @@ struct PDFPreviewView: View {
     }
 
     private func openLocalPDF(_ url: URL) {
-        guard let doc = PDFDocument(url: url) else {
-            errorMessage = "该 PDF 文件可能已损坏或格式不受支持。"
-            return
+        openTask?.cancel()
+        openTask = Task {
+            let doc = await Task.detached(priority: .userInitiated) {
+                PDFDocument(url: url)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard let doc else {
+                errorMessage = "该 PDF 文件可能已损坏或格式不受支持。"
+                return
+            }
+            if doc.isLocked {
+                localURL = url
+                pdfDocument = nil
+                errorMessage = "该 PDF 文件已受密码保护，暂不支持直接预览，可点击右上角分享或用其他应用打开。"
+                return
+            }
+            localURL = url
+            pdfDocument = doc
+            totalPages = doc.pageCount
+            currentPageIndex = 0
         }
-        localURL = url
-        pdfDocument = doc
-        totalPages = doc.pageCount
-        currentPageIndex = 0
     }
 
     private func runPDFSearch() {
+        searchTask?.cancel()
         guard let doc = pdfDocument else { return }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        let matches = doc.findString(q, withOptions: [.caseInsensitive])
-        searchMatches = matches
-        matchCursor = 0
-        currentSelection = matches.first
-        if matches.isEmpty {
-            showToast("未找到匹配文本")
+        guard !q.isEmpty else {
+            searchMatches = []
+            currentSelection = nil
+            return
+        }
+        searchTask = Task {
+            let matches = await Task.detached(priority: .userInitiated) {
+                doc.findString(q, withOptions: [.caseInsensitive])
+            }.value
+            guard !Task.isCancelled else { return }
+            searchMatches = matches
+            matchCursor = 0
+            currentSelection = matches.first
+            if matches.isEmpty {
+                showToast("未找到匹配文本")
+            }
         }
     }
 
@@ -349,9 +467,14 @@ private struct PDFKitContainerView: UIViewRepresentable {
         }
         let targetMode: PDFDisplayMode = singlePageMode ? .singlePage : .singlePageContinuous
         if view.displayMode != targetMode {
+            let targetIndex = currentPageIndex
             view.displayMode = targetMode
             view.displayDirection = singlePageMode ? .horizontal : .vertical
             view.usePageViewController(singlePageMode)
+            if let page = view.document?.page(at: targetIndex) {
+                context.coordinator.lastReportedPageIndex = targetIndex
+                view.go(to: page)
+            }
         }
         if context.coordinator.lastAppliedSelection !== activeSelection {
             context.coordinator.lastAppliedSelection = activeSelection

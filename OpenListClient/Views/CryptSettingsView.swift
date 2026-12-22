@@ -1,10 +1,15 @@
 import SwiftUI
 
+private struct CryptEditorTarget: Identifiable {
+    let id = UUID()
+    let server: ServerConfig
+    let editing: CryptProfile?
+}
+
 struct CryptSettingsView: View {
     @EnvironmentObject private var appState: AppState
 
-    @State private var showAddSheet: Bool = false
-    @State private var editingProfile: CryptProfile?
+    @State private var editorTarget: CryptEditorTarget?
     @State private var isImporting: Bool = false
     @State private var testingProfileID: UUID?
     @State private var alertMessage: String?
@@ -40,10 +45,13 @@ struct CryptSettingsView: View {
                     .disabled(isImporting || appState.activeServer == nil)
 
                     Button {
-                        showAddSheet = true
+                        if let server = appState.activeServer {
+                            editorTarget = CryptEditorTarget(server: server, editing: nil)
+                        }
                     } label: {
                         Label("手动添加加密直连配置", systemImage: "plus.circle")
                     }
+                    .disabled(appState.activeServer == nil)
 
                     Button {
                         Task {
@@ -109,7 +117,9 @@ struct CryptSettingsView: View {
                                     .disabled(testingProfileID != nil)
 
                                     Button("编辑") {
-                                        editingProfile = profile
+                                        if let server = appState.servers.first(where: { $0.id == profile.serverID }) ?? appState.activeServer {
+                                            editorTarget = CryptEditorTarget(server: server, editing: profile)
+                                        }
                                     }
                                     .font(.caption.weight(.medium))
                                     .buttonStyle(.borderless)
@@ -133,16 +143,8 @@ struct CryptSettingsView: View {
         }
         .navigationTitle("加密直连解密")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showAddSheet) {
-            if let server = appState.activeServer {
-                CryptProfileEditorSheet(server: server, editing: nil)
-            }
-        }
-        .sheet(item: $editingProfile) { profile in
-            let server = appState.servers.first(where: { $0.id == profile.serverID }) ?? appState.activeServer
-            if let server {
-                CryptProfileEditorSheet(server: server, editing: profile)
-            }
+        .sheet(item: $editorTarget) { target in
+            CryptProfileEditorSheet(server: target.server, editing: target.editing)
         }
         .alert("提示", isPresented: Binding(
             get: { alertMessage != nil },
@@ -152,6 +154,13 @@ struct CryptSettingsView: View {
         } message: {
             Text(alertMessage ?? "")
         }
+    }
+
+    private func isRedactedSecret(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let maskChars = CharacterSet(charactersIn: "*•")
+        return trimmed.unicodeScalars.allSatisfy { maskChars.contains($0) }
     }
 
     private func importFromActiveServer() async {
@@ -169,6 +178,7 @@ struct CryptSettingsView: View {
                 return
             }
             var imported = 0
+            var warnings: [String] = []
             for st in crypts {
                 guard let data = st.addition.data(using: .utf8),
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -176,21 +186,53 @@ struct CryptSettingsView: View {
                 }
                 let remotePath = (json["remote_path"] as? String) ?? ""
                 guard !remotePath.isEmpty else { continue }
-                let fnEnc = (json["filename_encryption"] as? String) ?? "standard"
+                let fnEnc = ((json["filename_encryption"] as? String) ?? "standard").lowercased()
                 let dirEncRaw = json["directory_name_encryption"]
                 let dirEnc: Bool = {
                     if let b = dirEncRaw as? Bool { return b }
                     if let s = dirEncRaw as? String { return s.lowercased() != "false" }
                     return true
                 }()
-                let fnEncoding = (json["filename_encoding"] as? String) ?? "base32"
+                let fnEncoding = ((json["filename_encoding"] as? String) ?? "base32").lowercased()
                 let suffix = (json["encrypted_suffix"] as? String) ?? ".bin"
                 let rawPW = (json["password"] as? String) ?? ""
                 let rawSalt = (json["salt"] as? String) ?? ""
 
+                if fnEnc != "standard" && fnEnc != "off" {
+                    warnings.append("\(st.mountPath)：暂不支持 filename_encryption=\(fnEnc)（仅支持 standard / off）")
+                }
+                if fnEncoding != "base32" && fnEncoding != "base64" {
+                    warnings.append("\(st.mountPath)：暂不支持 filename_encoding=\(fnEncoding)（仅支持 base32 / base64）")
+                }
+
                 let existing = appState.cryptProfiles.first {
                     $0.serverID == server.id && $0.normalizedMountPath == PathUtils.normalizePath(st.mountPath)
                 }
+                let existingPW = existing.map { appState.cryptPassword(for: $0.id) } ?? ""
+                let existingSalt = existing.map { appState.cryptSalt(for: $0.id) } ?? ""
+
+                let pwMissingOrRedacted = rawPW.isEmpty || isRedactedSecret(rawPW)
+                let saltMissingOrRedacted = rawSalt.isEmpty || isRedactedSecret(rawSalt)
+
+                let passwordToSave: String?
+                if pwMissingOrRedacted {
+                    if !existingPW.isEmpty {
+                        passwordToSave = nil // Preserve existing Keychain password
+                    } else {
+                        passwordToSave = ""
+                        warnings.append("\(st.mountPath)：服务端未返回明文密码，请点击「编辑」手动填写")
+                    }
+                } else {
+                    passwordToSave = rawPW
+                }
+
+                let saltToSave: String?
+                if saltMissingOrRedacted {
+                    saltToSave = existingSalt.isEmpty ? "" : nil
+                } else {
+                    saltToSave = rawSalt
+                }
+
                 let profile = CryptProfile(
                     id: existing?.id ?? UUID(),
                     serverID: server.id,
@@ -202,12 +244,16 @@ struct CryptSettingsView: View {
                     encryptedSuffix: suffix,
                     isEnabled: existing?.isEnabled ?? true
                 )
-                appState.saveCryptProfile(profile, password: rawPW, salt: rawSalt)
+                appState.saveCryptProfile(profile, password: passwordToSave, salt: saltToSave)
                 imported += 1
             }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             AppLogger.shared.info("Crypt", "Imported \(imported) Crypt profile(s) from \(server.displayName) into local Keychain")
-            alertMessage = "已只读导入 \(imported) 个加密盘配置到本机 Keychain（未修改服务端任何参数）。"
+            if warnings.isEmpty {
+                alertMessage = "已只读导入 \(imported) 个加密盘配置到本机 Keychain（未修改服务端任何参数）。"
+            } else {
+                alertMessage = "已只读导入 \(imported) 个加密盘配置。\n\n注意：\n" + warnings.joined(separator: "\n")
+            }
         } catch {
             AppLogger.shared.error("Crypt", "Import failed: \(error.localizedDescription)")
             alertMessage = "导入失败（需管理员账号）：\(error.localizedDescription)"
@@ -225,7 +271,7 @@ struct CryptSettingsView: View {
         let start = Date()
         do {
             // Find any sample file within up to 5 directory levels to test real direct decryption.
-            guard let samplePath = try await findSampleFile(api: api, dir: profile.normalizedMountPath, depth: 0) else {
+            guard let samplePath = try await findSampleFile(api: api, serverID: server.id, dir: profile.normalizedMountPath, depth: 0) else {
                 alertMessage = "在前 5 层目录中未找到可供测试的文件。"
                 return
             }
@@ -243,6 +289,7 @@ struct CryptSettingsView: View {
             defer { CryptLocalProxyServer.shared.releaseSession(id: sid) }
             // Read first 64 bytes via loopback proxy to prove XSalsa20-Poly1305 decryption passes!
             var req = URLRequest(url: localURL)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
             req.setValue("bytes=0-63", forHTTPHeaderField: "Range")
             let (bytes, resp) = try await URLSession.shared.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
@@ -259,14 +306,20 @@ struct CryptSettingsView: View {
         }
     }
 
-    private func findSampleFile(api: OpenListAPI, dir: String, depth: Int) async throws -> String? {
+    private func findSampleFile(api: OpenListAPI, serverID: UUID, dir: String, depth: Int) async throws -> String? {
         guard depth <= 5 else { return nil }
-        let res = try await api.listDirectory(path: dir)
+        let folderPassword = appState.folderPassword(serverID: serverID, path: dir)
+        let res = try await api.listDirectory(path: dir, password: folderPassword)
         if let file = res.content.first(where: { !$0.isFolder && $0.size > 0 }) {
             return PathUtils.join(directory: dir, name: file.name)
         }
         for folder in res.content.filter(\.isFolder).prefix(3) {
-            if let found = try await findSampleFile(api: api, dir: PathUtils.join(directory: dir, name: folder.name), depth: depth + 1) {
+            if let found = try await findSampleFile(
+                api: api,
+                serverID: serverID,
+                dir: PathUtils.join(directory: dir, name: folder.name),
+                depth: depth + 1
+            ) {
                 return found
             }
         }
@@ -290,6 +343,27 @@ private struct CryptProfileEditorSheet: View {
     @State private var filenameEncoding: String = "base32"
     @State private var encryptedSuffix: String = ".bin"
     @State private var isEnabled: Bool = true
+    @State private var hasPopulated: Bool = false
+
+    private var trimmedMount: String {
+        mountPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedRemote: String {
+        remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var pathsConflict: Bool {
+        !trimmedMount.isEmpty && !trimmedRemote.isEmpty
+            && PathUtils.normalizePath(trimmedMount) == PathUtils.normalizePath(trimmedRemote)
+    }
+
+    private var canSave: Bool {
+        !trimmedMount.isEmpty
+            && !trimmedRemote.isEmpty
+            && !pathsConflict
+            && !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
@@ -301,6 +375,11 @@ private struct CryptProfileEditorSheet: View {
                     TextField("底层远端路径，如 /gdrive/encrypted", text: $remotePath)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    if pathsConflict {
+                        Text("挂载路径与底层远端路径不能相同。")
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
                 }
                 Section("密钥（仅存本机 Keychain）") {
                     SecureField("密码（支持明文或 ___Obfuscated___ 前缀）", text: $password)
@@ -309,6 +388,11 @@ private struct CryptProfileEditorSheet: View {
                     SecureField("盐值（留空则使用 rclone 默认盐）", text: $salt)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    if password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("请填写加密密码后再保存。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                 }
                 Section("编码选项") {
                     Picker("文件名加密", selection: $filenameEncryption) {
@@ -337,8 +421,8 @@ private struct CryptProfileEditorSheet: View {
                         let profile = CryptProfile(
                             id: editing?.id ?? UUID(),
                             serverID: editing?.serverID ?? server.id,
-                            mountPath: mountPath,
-                            remotePath: remotePath,
+                            mountPath: trimmedMount,
+                            remotePath: trimmedRemote,
                             filenameEncryption: filenameEncryption,
                             directoryNameEncryption: directoryNameEncryption,
                             filenameEncoding: filenameEncoding,
@@ -348,10 +432,12 @@ private struct CryptProfileEditorSheet: View {
                         appState.saveCryptProfile(profile, password: password, salt: salt)
                         dismiss()
                     }
-                    .disabled(mountPath.trimmingCharacters(in: .whitespaces).isEmpty || remotePath.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!canSave)
                 }
             }
             .onAppear {
+                guard !hasPopulated else { return }
+                hasPopulated = true
                 guard let editing else { return }
                 mountPath = editing.mountPath
                 remotePath = editing.remotePath
