@@ -128,7 +128,7 @@ struct ResourcePolicySnapshot: Sendable, Equatable {
 private final class LockedPolicyBox: @unchecked Sendable {
     static let shared = LockedPolicyBox()
 
-    private typealias SnapshotChangeHandler = @Sendable (ResourcePolicySnapshot) -> Void
+    typealias SnapshotChangeHandler = @Sendable (ResourcePolicySnapshot) -> Void
 
     private struct DiskHeadroom {
         let opportunisticBytes: Int64
