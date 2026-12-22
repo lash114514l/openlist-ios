@@ -401,11 +401,18 @@ final class AudioPlayerManager: ObservableObject {
         cc.changePlaybackPositionCommand.isEnabled = enabled
     }
 
+    func refreshNowPlayingPrivacy() {
+        updateNowPlaying()
+    }
+
     private func updateNowPlaying() {
         guard let track = currentTrack else { return }
+        let shouldRedact = (track.cryptContext != nil) && AppLockManager.shared.redactEncryptedNowPlaying
+        let displayTitle = shouldRedact ? "加密音频" : track.title
+        let displayArtist = shouldRedact ? "OpenList 加密盘" : track.serverName
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: track.title,
-            MPMediaItemPropertyArtist: track.serverName,
+            MPMediaItemPropertyTitle: displayTitle,
+            MPMediaItemPropertyArtist: displayArtist,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]

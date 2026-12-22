@@ -426,11 +426,49 @@ final class ThumbnailLoader {
         }
 
         // 1.5. Direct Crypt decrypt from Google Drive (zero VPS video/image bytes).
+        var skippedByGuardrail = false
         if let ctx = cryptContext {
-            if object.isImage, object.size > 0, object.size <= 15 * 1024 * 1024 {
-                let cryptImg = await cryptImageSemaphore.withPermitIfActive { [weak self] () -> UIImage? in
+            if object.isImage, object.size > 0 {
+                let cryptResult = await cryptImageSemaphore.withPermitIfActive { [weak self] () -> (image: UIImage?, skippedByGuardrail: Bool)? in
                     guard let self, !Task.isCancelled else { return nil }
-                    if let cachedAgain = self.cache.image(forKey: key) { return cachedAgain }
+                    if let cachedAgain = self.cache.image(forKey: key) { return (cachedAgain, false) }
+                    let policy = ResourceGuardrailMonitor.currentPolicy()
+
+                    // Tier 1/2: Header-first peek (<= 256 KiB = 4 ciphertext blocks)
+                    if let head = try? await CryptLocalProxyServer.shared.fetchDecryptedHeadBytes(
+                        server: ctx.server,
+                        adminToken: ctx.adminToken,
+                        virtualPath: path,
+                        filename: object.name,
+                        profile: ctx.profile,
+                        password: ctx.password,
+                        salt: ctx.salt,
+                        maxBytes: 256 * 1024
+                    ), !head.data.isEmpty {
+                        let peeked: UIImage?
+                        if head.plaintextSize > 0 && head.plaintextSize <= Int64(head.data.count) {
+                            peeked = Self.downsample(data: head.data, maxPixelSize: 480)
+                        } else {
+                            peeked = HeaderFirstThumbnailPeeker.extractQuickImageThumbnail(
+                                headBytes: head.data,
+                                fileExtension: object.fileExtension,
+                                maxPixelSize: 480
+                            )
+                        }
+                        if let peeked {
+                            AppLogger.shared.debug("Thumb", "Crypt header-first peek ok path=\(path) headBytes=\(head.data.count)")
+                            return (peeked, false)
+                        }
+                    }
+
+                    // Tier 3: Bounded full-file fallback
+                    guard !Task.isCancelled else { return nil }
+                    guard object.size > 0 && object.size <= 15 * 1024 * 1024 else {
+                        return nil
+                    }
+                    guard policy.allowAggressiveGalleryPeeking || object.size <= 3 * 1024 * 1024 else {
+                        return (nil, true)
+                    }
                     guard let data = try? await CryptLocalProxyServer.shared.fetchDecryptedData(
                         server: ctx.server,
                         adminToken: ctx.adminToken,
@@ -443,43 +481,96 @@ final class ThumbnailLoader {
                     ) else {
                         return nil
                     }
-                    return Self.downsample(data: data, maxPixelSize: 480)
+                    return (Self.downsample(data: data, maxPixelSize: 480), false)
                 }
-                if let cryptImg {
+                if let cryptImg = cryptResult?.image {
                     cache.store(cryptImg, forKey: key)
                     AppLogger.shared.debug("Thumb", "Crypt direct image thumb ok path=\(path)")
                     return cryptImg
                 }
+                if cryptResult?.skippedByGuardrail == true {
+                    skippedByGuardrail = true
+                }
+            } else if object.isAudio, object.size > 0 {
+                if ResourceGuardrailMonitor.currentPolicy().allowAggressiveGalleryPeeking {
+                    let audioResult = await cryptImageSemaphore.withPermitIfActive { [weak self] () -> (image: UIImage?, skippedByGuardrail: Bool)? in
+                        guard let self, !Task.isCancelled else { return nil }
+                        if let cachedAgain = self.cache.image(forKey: key) { return (cachedAgain, false) }
+                        guard ResourceGuardrailMonitor.currentPolicy().allowAggressiveGalleryPeeking else {
+                            return (nil, true)
+                        }
+                        guard let head = try? await CryptLocalProxyServer.shared.fetchDecryptedHeadBytes(
+                            server: ctx.server,
+                            adminToken: ctx.adminToken,
+                            virtualPath: path,
+                            filename: object.name,
+                            profile: ctx.profile,
+                            password: ctx.password,
+                            salt: ctx.salt,
+                            maxBytes: 256 * 1024
+                        ), !head.data.isEmpty else {
+                            return nil
+                        }
+                        let cover = HeaderFirstThumbnailPeeker.extractAudioCoverArt(
+                            headBytes: head.data,
+                            fileExtension: object.fileExtension,
+                            maxPixelSize: 480
+                        )
+                        return (cover, false)
+                    }
+                    if let coverArt = audioResult?.image {
+                        cache.store(coverArt, forKey: key)
+                        AppLogger.shared.debug("Thumb", "Crypt audio cover peek ok path=\(path)")
+                        return coverArt
+                    }
+                    if audioResult?.skippedByGuardrail == true {
+                        skippedByGuardrail = true
+                    }
+                } else {
+                    skippedByGuardrail = true
+                }
             } else if object.isVideo,
                       autoExtractVideoCover,
                       Self.avExtractableVideoExtensions.contains(object.fileExtension) {
-                let extracted = await videoExtractSemaphore.withPermitIfActive { [weak self] () -> UIImage? in
-                    guard let self, !Task.isCancelled else { return nil }
-                    if let cachedAgain = self.cache.image(forKey: key) { return cachedAgain }
-                    guard let (localURL, sid) = try? await CryptLocalProxyServer.shared.preparePlaybackURL(
-                        server: ctx.server,
-                        adminToken: ctx.adminToken,
-                        virtualPath: path,
-                        filename: object.name,
-                        profile: ctx.profile,
-                        password: ctx.password,
-                        salt: ctx.salt
-                    ) else {
-                        return nil
+                if !ResourceGuardrailMonitor.currentPolicy().allowAggressiveGalleryPeeking {
+                    skippedByGuardrail = true
+                    AppLogger.shared.debug("Thumb", "Crypt video frame skipped by guardrail path=\(path)")
+                } else {
+                    let videoResult = await videoExtractSemaphore.withPermitIfActive { [weak self] () -> (image: UIImage?, skippedByGuardrail: Bool)? in
+                        guard let self, !Task.isCancelled else { return nil }
+                        if let cachedAgain = self.cache.image(forKey: key) { return (cachedAgain, false) }
+                        guard ResourceGuardrailMonitor.currentPolicy().allowAggressiveGalleryPeeking else {
+                            return (nil, true)
+                        }
+                        guard let (localURL, sid) = try? await CryptLocalProxyServer.shared.preparePlaybackURL(
+                            server: ctx.server,
+                            adminToken: ctx.adminToken,
+                            virtualPath: path,
+                            filename: object.name,
+                            profile: ctx.profile,
+                            password: ctx.password,
+                            salt: ctx.salt
+                        ) else {
+                            return nil
+                        }
+                        defer { CryptLocalProxyServer.shared.releaseSession(id: sid) }
+                        let frame = await self.extractVideoFrame(url: localURL, serverBase: localURL, token: nil, fraction: videoThumbFraction)
+                        return (frame, false)
                     }
-                    defer { CryptLocalProxyServer.shared.releaseSession(id: sid) }
-                    return await self.extractVideoFrame(url: localURL, serverBase: localURL, token: nil, fraction: videoThumbFraction)
-                }
-                if let extracted {
-                    cache.store(extracted, forKey: key)
-                    AppLogger.shared.debug("Thumb", "Crypt direct video frame ok path=\(path)")
-                    return extracted
+                    if let extracted = videoResult?.image {
+                        cache.store(extracted, forKey: key)
+                        AppLogger.shared.debug("Thumb", "Crypt direct video frame ok path=\(path)")
+                        return extracted
+                    }
+                    if videoResult?.skippedByGuardrail == true {
+                        skippedByGuardrail = true
+                    }
                 }
             }
             // Do NOT fall back to /api/fs/get + /p/ VPS proxy for Crypt files with no preset thumb
             // (avoids extra server requests and cloud bandwidth burn).
             if object.thumb.isEmpty {
-                if !Task.isCancelled {
+                if !Task.isCancelled && !skippedByGuardrail {
                     await failureTracker.markFailed(key)
                 }
                 return nil
@@ -538,7 +629,7 @@ final class ThumbnailLoader {
 
         // Zero-VPS enforcement: never fall back to raw image or video downloads via VPS proxy for Crypt files.
         guard cryptContext == nil else {
-            if !Task.isCancelled {
+            if !Task.isCancelled && !skippedByGuardrail {
                 await failureTracker.markFailed(key)
             }
             return nil

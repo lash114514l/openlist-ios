@@ -15,6 +15,7 @@ struct GlobalSearchView: View {
     @State private var searchCurrentSubtreeOnly: Bool = false
     @State private var results: [SearchResultNode] = []
     @State private var cachedFilteredResults: [SearchResultNode] = []
+    @State private var localVaultResultIDs: Set<String> = []
     @State private var debounceTask: Task<Void, Never>?
     @State private var totalCount: Int64 = 0
     @State private var currentPage: Int = 1
@@ -66,6 +67,7 @@ struct GlobalSearchView: View {
         keyword = ""
         results = []
         cachedFilteredResults = []
+        localVaultResultIDs = []
         lastExecutedAPIScope = nil
         totalCount = 0
         currentPage = 1
@@ -195,6 +197,7 @@ struct GlobalSearchView: View {
                     searchGeneration += 1
                     results = []
                     cachedFilteredResults = []
+                    localVaultResultIDs = []
                     lastExecutedAPIScope = nil
                     totalCount = 0
                     errorMessage = nil
@@ -310,12 +313,17 @@ struct GlobalSearchView: View {
                         ForEach(BrowserFilter.allCases) { f in
                             let selected = scopeFilter == f
                             Button {
+                                let filterChanged = (f != scopeFilter)
                                 let newScope = apiScope(for: f)
                                 let previousScope = lastExecutedAPIScope ?? apiScope(for: scopeFilter)
                                 scopeFilter = f
                                 recomputeFilteredResults()
                                 let needsServerRefetch = (newScope != previousScope)
-                                if hasSearched && needsServerRefetch && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                let hasEnabledVault = EncryptedVaultIndex.isIndexingEnabled()
+                                    && appState.cryptProfiles.contains { $0.isEnabled && $0.serverID == server.id }
+                                if hasSearched
+                                    && (needsServerRefetch || (filterChanged && hasEnabledVault))
+                                    && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     Task { await runSearch(reset: true) }
                                 }
                             } label: {
@@ -486,10 +494,22 @@ struct GlobalSearchView: View {
                     .font(.caption2.monospaced())
                     .foregroundColor(.secondary)
                     .lineLimit(1)
-                if !object.isFolder {
-                    Text(Formatters.byteCount(node.size))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(.secondary)
+                if !object.isFolder || localVaultResultIDs.contains(node.id) {
+                    HStack(spacing: 6) {
+                        if !object.isFolder {
+                            Text(Formatters.byteCount(node.size))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                        if localVaultResultIDs.contains(node.id) {
+                            Label("加密索引", systemImage: "lock.shield.fill")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        }
+                    }
                 }
             }
             Spacer()
@@ -520,6 +540,7 @@ struct GlobalSearchView: View {
             currentPage = 1
             results = []
             cachedFilteredResults = []
+            localVaultResultIDs = []
             totalCount = 0
             errorMessage = nil
         }
@@ -536,6 +557,31 @@ struct GlobalSearchView: View {
         let folderPassword = appState.folderPassword(serverID: server.id, path: parentPath)
         let currentScope = apiScope(for: scopeFilter)
 
+        var vaultHits: [SearchResultNode] = []
+        if reset {
+            let enabledProfiles = appState.cryptProfiles.filter { $0.isEnabled && $0.serverID == server.id }
+            if !enabledProfiles.isEmpty && EncryptedVaultIndex.isIndexingEnabled() {
+                var creds: [UUID: VaultProfileCredential] = [:]
+                for profile in enabledProfiles {
+                    creds[profile.id] = VaultProfileCredential(
+                        password: appState.cryptPassword(for: profile.id),
+                        salt: appState.cryptSalt(for: profile.id)
+                    )
+                }
+                let subtreePrefix: String? = (canToggleSubtree && searchCurrentSubtreeOnly) ? startParent : nil
+                vaultHits = await EncryptedVaultIndex.shared.search(
+                    serverID: server.id,
+                    profiles: enabledProfiles,
+                    credentials: creds,
+                    keyword: trimmed,
+                    filter: scopeFilter,
+                    subtreePrefix: subtreePrefix,
+                    limit: 150
+                )
+                guard gen == searchGeneration else { return }
+            }
+        }
+
         do {
             let page = try await api.search(
                 parent: parentPath,
@@ -549,14 +595,51 @@ struct GlobalSearchView: View {
             currentPage = targetPage
             lastExecutedAPIScope = currentScope
             if reset {
-                results = page.content
+                var seenIDs: Set<String> = []
+                var merged: [SearchResultNode] = []
+                merged.reserveCapacity(vaultHits.count + page.content.count)
+                for node in vaultHits {
+                    if seenIDs.insert(node.id).inserted {
+                        merged.append(node)
+                    }
+                }
+                for node in page.content {
+                    if seenIDs.insert(node.id).inserted {
+                        merged.append(node)
+                    }
+                }
+                results = merged
+                localVaultResultIDs = Set(vaultHits.map(\.id))
+                totalCount = max(page.total, Int64(merged.count))
             } else {
-                results.append(contentsOf: page.content)
+                var seenIDs = Set(results.map(\.id))
+                for node in page.content {
+                    if seenIDs.insert(node.id).inserted {
+                        results.append(node)
+                    }
+                }
+                totalCount = max(page.total, Int64(results.count))
             }
-            totalCount = page.total
             recomputeFilteredResults()
         } catch {
             guard gen == searchGeneration else { return }
+            if reset && !vaultHits.isEmpty {
+                var seenIDs: Set<String> = []
+                var dedupedVaultHits: [SearchResultNode] = []
+                dedupedVaultHits.reserveCapacity(vaultHits.count)
+                for node in vaultHits {
+                    if seenIDs.insert(node.id).inserted {
+                        dedupedVaultHits.append(node)
+                    }
+                }
+                results = dedupedVaultHits
+                localVaultResultIDs = Set(dedupedVaultHits.map(\.id))
+                totalCount = Int64(dedupedVaultHits.count)
+                lastExecutedAPIScope = currentScope
+                errorMessage = nil
+                recomputeFilteredResults()
+                return
+            }
             let desc = error.localizedDescription
             let formatted: String
             if desc.lowercased().contains("index") || desc.contains("500") {

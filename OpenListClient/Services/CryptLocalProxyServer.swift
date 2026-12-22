@@ -142,6 +142,14 @@ private final class BoundedRangeFetchDelegate: NSObject, URLSessionDataDelegate,
             return
         }
         if http.statusCode == 200 {
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            if contentType.contains("text/html") || contentType.contains("application/json") {
+                // Cloud error/login pages masquerading as 200 OK: return headers cleanly without
+                // buffering the body so callers can detect expired signed URLs and refresh /api/fs/link.
+                finish(.success((Data(), response)))
+                completionHandler(.cancel)
+                return
+            }
             if rejectFull200 {
                 finish(.failure(NSError(
                     domain: "CryptProxy",
@@ -238,10 +246,35 @@ actor CryptFileSession {
     struct Metadata: Sendable {
         let encryptedSize: Int64
         let plaintextSize: Int64
+        let header32: Data
         let headerNonce: Data
         let directURL: URL
         let headers: [String: String]
         let mimeType: String
+
+        init(
+            encryptedSize: Int64,
+            plaintextSize: Int64,
+            header32: Data? = nil,
+            headerNonce: Data,
+            directURL: URL,
+            headers: [String: String],
+            mimeType: String
+        ) {
+            self.encryptedSize = encryptedSize
+            self.plaintextSize = plaintextSize
+            if let header32, header32.count == RcloneCryptEngine.fileHeaderSize {
+                self.header32 = Data(header32)
+            } else {
+                var reconstructed = Data("RCLONE\0\0".utf8)
+                reconstructed.append(headerNonce)
+                self.header32 = reconstructed
+            }
+            self.headerNonce = headerNonce
+            self.directURL = directURL
+            self.headers = headers
+            self.mimeType = mimeType
+        }
     }
 
     let id: String
@@ -251,6 +284,10 @@ actor CryptFileSession {
     let remoteEncryptedPath: String
     let engine: RcloneCryptEngine
 
+    nonisolated var fileKey: String {
+        CiphertextBlockStore.fileKey(serverBase: serverBase, remoteEncryptedPath: remoteEncryptedPath)
+    }
+
     private let httpSession: URLSession
     private var metadata: Metadata?
     private var blockCache: [UInt64: Data] = [:]
@@ -259,6 +296,7 @@ actor CryptFileSession {
     private let maxBlocksPerFetch: UInt64 = 64 // 4 MiB per Range fetch
     private var lastFetchedEndBlock: UInt64?
     private var sequentialStreak: Int = 0
+    private var tailPrefetchTask: Task<Void, Never>?
     private var linkCacheKey: String { "\(serverBase.absoluteString)|\(remoteEncryptedPath)" }
 
     init(
@@ -279,9 +317,48 @@ actor CryptFileSession {
     }
 
     func ensureMetadata(forceRefreshLink: Bool = false) async throws -> Metadata {
+        try await ensureMetadataInternal(forceRefreshLink: forceRefreshLink, allowTailPrefetch: true)
+    }
+
+    fileprivate func ensureMetadataInternal(
+        forceRefreshLink: Bool,
+        allowTailPrefetch: Bool
+    ) async throws -> Metadata {
         if let existing = metadata, !forceRefreshLink {
             return existing
         }
+
+        // Instant zero-RTT offline/cached startup when CiphertextBlockStore holds verified metadata
+        // for a complete cached file (or partial metadata while offline).
+        if !forceRefreshLink && metadata == nil {
+            if let cachedMeta = await CiphertextBlockStore.shared.loadMeta(for: fileKey) {
+                if let existing = metadata {
+                    return existing
+                }
+                let cachedHeader32 = Data(cachedMeta.header32)
+                if cachedHeader32.count == RcloneCryptEngine.fileHeaderSize,
+                   engine.checkMagic(cachedHeader32),
+                   let verifiedPT = engine.decryptedSize(encryptedSize: cachedMeta.encryptedSize),
+                   verifiedPT == cachedMeta.plaintextSize,
+                   (cachedMeta.isComplete || ResourceGuardrailMonitor.currentPolicy().isOffline) {
+                    let nonce = Data(cachedHeader32[8..<RcloneCryptEngine.fileHeaderSize])
+                    let mime = Self.mimeType(for: displayName)
+                    let offlineMeta = Metadata(
+                        encryptedSize: cachedMeta.encryptedSize,
+                        plaintextSize: cachedMeta.plaintextSize,
+                        header32: cachedHeader32,
+                        headerNonce: nonce,
+                        directURL: serverBase,
+                        headers: [:],
+                        mimeType: mime
+                    )
+                    metadata = offlineMeta
+                    AppLogger.shared.info("Crypt", "Ready (disk cache hit) name=\(displayName) ptSize=\(cachedMeta.plaintextSize) complete=\(cachedMeta.isComplete)")
+                    return offlineMeta
+                }
+            }
+        }
+
         let link: DirectLinkResponse
         if !forceRefreshLink, let cached = await DirectLinkCache.shared.get(key: linkCacheKey) {
             link = cached
@@ -303,6 +380,7 @@ actor CryptFileSession {
             existing = Metadata(
                 encryptedSize: existing.encryptedSize,
                 plaintextSize: existing.plaintextSize,
+                header32: existing.header32,
                 headerNonce: existing.headerNonce,
                 directURL: directURL,
                 headers: headers,
@@ -339,8 +417,9 @@ actor CryptFileSession {
                 guard let http = resp as? HTTPURLResponse else {
                     throw OpenListAPIError.httpStatus(-1, "直连响应异常")
                 }
-                if (http.statusCode == 401 || http.statusCode == 403), !authRetried, !forceRefreshLink {
+                if Self.shouldRefreshExpiredDirectLink(http: http), !authRetried, !forceRefreshLink {
                     authRetried = true
+                    AppLogger.shared.warn("Crypt", "Direct link HTTP \(http.statusCode) (ct=\(http.value(forHTTPHeaderField: "Content-Type") ?? "-")); refreshing token via /api/fs/link")
                     await DirectLinkCache.shared.remove(key: linkCacheKey)
                     let api = OpenListAPI(baseURL: serverBase, token: adminToken)
                     let fresh = try await api.fetchDirectLink(path: remoteEncryptedPath)
@@ -355,6 +434,9 @@ actor CryptFileSession {
                     transientAttempt += 1
                     try await Task.sleep(nanoseconds: UInt64(transientAttempt) * 200_000_000)
                     continue
+                }
+                if http.statusCode == 200 && Self.shouldRefreshExpiredDirectLink(http: http) {
+                    throw OpenListAPIError.httpStatus(http.statusCode, "直连返回错误页面，加密文件头无效")
                 }
                 guard (200...299).contains(http.statusCode) else {
                     throw OpenListAPIError.httpStatus(http.statusCode, "直连加密文件头失败")
@@ -396,11 +478,13 @@ actor CryptFileSession {
             throw NSError(domain: "CryptProxy", code: 3, userInfo: [NSLocalizedDescriptionKey: "加密文件大小异常 (\(encTotal))"])
         }
 
-        let nonce = Data(data[8..<32])
+        let header32 = Data(data.prefix(RcloneCryptEngine.fileHeaderSize))
+        let nonce = Data(header32[8..<RcloneCryptEngine.fileHeaderSize])
         let mime = Self.mimeType(for: displayName)
         let meta = Metadata(
             encryptedSize: encTotal,
             plaintextSize: ptTotal,
+            header32: header32,
             headerNonce: nonce,
             directURL: activeURL,
             headers: activeHeaders,
@@ -408,7 +492,9 @@ actor CryptFileSession {
         )
         metadata = meta
 
-        // Decrypt and cache any initial blocks already returned alongside the 32B header.
+        // Decrypt and cache any initial blocks already returned alongside the 32B header,
+        // collecting Poly1305-verified ciphertext blocks for persistent disk caching.
+        var initialVerifiedCT: [UInt64: Data] = [:]
         if data.count > RcloneCryptEngine.fileHeaderSize {
             var offset = RcloneCryptEngine.fileHeaderSize
             var blockIdx: UInt64 = 0
@@ -422,6 +508,7 @@ actor CryptFileSession {
                     let slice = data[offset..<(offset + ctLen)]
                     if let pt = engine.decryptBlock(headerNonce: nonce, blockIndex: blockIdx, ciphertext: slice) {
                         storeBlock(pt, for: blockIdx)
+                        initialVerifiedCT[blockIdx] = Data(slice)
                         lastFetchedEndBlock = blockIdx
                     } else {
                         break
@@ -434,14 +521,85 @@ actor CryptFileSession {
             }
         }
 
+        // Persist header + initial verified ciphertext blocks asynchronously in a detached task.
+        let fk = fileKey
+        let ctBlocksToPersist = initialVerifiedCT
+        Task.detached(priority: .utility) {
+            if ctBlocksToPersist.isEmpty {
+                await CiphertextBlockStore.shared.saveHeader(
+                    fileKey: fk,
+                    header32: header32,
+                    encryptedSize: encTotal,
+                    plaintextSize: ptTotal
+                )
+            } else {
+                await CiphertextBlockStore.shared.writeCiphertextBlocks(
+                    fileKey: fk,
+                    blocks: ctBlocksToPersist,
+                    encryptedSize: encTotal,
+                    header32: header32,
+                    plaintextSize: ptTotal
+                )
+            }
+        }
+
+        // MP4/MKV Tail-moov automatic prefetch so AVPlayer / AetherEngine finds non-fast-start
+        // container indices instantaneously when guardrails allow opportunistic prefetch.
+        if allowTailPrefetch,
+           let block0 = blockCache[0],
+           ptTotal > Int64(RcloneCryptEngine.blockDataSize) {
+            let hint = HeaderFirstThumbnailPeeker.inspectVideoContainer(
+                headBytes: block0,
+                fileExtension: PathUtils.fileExtension(of: displayName),
+                totalPlaintextSize: ptTotal
+            )
+            if !hint.isFastStart,
+               hint.tailPrefetchBytes > 0,
+               ResourceGuardrailMonitor.currentPolicy().allowOpportunisticPrefetch {
+                let maxTailBytes: Int64 = 2 * 1024 * 1024
+                let clampedTail = min(hint.tailPrefetchBytes, maxTailBytes)
+                let tailStart = max(0, ptTotal - clampedTail)
+                let tailEnd = ptTotal - 1
+                if tailEnd >= tailStart {
+                    tailPrefetchTask?.cancel()
+                    tailPrefetchTask = Task(priority: .low) { [weak self] in
+                        guard let self else { return }
+                        do {
+                            _ = try await self.readDecryptedRangeInternal(
+                                start: tailStart,
+                                endInclusive: tailEnd,
+                                updateSequentialCursor: false
+                            )
+                            AppLogger.shared.info("Crypt", "Tail-moov prefetched (\(hint.containerKind)) bytes=\(tailEnd - tailStart + 1) name=\(self.displayName)")
+                        } catch {
+                            // Opportunistic tail prefetch failure is non-fatal.
+                        }
+                    }
+                }
+            }
+        }
+
         AppLogger.shared.info("Crypt", "Ready name=\(displayName) host=\(activeURL.host ?? "?") ptSize=\(ptTotal) prewarmed=\(blockCache.count)")
         return meta
     }
 
-    /// Reads and decrypts plaintext bytes in `[start, endInclusive]` directly from upstream.
+    /// Reads and decrypts plaintext bytes in `[start, endInclusive]` directly from RAM cache,
+    /// persistent `CiphertextBlockStore`, or upstream Range requests.
     /// Captures all required blocks into a local dictionary so >16 MiB reads and concurrent
     /// actor reentrancy can never lose blocks to LRU eviction before assembly.
     func readDecryptedRange(start: Int64, endInclusive: Int64) async throws -> Data {
+        try await readDecryptedRangeInternal(
+            start: start,
+            endInclusive: endInclusive,
+            updateSequentialCursor: true
+        )
+    }
+
+    private func readDecryptedRangeInternal(
+        start: Int64,
+        endInclusive: Int64,
+        updateSequentialCursor: Bool
+    ) async throws -> Data {
         let meta = try await ensureMetadata()
         guard meta.plaintextSize > 0 else { return Data() }
         let safeStart = max(0, min(start, meta.plaintextSize - 1))
@@ -454,15 +612,46 @@ actor CryptFileSession {
         let maxFileBlock = totalFileBlocks > 0 ? totalFileBlocks - 1 : 0
         let isSmallStreamRead = (lastBlock - firstBlock + 1) <= 4
 
-        // Snapshot already-cached blocks before any `await` so subsequent evictions cannot drop them.
+        // 1. Snapshot already-cached RAM blocks before any `await` so evictions cannot drop them.
         var collected: [UInt64: Data] = [:]
         collected.reserveCapacity(Int(lastBlock - firstBlock + 1))
-        var missingRanges: [(UInt64, UInt64)] = []
-        var missingStart: UInt64?
+        var missingFromRAM: [UInt64] = []
 
         for b in firstBlock...lastBlock {
             if let cached = blockCache[b] {
                 collected[b] = cached
+            } else {
+                missingFromRAM.append(b)
+            }
+        }
+
+        // 2. Check persistent CiphertextBlockStore for blocks that missed RAM.
+        if !missingFromRAM.isEmpty {
+            let diskBlocks = await CiphertextBlockStore.shared.readCiphertextBlocks(
+                fileKey: fileKey,
+                indices: missingFromRAM
+            )
+            for b in missingFromRAM {
+                if collected[b] != nil { continue }
+                if let cached = blockCache[b] {
+                    collected[b] = cached
+                    continue
+                }
+                if let ct = diskBlocks[b],
+                   let pt = engine.decryptBlock(headerNonce: meta.headerNonce, blockIndex: b, ciphertext: ct) {
+                    collected[b] = pt
+                    storeBlock(pt, for: b)
+                }
+                // Corrupted disk blocks failing Poly1305 remain uncollected and fall through to network re-fetch.
+            }
+        }
+
+        // 3. Build contiguous network fetch ranges ONLY for blocks missing from both RAM and disk.
+        var missingRanges: [(UInt64, UInt64)] = []
+        var missingStart: UInt64?
+
+        for b in firstBlock...lastBlock {
+            if collected[b] != nil {
                 if let ms = missingStart {
                     missingRanges.append((ms, b - 1))
                     missingStart = nil
@@ -498,7 +687,7 @@ actor CryptFileSession {
                 }
 
                 var fetchEnd = subEnd
-                if isSmallStreamRead && isLastMissingRange && subEnd == range.1 {
+                if updateSequentialCursor && isSmallStreamRead && isLastMissingRange && subEnd == range.1 {
                     let isSequential = (lastFetchedEndBlock != nil && subStart == lastFetchedEndBlock! + 1)
                         || (lastFetchedEndBlock != nil && subStart > lastFetchedEndBlock! && subStart <= lastFetchedEndBlock! + 2)
                     if isSequential {
@@ -506,26 +695,37 @@ actor CryptFileSession {
                     } else {
                         sequentialStreak = 0
                     }
-                    let aheadBlocks: UInt64
-                    switch sequentialStreak {
-                    case 0: aheadBlocks = 4   // 256 KiB on cold/random seek
-                    case 1: aheadBlocks = 16  // 1 MiB
-                    default: aheadBlocks = 32 // 2 MiB on sustained sequential playback
-                    }
-                    let targetEnd = min(maxFileBlock, subStart + aheadBlocks - 1)
-                    if targetEnd > fetchEnd {
-                        var extended = fetchEnd
-                        var extProbe = fetchEnd + 1
-                        while extProbe <= targetEnd && blockCache[extProbe] == nil {
-                            extended = extProbe
-                            if extProbe == targetEnd { break }
-                            extProbe += 1
+                    // Guardrail-aware adaptive read-ahead.
+                    let policy = ResourceGuardrailMonitor.currentPolicy()
+                    if policy.allowOpportunisticPrefetch && policy.recommendedReadAheadBlocks > 0 {
+                        let baseAheadBlocks: UInt64
+                        switch sequentialStreak {
+                        case 0: baseAheadBlocks = 4   // 256 KiB on cold/random seek
+                        case 1: baseAheadBlocks = 16  // 1 MiB
+                        default: baseAheadBlocks = 32 // 2 MiB on sustained sequential playback
                         }
-                        fetchEnd = extended
+                        let aheadBlocks = min(baseAheadBlocks, policy.recommendedReadAheadBlocks)
+                        if aheadBlocks > 0 {
+                            let targetEnd = min(maxFileBlock, subStart + aheadBlocks - 1)
+                            if targetEnd > fetchEnd {
+                                var extended = fetchEnd
+                                var extProbe = fetchEnd + 1
+                                while extProbe <= targetEnd && blockCache[extProbe] == nil {
+                                    extended = extProbe
+                                    if extProbe == targetEnd { break }
+                                    extProbe += 1
+                                }
+                                fetchEnd = extended
+                            }
+                        }
                     }
                 }
 
-                let fetched = try await fetchAndCacheBlocks(from: subStart, to: fetchEnd)
+                let fetched = try await fetchAndCacheBlocks(
+                    from: subStart,
+                    to: fetchEnd,
+                    updateSequentialCursor: updateSequentialCursor
+                )
                 for b in subStart...subEnd {
                     if let blockData = fetched[b] {
                         collected[b] = blockData
@@ -551,8 +751,17 @@ actor CryptFileSession {
         return result
     }
 
-    private func fetchAndCacheBlocks(from startBlock: UInt64, to endBlock: UInt64) async throws -> [UInt64: Data] {
+    private func fetchAndCacheBlocks(
+        from startBlock: UInt64,
+        to endBlock: UInt64,
+        updateSequentialCursor: Bool = true
+    ) async throws -> [UInt64: Data] {
         var meta = try await ensureMetadata()
+        // If metadata was loaded from offline disk cache without resolving a live direct link,
+        // resolve it lazily now that a network block fetch is actually required.
+        if meta.directURL == serverBase {
+            meta = try await ensureMetadata(forceRefreshLink: true)
+        }
         let encStart = Int64(RcloneCryptEngine.fileHeaderSize) + Int64(startBlock) * Int64(RcloneCryptEngine.blockSize)
         let encEndExcl = min(meta.encryptedSize, Int64(RcloneCryptEngine.fileHeaderSize) + Int64(endBlock + 1) * Int64(RcloneCryptEngine.blockSize))
         guard encEndExcl > encStart else {
@@ -578,10 +787,13 @@ actor CryptFileSession {
                     expectedMaxBytes: expectedBytes,
                     rejectFull200: true
                 )
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                if (status == 401 || status == 403) && !authRetried {
+                guard let http = resp as? HTTPURLResponse else {
+                    throw OpenListAPIError.httpStatus(-1, "直连响应异常")
+                }
+                let status = http.statusCode
+                if Self.shouldRefreshExpiredDirectLink(http: http) && !authRetried {
                     authRetried = true
-                    AppLogger.shared.warn("Crypt", "Direct link HTTP \(status); refreshing token via /api/fs/link")
+                    AppLogger.shared.warn("Crypt", "Direct link HTTP \(status) (ct=\(http.value(forHTTPHeaderField: "Content-Type") ?? "-")); refreshing token via /api/fs/link")
                     meta = try await ensureMetadata(forceRefreshLink: true)
                     continue
                 }
@@ -629,6 +841,8 @@ actor CryptFileSession {
 
         var decryptedBlocks: [UInt64: Data] = [:]
         decryptedBlocks.reserveCapacity(Int(endBlock - startBlock + 1))
+        var verifiedCiphertextBlocks: [UInt64: Data] = [:]
+        verifiedCiphertextBlocks.reserveCapacity(Int(endBlock - startBlock + 1))
         var offset = 0
         for b in startBlock...endBlock {
             let expectedCT = min(RcloneCryptEngine.blockSize, ctData.count - offset)
@@ -641,10 +855,41 @@ actor CryptFileSession {
             }
             storeBlock(pt, for: b)
             decryptedBlocks[b] = pt
+            verifiedCiphertextBlocks[b] = Data(slice)
             offset += expectedCT
         }
-        lastFetchedEndBlock = endBlock
+        if updateSequentialCursor {
+            lastFetchedEndBlock = endBlock
+        }
+        if !verifiedCiphertextBlocks.isEmpty {
+            let fk = fileKey
+            let blocksToPersist = verifiedCiphertextBlocks
+            let encSize = meta.encryptedSize
+            let header32 = meta.header32
+            let ptSize = meta.plaintextSize
+            Task.detached(priority: .utility) {
+                await CiphertextBlockStore.shared.writeCiphertextBlocks(
+                    fileKey: fk,
+                    blocks: blocksToPersist,
+                    encryptedSize: encSize,
+                    header32: header32,
+                    plaintextSize: ptSize
+                )
+            }
+        }
         return decryptedBlocks
+    }
+
+    private static func shouldRefreshExpiredDirectLink(http: HTTPURLResponse) -> Bool {
+        switch http.statusCode {
+        case 400, 401, 403, 404:
+            return true
+        case 200:
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            return contentType.contains("text/html") || contentType.contains("application/json")
+        default:
+            return false
+        }
     }
 
     private static func fetchBoundedRangeData(
@@ -695,7 +940,9 @@ actor CryptFileSession {
     }
 
     func invalidate() {
-        // Do NOT invalidate the shared pooled HTTP/2 session; just release cached blocks.
+        // Do NOT invalidate the shared pooled HTTP/2 session; just release cached blocks and cancel prefetch.
+        tailPrefetchTask?.cancel()
+        tailPrefetchTask = nil
         blockCache.removeAll()
         cacheOrder.removeAll()
         lastFetchedEndBlock = nil
@@ -837,6 +1084,51 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         }
         AppLogger.shared.info("Crypt", "Loopback URL ready port=\(activePort) name=\(filename)")
         return (localURL, sid)
+    }
+
+    /// Fetches up to `maxBytes` decrypted head bytes (default 256 KiB = blocks 0..3) in a single RTT
+    /// while persisting verified ciphertext to `CiphertextBlockStore`, then releases session RAM cache.
+    func fetchDecryptedHeadBytes(
+        server: ServerConfig,
+        adminToken: String?,
+        virtualPath: String,
+        filename: String,
+        profile: CryptProfile,
+        password: String,
+        salt: String,
+        maxBytes: Int = 256 * 1024
+    ) async throws -> (data: Data, plaintextSize: Int64, fileKey: String) {
+        guard let baseURL = server.baseURL else { throw OpenListAPIError.invalidServerURL }
+        guard let engine = await Task.detached(priority: .userInitiated, operation: {
+            RcloneCryptEngine.engine(for: profile, password: password, salt: salt)
+        }).value,
+              let encPath = engine.resolveEncryptedRemotePath(forPath: virtualPath) else {
+            throw NSError(domain: "CryptProxy", code: 10, userInfo: [NSLocalizedDescriptionKey: "Crypt 初始化失败"])
+        }
+        let session = CryptFileSession(
+            id: UUID().uuidString,
+            displayName: filename,
+            serverBase: baseURL,
+            adminToken: adminToken,
+            remoteEncryptedPath: encPath,
+            engine: engine
+        )
+        let fileKey = session.fileKey
+        do {
+            let meta = try await session.ensureMetadataInternal(forceRefreshLink: false, allowTailPrefetch: false)
+            let end = min(meta.plaintextSize - 1, Int64(max(1, maxBytes) - 1))
+            let data: Data
+            if end >= 0 {
+                data = try await session.readDecryptedRange(start: 0, endInclusive: end)
+            } else {
+                data = Data()
+            }
+            await session.invalidate()
+            return (data, meta.plaintextSize, fileKey)
+        } catch {
+            await session.invalidate()
+            throw error
+        }
     }
 
     func fetchDecryptedData(

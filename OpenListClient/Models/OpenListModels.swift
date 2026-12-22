@@ -252,6 +252,14 @@ struct SearchResultNode: Decodable, Identifiable, Hashable {
         case isDir = "is_dir"
     }
 
+    init(parent: String, name: String, isDir: Bool, size: Int64, type: Int) {
+        self.parent = parent
+        self.name = name
+        self.isDir = isDir
+        self.size = size
+        self.type = type
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         parent = try c.decodeIfPresent(String.self, forKey: .parent) ?? "/"

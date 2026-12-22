@@ -19,6 +19,11 @@ final class AppLockManager: ObservableObject {
     @Published var isLocked: Bool = false {
         didSet {
             syncLockWindow()
+            if isLocked && !oldValue {
+                Task {
+                    await EncryptedVaultIndex.shared.lockMemoryCache()
+                }
+            }
         }
     }
     @Published var isPrivacyShieldActive: Bool = false {
@@ -27,6 +32,18 @@ final class AppLockManager: ObservableObject {
         }
     }
     @Published var authError: String?
+    @Published var redactEncryptedNowPlaying: Bool {
+        didSet {
+            UserDefaults.standard.set(redactEncryptedNowPlaying, forKey: AppStorageKeys.redactEncryptedNowPlaying)
+            AudioPlayerManager.shared.refreshNowPlayingPrivacy()
+        }
+    }
+    @Published var protectSwitcherSnapshotInCrypt: Bool {
+        didSet {
+            UserDefaults.standard.set(protectSwitcherSnapshotInCrypt, forKey: AppStorageKeys.protectSwitcherSnapshotInCrypt)
+        }
+    }
+    @Published var isViewingEncryptedContent: Bool = false
 
     private var lockWindow: UIWindow?
     private var isAuthenticating: Bool = false
@@ -53,15 +70,23 @@ final class AppLockManager: ObservableObject {
         let enabled = UserDefaults.standard.bool(forKey: AppStorageKeys.appLockEnabled)
         isEnabled = enabled
         isLocked = enabled
+        redactEncryptedNowPlaying = UserDefaults.standard.object(forKey: AppStorageKeys.redactEncryptedNowPlaying) as? Bool ?? true
+        protectSwitcherSnapshotInCrypt = UserDefaults.standard.object(forKey: AppStorageKeys.protectSwitcherSnapshotInCrypt) as? Bool ?? true
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
         switch phase {
         case .background:
-            isPrivacyShieldActive = false
-            lockIfNeeded()
+            if isEnabled {
+                lockIfNeeded()
+                isPrivacyShieldActive = false
+            } else if protectSwitcherSnapshotInCrypt && isViewingEncryptedContent {
+                isPrivacyShieldActive = true
+            } else {
+                isPrivacyShieldActive = false
+            }
         case .inactive:
-            if isEnabled && !isLocked {
+            if (isEnabled && !isLocked) || (protectSwitcherSnapshotInCrypt && isViewingEncryptedContent) {
                 isPrivacyShieldActive = true
             }
         case .active:
@@ -77,9 +102,15 @@ final class AppLockManager: ObservableObject {
 
     func lockIfNeeded() {
         if isEnabled {
+            let wasLocked = isLocked
             isLocked = true
             authError = nil
             syncLockWindow()
+            if wasLocked {
+                Task {
+                    await EncryptedVaultIndex.shared.lockMemoryCache()
+                }
+            }
         }
     }
 

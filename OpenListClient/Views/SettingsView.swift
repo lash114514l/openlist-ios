@@ -5,12 +5,15 @@ struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject private var lockManager = AppLockManager.shared
     @ObservedObject private var offlineManager = OfflineManager.shared
+    @ObservedObject private var guardrailMonitor = ResourceGuardrailMonitor.shared
 
     @State private var showAddServer: Bool = false
     @State private var editingServer: ServerConfig?
     @State private var cacheSizeBytes: Int64 = 0
     @State private var previewCacheSizeBytes: Int64 = 0
     @State private var offlineSizeBytes: Int64 = 0
+    @State private var cryptBlockCacheBytes: Int64 = 0
+    @State private var vaultIndexStats: VaultIndexStats = VaultIndexStats(entryCount: 0, profileCount: 0, diskBytes: 0, lastUpdated: nil)
     @State private var serverLatencies: [UUID: Int?] = [:]
     @State private var isProbingServers: Bool = false
     @State private var cacheAlertTitle: String?
@@ -238,6 +241,8 @@ struct SettingsView: View {
 
             Section {
                 Toggle("应用锁（生物识别 / 密码）", isOn: appLockBinding)
+                Toggle("切换后台时遮罩加密内容", isOn: $lockManager.protectSwitcherSnapshotInCrypt)
+                Toggle("锁屏隐藏加密音频标题", isOn: $lockManager.redactEncryptedNowPlaying)
                 Toggle("允许蜂窝网络离线下载", isOn: $appState.allowsCellularOfflineDownload)
                 Toggle("后台下载完成时通知", isOn: $appState.notifyDownloadComplete)
                 NavigationLink {
@@ -264,6 +269,34 @@ struct SettingsView: View {
                     showClearOfflineConfirm = true
                 }
                 .disabled(offlineSizeBytes == 0 && offlineManager.files.isEmpty)
+                HStack {
+                    Text("密文块缓存")
+                    Spacer()
+                    Text(Formatters.byteCount(cryptBlockCacheBytes))
+                        .foregroundColor(.secondary)
+                }
+                Button("清除密文块缓存", role: .destructive) {
+                    Task {
+                        await CiphertextBlockStore.shared.clearEphemeralCache()
+                        cryptBlockCacheBytes = await CiphertextBlockStore.shared.ephemeralDiskUsageBytes()
+                        cacheAlertTitle = "已清除密文块缓存"
+                    }
+                }
+                .disabled(cryptBlockCacheBytes == 0)
+                HStack {
+                    Text("加密盘本地索引")
+                    Spacer()
+                    Text("\(vaultIndexStats.entryCount) 项 · \(Formatters.byteCount(vaultIndexStats.diskBytes))")
+                        .foregroundColor(.secondary)
+                }
+                Button("清空本地加密索引", role: .destructive) {
+                    Task {
+                        await EncryptedVaultIndex.shared.clearAll()
+                        vaultIndexStats = await EncryptedVaultIndex.shared.stats()
+                        cacheAlertTitle = "已清空本地加密索引"
+                    }
+                }
+                .disabled(vaultIndexStats.entryCount == 0 && vaultIndexStats.diskBytes == 0)
                 Button("清空最近观看记录", role: .destructive) {
                     showClearHistoryConfirm = true
                 }
@@ -293,6 +326,13 @@ struct SettingsView: View {
                     Text("最低系统要求")
                     Spacer()
                     Text("iOS 17.4（iOS 26 启用液态玻璃）")
+                        .foregroundColor(.secondary)
+                }
+                HStack {
+                    Text("节能与网络策略")
+                    Spacer()
+                    Text(guardrailMonitor.currentSnapshot.statusSummary)
+                        .font(.caption)
                         .foregroundColor(.secondary)
                 }
                 NavigationLink {
@@ -399,13 +439,19 @@ struct SettingsView: View {
         }
     }
 
+    @MainActor
     private func refreshDiskUsage() async {
         let (thumbs, previews) = await Task.detached(priority: .utility) {
             (DiskImageCache.shared.diskUsageBytes(), PreviewFileCache.shared.diskUsageBytes())
         }.value
+        let cryptBytes = await CiphertextBlockStore.shared.ephemeralDiskUsageBytes()
+        let indexStats = await EncryptedVaultIndex.shared.stats()
         cacheSizeBytes = thumbs
         previewCacheSizeBytes = previews
         offlineSizeBytes = offlineManager.totalDiskBytes()
+        cryptBlockCacheBytes = cryptBytes
+        vaultIndexStats = indexStats
+        guardrailMonitor.refreshNow()
     }
 
     private func probeAllServers() async {

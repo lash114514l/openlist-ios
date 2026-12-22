@@ -28,4 +28,8 @@ enum AppStorageKeys {
     static let allowsCellularOfflineDownload = "openlist.allowsCellularOfflineDownload"
     static let notifyDownloadComplete = "openlist.notifyDownloadComplete"
     static let appLockEnabled = "openlist.appLockEnabled"
+    static let redactEncryptedNowPlaying = "openlist.redactEncryptedNowPlaying"
+    static let protectSwitcherSnapshotInCrypt = "openlist.protectSwitcherSnapshotInCrypt"
+    static let ciphertextCacheCapMB = "openlist.ciphertextCacheCapMB"
+    static let enableEncryptedVaultIndex = "openlist.enableEncryptedVaultIndex"
 }

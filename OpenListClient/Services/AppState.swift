@@ -274,6 +274,12 @@ final class AppState: ObservableObject {
         cryptProfiles.removeAll { $0.serverID == config.id }
         if !removedProfiles.isEmpty {
             RcloneCryptEngine.clearCache()
+            let removedIDs = removedProfiles.map(\.id)
+            Task(priority: .utility) {
+                for pid in removedIDs {
+                    await EncryptedVaultIndex.shared.clearProfile(profileID: pid)
+                }
+            }
         }
         persistCryptProfiles()
 
@@ -519,7 +525,10 @@ final class AppState: ObservableObject {
         cryptSaltCache.removeValue(forKey: profile.id)
         RcloneCryptEngine.clearCache()
         persistCryptProfiles()
-        Task { await DirectLinkCache.shared.clearAll() }
+        Task {
+            await DirectLinkCache.shared.clearAll()
+            await EncryptedVaultIndex.shared.clearProfile(profileID: profile.id)
+        }
     }
 
     func cryptPassword(for profileID: UUID) -> String {

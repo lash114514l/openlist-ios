@@ -8,11 +8,17 @@ private struct CryptEditorTarget: Identifiable {
 
 struct CryptSettingsView: View {
     @EnvironmentObject private var appState: AppState
+    @AppStorage(AppStorageKeys.enableEncryptedVaultIndex) private var enableEncryptedVaultIndex: Bool = true
+    @AppStorage(AppStorageKeys.ciphertextCacheCapMB) private var ciphertextCacheCapMB: Int = 512
 
     @State private var editorTarget: CryptEditorTarget?
     @State private var isImporting: Bool = false
     @State private var testingProfileID: UUID?
     @State private var alertMessage: String?
+    @State private var ephemeralCacheBytes: Int64 = 0
+    @State private var pinnedCacheBytes: Int64 = 0
+    @State private var indexEntryCount: Int = 0
+    @State private var indexDiskBytes: Int64 = 0
 
     var body: some View {
         ZStack {
@@ -64,6 +70,67 @@ struct CryptSettingsView: View {
                     }
                 } header: {
                     Text("配置管理")
+                }
+
+                Section {
+                    Toggle("启用本机加密文件名索引（支持离线毫秒搜索）", isOn: $enableEncryptedVaultIndex)
+
+                    Picker("密文块缓存上限", selection: $ciphertextCacheCapMB) {
+                        Text("256 MB").tag(256)
+                        Text("512 MB").tag(512)
+                        Text("1 GB").tag(1024)
+                    }
+                    .onChange(of: ciphertextCacheCapMB) { _, _ in
+                        Task {
+                            await CiphertextBlockStore.shared.pruneIfNeeded()
+                            await refreshDataPlaneStats()
+                        }
+                    }
+
+                    HStack {
+                        Text("密文块临时缓存")
+                        Spacer()
+                        Text(Formatters.byteCount(ephemeralCacheBytes))
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack {
+                        Text("已固定离线密文块")
+                        Spacer()
+                        Text(Formatters.byteCount(pinnedCacheBytes))
+                            .foregroundColor(.secondary)
+                    }
+
+                    HStack {
+                        Text("已索引加密条目")
+                        Spacer()
+                        Text("\(indexEntryCount) 项（\(Formatters.byteCount(indexDiskBytes))）")
+                            .foregroundColor(.secondary)
+                    }
+
+                    Button("清除密文块临时缓存", role: .destructive) {
+                        Task {
+                            await CiphertextBlockStore.shared.clearEphemeralCache()
+                            await refreshDataPlaneStats()
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            alertMessage = "已清除密文块临时缓存。"
+                        }
+                    }
+                    .disabled(ephemeralCacheBytes == 0)
+
+                    Button("清空本地加密索引", role: .destructive) {
+                        Task {
+                            await EncryptedVaultIndex.shared.clearAll()
+                            await refreshDataPlaneStats()
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            alertMessage = "已清空本机加密文件名索引。"
+                        }
+                    }
+                    .disabled(indexEntryCount == 0 && indexDiskBytes == 0)
+                } header: {
+                    Text("统一密文数据面")
+                } footer: {
+                    Text("浏览和播放加密盘时，已校验的 64 KiB 密文块会持久化在本地（防 iCloud 备份）；若再点击离线下载将直接复用已缓存块。文件名索引经本机 AES-GCM 加密落盘，不会向服务端泄露明文。")
                 }
 
                 Section {
@@ -143,6 +210,9 @@ struct CryptSettingsView: View {
         }
         .navigationTitle("加密直连解密")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await refreshDataPlaneStats()
+        }
         .sheet(item: $editorTarget) { target in
             CryptProfileEditorSheet(server: target.server, editing: target.editing)
         }
@@ -154,6 +224,15 @@ struct CryptSettingsView: View {
         } message: {
             Text(alertMessage ?? "")
         }
+    }
+
+    @MainActor
+    private func refreshDataPlaneStats() async {
+        ephemeralCacheBytes = await CiphertextBlockStore.shared.ephemeralDiskUsageBytes()
+        pinnedCacheBytes = await CiphertextBlockStore.shared.pinnedDiskUsageBytes()
+        let stats = await EncryptedVaultIndex.shared.stats()
+        indexEntryCount = stats.entryCount
+        indexDiskBytes = stats.diskBytes
     }
 
     private func isRedactedSecret(_ value: String) -> Bool {

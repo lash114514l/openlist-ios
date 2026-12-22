@@ -271,6 +271,16 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         try? fileManager.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: encTempDirectory, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: resumeDirectory, withIntermediateDirectories: true)
+        for dirURL in [baseDirectory, encTempDirectory, resumeDirectory] {
+            var dir = dirURL
+            var rv = URLResourceValues()
+            rv.isExcludedFromBackup = true
+            try? dir.setResourceValues(rv)
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: dir.path
+            )
+        }
 
         let cfg = URLSessionConfiguration.background(withIdentifier: Self.backgroundSessionIdentifier)
         cfg.isDiscretionary = false
@@ -443,19 +453,121 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         let isVideo = object.isVideo
         let isImage = object.isImage
 
+        let encTempDir = self.encTempDirectory
+
         // Protect the tiny /api/fs/link handoff if the user locks immediately after tapping Download.
         let bgGuard = BackgroundTaskGuard()
         bgGuard.start(name: "OpenListCryptEnqueue")
         let task = Task { [weak self] in
             defer { bgGuard.end() }
             do {
+                guard let baseURL = cryptContext.server.baseURL else {
+                    throw OpenListAPIError.invalidServerURL
+                }
+                let profile = cryptContext.profile
+                let password = cryptContext.password
+                let salt = cryptContext.salt
+                guard let engine = await Task.detached(priority: .userInitiated, operation: {
+                    RcloneCryptEngine.engine(for: profile, password: password, salt: salt)
+                }).value else {
+                    throw NSError(domain: "CryptOffline", code: 1, userInfo: [NSLocalizedDescriptionKey: "密钥派生失败"])
+                }
+                guard let encPath = engine.resolveEncryptedRemotePath(forPath: normalized) else {
+                    throw NSError(domain: "CryptOffline", code: 2, userInfo: [NSLocalizedDescriptionKey: "加密路径映射失败"])
+                }
+                guard !Task.isCancelled else { return }
+
+                // Instant Stream-to-Offline Ciphertext Promotion: reuse complete cached ciphertext with zero network bytes.
+                let fileKey = CiphertextBlockStore.fileKey(serverBase: baseURL, remoteEncryptedPath: encPath)
+                if let cachedMeta = await CiphertextBlockStore.shared.loadMeta(for: fileKey) {
+                    if cachedMeta.isComplete {
+                        let pinned = await CiphertextBlockStore.shared.promoteToPinned(fileKey: fileKey)
+                        let ctURL = await CiphertextBlockStore.shared.completeCiphertextFileURL(for: fileKey)
+                        if let ctURL {
+                            let jobID = UUID().uuidString
+                            let encName = "\(jobID).enc"
+                            let encDest = encTempDir.appendingPathComponent(encName)
+                            let copyError = await Task.detached(priority: .utility) { () -> Error? in
+                                let fm = FileManager.default
+                                do {
+                                    try? fm.removeItem(at: encDest)
+                                    try fm.copyItem(at: ctURL, to: encDest)
+                                    return nil
+                                } catch {
+                                    try? fm.removeItem(at: encDest)
+                                    return error
+                                }
+                            }.value
+                            if pinned {
+                                await CiphertextBlockStore.shared.unpin(fileKey: fileKey)
+                            }
+                            if copyError == nil {
+                                if Task.isCancelled {
+                                    Task.detached(priority: .utility) {
+                                        try? FileManager.default.removeItem(at: encDest)
+                                    }
+                                    return
+                                }
+                                let promoted = await MainActor.run { [weak self] () -> Bool in
+                                    guard let self else { return false }
+                                    self.cryptLinkTasks.removeValue(forKey: key)
+                                    guard self.activeDownloads.contains(where: { $0.id == key }) else {
+                                        return false
+                                    }
+                                    let decryptMeta = PendingDecryptMeta(
+                                        jobID: jobID,
+                                        id: key,
+                                        serverID: serverID,
+                                        serverName: serverName,
+                                        path: normalized,
+                                        name: objName,
+                                        fileExtension: ext,
+                                        isVideo: isVideo,
+                                        isImage: isImage,
+                                        encryptedFileName: encName,
+                                        cryptProfileID: profile.id
+                                    )
+                                    self.pendingDecrypts[jobID] = decryptMeta
+                                    self.savePendingDecrypts()
+                                    AppLogger.shared.info(
+                                        "Offline",
+                                        "Instant stream-to-offline promotion hit name=\(objName) blocks=\(cachedMeta.presentBlockCount)/\(cachedMeta.totalBlocks)"
+                                    )
+                                    self.startDecrypt(meta: decryptMeta)
+                                    return true
+                                }
+                                if !promoted {
+                                    Task.detached(priority: .utility) {
+                                        try? FileManager.default.removeItem(at: encDest)
+                                    }
+                                }
+                                return
+                            } else if let copyError {
+                                AppLogger.shared.warn(
+                                    "Offline",
+                                    "Stream-to-offline ciphertext copy failed name=\(objName): \(copyError.localizedDescription); falling back to BG download"
+                                )
+                            }
+                        } else if pinned {
+                            await CiphertextBlockStore.shared.unpin(fileKey: fileKey)
+                        }
+                    } else if cachedMeta.presentBlockCount > 0 {
+                        AppLogger.shared.info(
+                            "Offline",
+                            "Partial ciphertext cache hit name=\(objName) blocks=\(cachedMeta.presentBlockCount)/\(cachedMeta.totalBlocks); proceeding with BG download"
+                        )
+                    }
+                }
+
+                guard !Task.isCancelled else { return }
                 let request = try await Self.buildCryptDirectRequest(
                     server: cryptContext.server,
                     adminToken: cryptContext.adminToken,
                     virtualPath: normalized,
-                    profile: cryptContext.profile,
-                    password: cryptContext.password,
-                    salt: cryptContext.salt
+                    profile: profile,
+                    password: password,
+                    salt: salt,
+                    precomputedEncPath: encPath
                 )
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
@@ -474,7 +586,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                         isVideo: isVideo,
                         isImage: isImage,
                         expectedSize: objSize,
-                        cryptProfileID: cryptContext.profile.id,
+                        cryptProfileID: profile.id,
                         cryptRetriedAuth: false,
                         resumeAttempt: 0
                     )
@@ -993,23 +1105,35 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         virtualPath: String,
         profile: CryptProfile,
         password: String,
-        salt: String
+        salt: String,
+        precomputedEncPath: String? = nil
     ) async throws -> URLRequest {
         guard let baseURL = server.baseURL else { throw OpenListAPIError.invalidServerURL }
-        guard let engine = await Task.detached(priority: .userInitiated, operation: {
-            RcloneCryptEngine.engine(for: profile, password: password, salt: salt)
-        }).value else {
-            throw NSError(domain: "CryptOffline", code: 1, userInfo: [NSLocalizedDescriptionKey: "密钥派生失败"])
-        }
-        guard let encPath = engine.resolveEncryptedRemotePath(forPath: virtualPath) else {
-            throw NSError(domain: "CryptOffline", code: 2, userInfo: [NSLocalizedDescriptionKey: "加密路径映射失败"])
+        let encPath: String
+        if let precomputedEncPath {
+            encPath = precomputedEncPath
+        } else {
+            guard let engine = await Task.detached(priority: .userInitiated, operation: {
+                RcloneCryptEngine.engine(for: profile, password: password, salt: salt)
+            }).value else {
+                throw NSError(domain: "CryptOffline", code: 1, userInfo: [NSLocalizedDescriptionKey: "密钥派生失败"])
+            }
+            guard let resolved = engine.resolveEncryptedRemotePath(forPath: virtualPath) else {
+                throw NSError(domain: "CryptOffline", code: 2, userInfo: [NSLocalizedDescriptionKey: "加密路径映射失败"])
+            }
+            encPath = resolved
         }
         let api = OpenListAPI(baseURL: baseURL, token: adminToken)
         let link = try await api.fetchDirectLink(path: encPath)
         guard let directURL = URL(string: link.url), !link.url.isEmpty else {
             throw NSError(domain: "CryptOffline", code: 3, userInfo: [NSLocalizedDescriptionKey: "直链为空"])
         }
+        let scheme = directURL.scheme?.lowercased()
+        guard scheme == "http" || scheme == "https" else {
+            throw NSError(domain: "CryptOffline", code: 4, userInfo: [NSLocalizedDescriptionKey: "不支持的直链协议：\(directURL.scheme ?? "unknown")"])
+        }
         var request = URLRequest(url: directURL)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 60
         request.allowsCellularAccess = Self.allowsCellularDownload
         for (k, v) in link.flatHeaders {
@@ -1428,6 +1552,20 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         }
     }
 
+    nonisolated private static func isLikelyExpiredDirectLink(response: URLResponse?) -> Bool {
+        guard let http = response as? HTTPURLResponse else { return false }
+        if http.statusCode == 400 || http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 404 {
+            return true
+        }
+        if http.statusCode == 200 {
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? http.mimeType ?? "").lowercased()
+            if contentType.contains("text/html") || contentType.contains("application/json") {
+                return true
+            }
+        }
+        return false
+    }
+
     nonisolated func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
@@ -1439,6 +1577,8 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
 
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let status = http.statusCode
+            let likelyExpired = Self.isLikelyExpiredDirectLink(response: http)
+            try? FileManager.default.removeItem(at: location)
             enterBackgroundWork()
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1446,7 +1586,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 guard let meta = self.pendingDownloads.removeValue(forKey: jobID) else { return }
                 self.savePendingDownloads()
                 self.taskObjects.removeValue(forKey: meta.id)
-                if (status == 401 || status == 403), meta.cryptProfileID != nil, !meta.cryptRetriedAuth {
+                if likelyExpired, meta.cryptProfileID != nil, !meta.cryptRetriedAuth {
                     AppLogger.shared.warn("Offline", "Crypt BG HTTP \(status); refreshing link for \(meta.name)")
                     self.retryCryptWithFreshLink(meta: meta)
                     return
@@ -1457,6 +1597,11 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             }
             return
         }
+
+        let responseLooksExpired = Self.isLikelyExpiredDirectLink(response: downloadTask.response)
+        let responseContentType = (downloadTask.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")
+            ?? downloadTask.response?.mimeType
+            ?? ""
 
         let tmpCopy = FileManager.default.temporaryDirectory.appendingPathComponent("ol_dl_\(UUID().uuidString)")
         do {
@@ -1508,6 +1653,28 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             self.taskObjects.removeValue(forKey: meta.id)
             if let pendingAuto = self.autoResumeTasks.removeValue(forKey: meta.id) {
                 pendingAuto.task.cancel()
+            }
+
+            // Guard against cloud drivers returning HTTP 200 with an HTML/JSON error page on expired signed URLs.
+            let extLower = meta.fileExtension.lowercased()
+            let expectsHTMLOrJSON = (extLower == "html" || extLower == "htm" || extLower == "json")
+            if responseLooksExpired, !expectsHTMLOrJSON, meta.cryptProfileID != nil {
+                self.ioQueue.async { try? FileManager.default.removeItem(at: tmpCopy) }
+                if !meta.cryptRetriedAuth {
+                    AppLogger.shared.warn(
+                        "Offline",
+                        "Crypt BG HTTP 200 unexpected Content-Type (\(responseContentType)); refreshing link for \(meta.name)"
+                    )
+                    self.retryCryptWithFreshLink(meta: meta)
+                    return
+                }
+                self.activeDownloads.removeAll { $0.id == meta.id }
+                self.lastErrorMessage = "「\(meta.name)」直链返回异常内容（\(responseContentType)），请重新点击下载。"
+                AppLogger.shared.error(
+                    "Offline",
+                    "Crypt BG HTTP 200 unexpected Content-Type after retry (\(responseContentType)) name=\(meta.name)"
+                )
+                return
             }
 
             // If this was a direct Crypt encrypted download, move to .enc_tmp off MainActor and decrypt locally!

@@ -500,9 +500,23 @@ struct BrowserView: View {
                     await loadDirectory(forceRefresh: false)
                 }
             }
+            .onAppear {
+                if appState.cryptContext(for: server, path: normalizedPath) != nil {
+                    AppLockManager.shared.isViewingEncryptedContent = true
+                }
+            }
+            .onChange(of: path) { _, _ in
+                AppLockManager.shared.isViewingEncryptedContent = (appState.cryptContext(for: server, path: normalizedPath) != nil)
+            }
+            .onChange(of: server.id) { _, _ in
+                AppLockManager.shared.isViewingEncryptedContent = (appState.cryptContext(for: server, path: normalizedPath) != nil)
+            }
             .onDisappear {
                 pendingAudioTask?.cancel()
                 pendingAudioTask = nil
+                if appState.cryptContext(for: server, path: normalizedPath) != nil {
+                    AppLockManager.shared.isViewingEncryptedContent = false
+                }
             }
             .onChange(of: searchText) { _, _ in recomputeFilteredItems() }
             .onChange(of: filter) { _, _ in recomputeFilteredItems() }
@@ -513,6 +527,7 @@ struct BrowserView: View {
                 let oldForServer = oldProfiles.filter { $0.serverID == server.id }
                 let newForServer = newProfiles.filter { $0.serverID == server.id }
                 guard oldForServer != newForServer else { return }
+                AppLockManager.shared.isViewingEncryptedContent = (appState.cryptContext(for: server, path: normalizedPath) != nil)
                 Task {
                     await loadDirectory(forceRefresh: false)
                 }
@@ -1439,6 +1454,26 @@ struct BrowserView: View {
         return result.0
     }
 
+    private func indexLoadedDirectoryIfEncrypted(_ decryptedObjects: [OpenListObject]) {
+        guard EncryptedVaultIndex.isIndexingEnabled() else { return }
+        let dirPath = normalizedPath
+        guard let ctx = appState.cryptContext(for: server, path: dirPath) else { return }
+        let serverID = server.id
+        let profile = ctx.profile
+        let password = ctx.password
+        let salt = ctx.salt
+        Task(priority: .utility) {
+            await EncryptedVaultIndex.shared.indexDirectory(
+                serverID: serverID,
+                profile: profile,
+                password: password,
+                salt: salt,
+                directoryPath: dirPath,
+                objects: decryptedObjects
+            )
+        }
+    }
+
     private func loadDirectory(forceRefresh: Bool) async {
         guard let api = appState.api(for: server) else {
             errorMessage = "服务器地址无效。"
@@ -1468,6 +1503,7 @@ struct BrowserView: View {
             canWrite = response.write
             provider = response.provider
             errorMessage = nil
+            indexLoadedDirectoryIfEncrypted(items)
         } catch OpenListAPIError.passwordRequired {
             guard gen == loadGeneration else { return }
             showPasswordSheet = true
@@ -1497,6 +1533,7 @@ struct BrowserView: View {
                         canWrite = resp.write
                         provider = resp.provider
                         errorMessage = nil
+                        indexLoadedDirectoryIfEncrypted(items)
                         return
                     }
                 }
@@ -1535,6 +1572,7 @@ struct BrowserView: View {
             errorMessage = nil
             hasLoadedOnce = true
             showPasswordSheet = false
+            indexLoadedDirectoryIfEncrypted(items)
         } catch OpenListAPIError.passwordRequired(let missingPath) {
             appState.setFolderPassword(previousPassword, serverID: server.id, path: path)
             throw OpenListAPIError.passwordRequired(missingPath)

@@ -42,6 +42,11 @@ struct OpenListClientApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         OfflineManager.shared.resumePendingDecrypts()
+                        ResourceGuardrailMonitor.shared.refreshNow()
+                    } else if phase == .background {
+                        Task(priority: .utility) {
+                            await CiphertextBlockStore.shared.pruneIfNeeded()
+                        }
                     }
                 }
         }

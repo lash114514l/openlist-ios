@@ -19,7 +19,23 @@ final class DiskImageCache {
         memory.totalCostLimit = 96 * 1024 * 1024
         let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
         cacheDirectory = caches.appendingPathComponent("OpenListThumbCache", isDirectory: true)
-        try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        configureCacheDirectory()
+    }
+
+    private func configureCacheDirectory() {
+        try? fileManager.createDirectory(
+            at: cacheDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
+        try? fileManager.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: cacheDirectory.path
+        )
+        var cacheDir = cacheDirectory
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? cacheDir.setResourceValues(rv)
     }
 
     func keyHash(_ key: String) -> String {
@@ -45,9 +61,19 @@ final class DiskImageCache {
             return cached
         }
         let hashed = keyHash(key)
-        let url = cacheDirectory.appendingPathComponent("\(hashed).jpg")
-        guard let data = try? Data(contentsOf: url),
-              let image = Self.eagerDecodedImage(from: data) else {
+        let candidateURLs = [
+            cacheDirectory.appendingPathComponent("\(hashed).heic"),
+            cacheDirectory.appendingPathComponent("\(hashed).jpg")
+        ]
+        var decoded: (url: URL, image: UIImage)?
+        for candidate in candidateURLs {
+            if let data = try? Data(contentsOf: candidate),
+               let image = Self.eagerDecodedImage(from: data) {
+                decoded = (candidate, image)
+                break
+            }
+        }
+        guard let (url, image) = decoded else {
             return nil
         }
         let cost = Self.memoryCost(for: image)
@@ -70,9 +96,20 @@ final class DiskImageCache {
         ioQueue.async { [weak self] in
             guard let self else { return }
             let hashed = self.keyHash(key)
-            let url = self.cacheDirectory.appendingPathComponent("\(hashed).jpg")
-            if let jpeg = image.jpegData(compressionQuality: 0.82) {
-                try? jpeg.write(to: url, options: .atomic)
+            let heicURL = self.cacheDirectory.appendingPathComponent("\(hashed).heic")
+            let jpgURL = self.cacheDirectory.appendingPathComponent("\(hashed).jpg")
+            let writeOptions = Data.WritingOptions([.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            if let encoded = HeaderFirstThumbnailPeeker.encodeCompactThumbnail(image, quality: 0.78) {
+                if encoded.isHEIC {
+                    try? encoded.data.write(to: heicURL, options: writeOptions)
+                    try? self.fileManager.removeItem(at: jpgURL)
+                } else {
+                    try? encoded.data.write(to: jpgURL, options: writeOptions)
+                    try? self.fileManager.removeItem(at: heicURL)
+                }
+            } else if let jpeg = image.jpegData(compressionQuality: 0.78) {
+                try? jpeg.write(to: jpgURL, options: writeOptions)
+                try? self.fileManager.removeItem(at: heicURL)
             }
             self.trimIfNeededThrottled()
         }
@@ -87,8 +124,11 @@ final class DiskImageCache {
         memory.removeObject(forKey: key as NSString)
         ioQueue.async { [weak self] in
             guard let self else { return }
-            let url = self.cacheDirectory.appendingPathComponent("\(self.keyHash(key)).jpg")
-            try? self.fileManager.removeItem(at: url)
+            let hashed = self.keyHash(key)
+            let heicURL = self.cacheDirectory.appendingPathComponent("\(hashed).heic")
+            let jpgURL = self.cacheDirectory.appendingPathComponent("\(hashed).jpg")
+            try? self.fileManager.removeItem(at: heicURL)
+            try? self.fileManager.removeItem(at: jpgURL)
         }
     }
 
@@ -117,11 +157,11 @@ final class DiskImageCache {
         ioQueue.async { [weak self] in
             guard let self else { return }
             try? self.fileManager.removeItem(at: self.cacheDirectory)
-            try? self.fileManager.createDirectory(at: self.cacheDirectory, withIntermediateDirectories: true)
-            self.trimLock.lock()
-            self.writesSinceLastTrim = 0
-            self.lastTrimDate = Date()
-            self.trimLock.unlock()
+            self.configureCacheDirectory()
+            self.trimLock.withLock {
+                self.writesSinceLastTrim = 0
+                self.lastTrimDate = Date()
+            }
         }
     }
 
@@ -142,14 +182,15 @@ final class DiskImageCache {
 
     private func trimIfNeededThrottled() {
         let now = Date()
-        trimLock.lock()
-        writesSinceLastTrim += 1
-        let shouldTrim = writesSinceLastTrim >= 20 || now.timeIntervalSince(lastTrimDate) >= 30
-        if shouldTrim {
-            writesSinceLastTrim = 0
-            lastTrimDate = now
+        let shouldTrim: Bool = trimLock.withLock {
+            writesSinceLastTrim += 1
+            let trigger = writesSinceLastTrim >= 20 || now.timeIntervalSince(lastTrimDate) >= 30
+            if trigger {
+                writesSinceLastTrim = 0
+                lastTrimDate = now
+            }
+            return trigger
         }
-        trimLock.unlock()
         if shouldTrim {
             trimIfNeeded()
         }
