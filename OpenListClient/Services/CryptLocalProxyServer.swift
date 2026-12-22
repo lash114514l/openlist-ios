@@ -771,7 +771,6 @@ actor CryptFileSession {
         var authRetried = false
         var transientAttempt = 0
         var ctData = Data()
-        var succeeded = false
         let expectedBytes = Int(encEndExcl - encStart)
         while true {
             try Task.checkCancellation()
@@ -822,7 +821,6 @@ actor CryptFileSession {
                     )
                 }
                 ctData = data
-                succeeded = true
                 break
             } catch {
                 if error is CancellationError || Task.isCancelled { throw error }
@@ -834,9 +832,6 @@ actor CryptFileSession {
                 }
                 throw error
             }
-        }
-        guard succeeded else {
-            throw OpenListAPIError.httpStatus(-1, "直连拉取密文块重试耗尽")
         }
 
         var decryptedBlocks: [UInt64: Data] = [:]
