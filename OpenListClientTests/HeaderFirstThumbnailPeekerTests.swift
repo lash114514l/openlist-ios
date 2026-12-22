@@ -154,4 +154,28 @@ final class HeaderFirstThumbnailPeekerTests: XCTestCase {
             _ = HeaderFirstThumbnailPeeker.extractAudioCoverArt(headBytes: bytes, fileExtension: "m4a", maxPixelSize: 320)
         }
     }
+
+    func testTruncatedPNGAndBaselineJPEGReturnNil() throws {
+        let fullPNG = try Self.makeSyntheticImageData(width: 600, height: 400, type: .png)
+        let truncatedPNG = Data(fullPNG.prefix(fullPNG.count / 2))
+        XCTAssertNil(
+            HeaderFirstThumbnailPeeker.extractQuickImageThumbnail(
+                headBytes: truncatedPNG,
+                fileExtension: "png",
+                maxPixelSize: 320
+            ),
+            "Truncated PNG without IEND must not be partially decoded"
+        )
+
+        let fullJPEG = try Self.makeSyntheticImageData(width: 600, height: 400, type: .jpeg)
+        let truncatedJPEG = Data(fullJPEG.prefix(fullJPEG.count / 2))
+        XCTAssertNil(
+            HeaderFirstThumbnailPeeker.extractQuickImageThumbnail(
+                headBytes: truncatedJPEG,
+                fileExtension: "jpg",
+                maxPixelSize: 320
+            ),
+            "Truncated baseline JPEG without EOI or EXIF thumbnail must return nil"
+        )
+    }
 }

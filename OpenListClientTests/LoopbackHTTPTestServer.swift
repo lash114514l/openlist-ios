@@ -1,8 +1,9 @@
+import Darwin
 import Foundation
-import Network
 
-/// Minimal localhost-only HTTP/1.1 test server built on `Network.framework` (`127.0.0.1:<ephemeral>`).
-/// Exercises real Apple `CFNetwork` / `URLSession` task state machines instead of `URLProtocol` mocks.
+/// Minimal localhost-only HTTP/1.1 test server built on POSIX BSD sockets (`127.0.0.1:<ephemeral>`).
+/// Avoids iOS Simulator `NWListener` Local Network privacy restrictions in hostless `xctest` bundles
+/// while exercising real Apple `CFNetwork` / `URLSession` task delegate state machines.
 final class LoopbackHTTPTestServer: @unchecked Sendable {
     struct Request {
         let method: String
@@ -52,11 +53,10 @@ final class LoopbackHTTPTestServer: @unchecked Sendable {
 
     typealias Handler = @Sendable (Request) -> Response
 
-    private let queue = DispatchQueue(label: "com.openlistclient.tests.loopback", qos: .userInitiated)
     private let lock = NSLock()
     private let handler: Handler
-    private var listener: NWListener?
-    private var activeConnections: [UUID: NWConnection] = [:]
+    private var listenFD: Int32 = -1
+    private var stopped = false
     private(set) var port: UInt16 = 0
 
     init(handler: @escaping Handler) {
@@ -77,119 +77,179 @@ final class LoopbackHTTPTestServer: @unchecked Sendable {
     }
 
     func start() async throws {
-        let params = NWParameters.tcp
-        params.acceptLocalOnly = true
-        let nwListener = try NWListener(using: params, on: .any)
-        setListener(nwListener)
-
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            let resumedLock = NSLock()
-            var didResume = false
-            func finish(_ result: Result<UInt16, Error>) {
-                let shouldResume = resumedLock.withLock { () -> Bool in
-                    guard !didResume else { return false }
-                    didResume = true
-                    return true
-                }
-                if shouldResume {
-                    continuation.resume(with: result)
-                }
-            }
-
-            nwListener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if let assigned = nwListener.port?.rawValue, assigned > 0 {
-                        finish(.success(assigned))
-                    } else {
-                        finish(.failure(URLError(.cannotOpenFile)))
-                    }
-                case .failed(let err):
-                    finish(.failure(err))
-                case .cancelled:
-                    finish(.failure(CancellationError()))
-                default:
-                    break
-                }
-            }
-
-            nwListener.newConnectionHandler = { [weak self] conn in
-                self?.handleNewConnection(conn)
-            }
-            nwListener.start(queue: queue)
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        port = boundPort
+
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(0)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRC = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &boundLen)
+            }
+        }
+        guard nameRC == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        guard Darwin.listen(fd, 64) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        let assignedPort = UInt16(bigEndian: boundAddr.sin_port)
+        lock.withLock {
+            self.listenFD = fd
+            self.stopped = false
+        }
+        self.port = assignedPort
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.acceptLoop(listenFD: fd)
+        }
     }
 
     func stop() {
-        let (listenerToCancel, connsToCancel) = lock.withLock { () -> (NWListener?, [NWConnection]) in
-            let l = listener
-            listener = nil
-            let c = Array(activeConnections.values)
-            activeConnections.removeAll()
-            return (l, c)
+        let fdToClose = lock.withLock { () -> Int32 in
+            stopped = true
+            let fd = listenFD
+            listenFD = -1
+            return fd
         }
-        listenerToCancel?.cancel()
-        for conn in connsToCancel {
-            conn.cancel()
-        }
-    }
-
-    private func setListener(_ newListener: NWListener) {
-        lock.withLock {
-            listener = newListener
+        if fdToClose >= 0 {
+            Darwin.shutdown(fdToClose, SHUT_RDWR)
+            Darwin.close(fdToClose)
         }
     }
 
-    private func handleNewConnection(_ conn: NWConnection) {
-        let id = UUID()
-        lock.withLock {
-            activeConnections[id] = conn
+    private func isStopped() -> Bool {
+        lock.withLock { stopped }
+    }
+
+    private func acceptLoop(listenFD: Int32) {
+        while !isStopped() {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.accept(listenFD, saPtr, &clientLen)
+                }
+            }
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+
+            var yes: Int32 = 1
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var tv = timeval(tv_sec: 10, tv_usec: 0)
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleClient(fd: clientFD)
+            }
         }
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled:
-                self?.removeConnection(id)
-            default:
+    }
+
+    private func handleClient(fd: Int32) {
+        defer {
+            Darwin.shutdown(fd, SHUT_WR)
+            Darwin.close(fd)
+        }
+
+        var buffer = Data()
+        var scratch = [UInt8](repeating: 0, count: 4096)
+        let delimiter = Data("\r\n\r\n".utf8)
+        while buffer.count < 65536 {
+            let n = Darwin.recv(fd, &scratch, scratch.count, 0)
+            if n <= 0 {
+                return
+            }
+            buffer.append(contentsOf: scratch[0..<n])
+            if buffer.range(of: delimiter) != nil {
                 break
             }
         }
-        conn.start(queue: queue)
-        receiveRequest(on: conn, id: id, accumulated: Data())
-    }
 
-    private func removeConnection(_ id: UUID) {
-        lock.withLock {
-            _ = activeConnections.removeValue(forKey: id)
+        guard let range = buffer.range(of: delimiter) else { return }
+        let req = Self.parseRequest(Data(buffer[..<range.lowerBound]))
+        let response = handler(req)
+
+        if response.delayBeforeHeadersSeconds > 0 {
+            sleepInterruptible(response.delayBeforeHeadersSeconds)
+            if isStopped() { return }
+        }
+
+        var headerLines = ["HTTP/1.1 \(response.statusCode) \(response.statusText)"]
+        var hasConnection = false
+        for (k, v) in response.headers {
+            if k.lowercased() == "connection" { hasConnection = true }
+            headerLines.append("\(k): \(v)")
+        }
+        if !hasConnection {
+            headerLines.append("Connection: close")
+        }
+        headerLines.append("")
+        headerLines.append("")
+        let headData = Data(headerLines.joined(separator: "\r\n").utf8)
+        guard writeAll(headData, to: fd) else { return }
+
+        for (idx, chunk) in response.bodyChunks.enumerated() {
+            if isStopped() { return }
+            if idx > 0 && response.delayBetweenChunksSeconds > 0 {
+                sleepInterruptible(response.delayBetweenChunksSeconds)
+                if isStopped() { return }
+            }
+            guard writeAll(chunk, to: fd) else { return }
         }
     }
 
-    private func receiveRequest(on conn: NWConnection, id: UUID, accumulated: Data) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
-            if error != nil {
-                conn.cancel()
-                self.removeConnection(id)
-                return
+    private func sleepInterruptible(_ seconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !isStopped() && Date() < deadline {
+            Thread.sleep(forTimeInterval: min(0.05, max(0.005, deadline.timeIntervalSinceNow)))
+        }
+    }
+
+    private func writeAll(_ data: Data, to fd: Int32) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    return false
+                }
+                sent += n
             }
-            var buffer = accumulated
-            if let data, !data.isEmpty {
-                buffer.append(data)
-            }
-            let delimiter = Data("\r\n\r\n".utf8)
-            if let range = buffer.range(of: delimiter) {
-                let headerData = buffer[..<range.lowerBound]
-                let req = Self.parseRequest(headerData)
-                let response = self.handler(req)
-                self.sendResponse(response, on: conn, id: id)
-                return
-            }
-            if isComplete || buffer.count > 65536 {
-                conn.cancel()
-                self.removeConnection(id)
-                return
-            }
-            self.receiveRequest(on: conn, id: id, accumulated: buffer)
+            return true
         }
     }
 
@@ -208,80 +268,5 @@ final class LoopbackHTTPTestServer: @unchecked Sendable {
             }
         }
         return Request(method: method, path: path, headers: headers)
-    }
-
-    private func sendResponse(_ response: Response, on conn: NWConnection, id: UUID) {
-        let emit: () -> Void = { [weak self] in
-            guard let self else { return }
-            var headerLines = ["HTTP/1.1 \(response.statusCode) \(response.statusText)"]
-            var hasConnection = false
-            for (k, v) in response.headers {
-                if k.lowercased() == "connection" { hasConnection = true }
-                headerLines.append("\(k): \(v)")
-            }
-            if !hasConnection {
-                headerLines.append("Connection: close")
-            }
-            headerLines.append("")
-            headerLines.append("")
-            let headData = Data(headerLines.joined(separator: "\r\n").utf8)
-
-            conn.send(content: headData, completion: .contentProcessed { [weak self] err in
-                guard let self else { return }
-                if err != nil {
-                    conn.cancel()
-                    self.removeConnection(id)
-                    return
-                }
-                self.sendChunks(
-                    response.bodyChunks,
-                    index: 0,
-                    delay: response.delayBetweenChunksSeconds,
-                    on: conn,
-                    id: id
-                )
-            })
-        }
-
-        if response.delayBeforeHeadersSeconds > 0 {
-            queue.asyncAfter(deadline: .now() + response.delayBeforeHeadersSeconds, execute: emit)
-        } else {
-            emit()
-        }
-    }
-
-    private func sendChunks(
-        _ chunks: [Data],
-        index: Int,
-        delay: TimeInterval,
-        on conn: NWConnection,
-        id: UUID
-    ) {
-        guard index < chunks.count else {
-            conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
-                conn.cancel()
-                self?.removeConnection(id)
-            })
-            return
-        }
-
-        let sendOne: () -> Void = { [weak self] in
-            guard let self else { return }
-            conn.send(content: chunks[index], completion: .contentProcessed { [weak self] err in
-                guard let self else { return }
-                if err != nil {
-                    conn.cancel()
-                    self.removeConnection(id)
-                    return
-                }
-                self.sendChunks(chunks, index: index + 1, delay: delay, on: conn, id: id)
-            })
-        }
-
-        if delay > 0 && index > 0 {
-            queue.asyncAfter(deadline: .now() + delay, execute: sendOne)
-        } else {
-            sendOne()
-        }
     }
 }

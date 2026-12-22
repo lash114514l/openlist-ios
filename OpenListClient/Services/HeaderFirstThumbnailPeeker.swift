@@ -225,44 +225,42 @@ enum HeaderFirstThumbnailPeeker {
             return embedded
         }
 
-        // Strategy B2 & B3: Incremental ImageIO decode for complete images or progressive JPEGs with >= 1 completed scan.
+        // Strategy B2: Complete image already present in headBytes (small images allowed < 64px).
         let sourceOptions: CFDictionary? = typeHint.map {
             [kCGImageSourceTypeIdentifierHint: $0] as CFDictionary
         }
-        let incrementalSource = CGImageSourceCreateIncremental(sourceOptions)
-        CGImageSourceUpdateData(incrementalSource, headBytes as CFData, false)
-
-        let sourceStatus = CGImageSourceGetStatus(incrementalSource)
-        let imageStatus = CGImageSourceGetStatusAtIndex(incrementalSource, 0)
-
-        // B2: Complete image already present in headBytes (small images allowed < 64px).
-        let isCompleteFile: Bool
+        let isLikelyComplete: Bool
         if jpegScan.isJPEG {
-            isCompleteFile = (sourceStatus == .statusComplete && imageStatus == .statusComplete && jpegScan.hasEOIAfterSOS)
+            isLikelyComplete = jpegScan.hasEOIAfterSOS
+        } else if normalizedExt == "png" || isPNGHeader(headBytes) {
+            isLikelyComplete = hasPNGIEND(headBytes)
         } else {
-            isCompleteFile = (sourceStatus == .statusComplete && imageStatus == .statusComplete)
+            isLikelyComplete = true
         }
 
-        if isCompleteFile {
+        if isLikelyComplete,
+           let directSource = CGImageSourceCreateWithData(headBytes as CFData, sourceOptions),
+           CGImageSourceGetStatus(directSource) == .statusComplete,
+           CGImageSourceGetStatusAtIndex(directSource, 0) == .statusComplete {
             let thumbOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: targetMaxPixels,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: true
             ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(incrementalSource, 0, thumbOptions as CFDictionary),
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(directSource, 0, thumbOptions as CFDictionary),
                cgImage.width > 0,
                cgImage.height > 0 {
                 return UIImage(cgImage: cgImage)
             }
             if let cgImage = CGImageSourceCreateImageAtIndex(
-                incrementalSource,
+                directSource,
                 0,
                 [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
             ),
                cgImage.width > 0,
                cgImage.height > 0 {
-                let orientation = orientationFromImageSource(incrementalSource) ?? jpegScan.exifOrientation
+                let orientation = orientationFromImageSource(directSource) ?? jpegScan.exifOrientation
                 return downsampleCGImage(
                     cgImage,
                     maxPixelSize: targetMaxPixels,
@@ -271,11 +269,16 @@ enum HeaderFirstThumbnailPeeker {
             }
         }
 
-        // B3: Progressive JPEG (SOF2 = 0xFFC2) with at least one completed scan.
+        // Strategy B3: Progressive JPEG (SOF2 = 0xFFC2) with at least one completed scan.
         if jpegScan.isJPEG,
            jpegScan.isProgressiveSOF2,
-           jpegScan.hasCompletedScan,
-           (sourceStatus == .statusComplete || sourceStatus == .statusIncomplete) {
+           jpegScan.hasCompletedScan {
+            let incrementalSource = CGImageSourceCreateIncremental(sourceOptions)
+            CGImageSourceUpdateData(incrementalSource, headBytes as CFData, false)
+            let sourceStatus = CGImageSourceGetStatus(incrementalSource)
+            guard sourceStatus == .statusComplete || sourceStatus == .statusIncomplete else {
+                return nil
+            }
             let thumbOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: targetMaxPixels,
@@ -310,6 +313,20 @@ enum HeaderFirstThumbnailPeeker {
         }
 
         return nil
+    }
+
+    private static let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    private static let pngIENDChunk = Data([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82])
+
+    private static func isPNGHeader(_ data: Data) -> Bool {
+        data.count >= pngSignature.count && data.prefix(pngSignature.count) == pngSignature
+    }
+
+    private static func hasPNGIEND(_ data: Data) -> Bool {
+        guard data.count >= pngSignature.count + pngIENDChunk.count else { return false }
+        let searchStart = max(pngSignature.count, data.count - 4096)
+        let tail = data[data.index(data.startIndex, offsetBy: searchStart)..<data.endIndex]
+        return tail.range(of: pngIENDChunk) != nil
     }
 
     private struct JPEGScanResult {
