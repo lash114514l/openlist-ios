@@ -981,7 +981,7 @@ struct BrowserView: View {
     private func listRowBody(item: OpenListObject, itemPath: String, progress: Double, isSelected: Bool) -> some View {
         let sibling = item.isVideo ? siblingCoverMap[item.id] : nil
         let siblingPath = sibling.map { PathUtils.join(directory: path, name: $0.wireName) }
-        HStack(spacing: 12) {
+        return HStack(spacing: 12) {
             if isSelectionMode {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.title3)
