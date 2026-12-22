@@ -520,7 +520,7 @@ private struct MarkdownDocumentView: View {
         }
     }
 
-    private static func parseBlocks(_ markdown: String) -> [Block] {
+    nonisolated private static func parseBlocks(_ markdown: String) -> [Block] {
         var result: [Block] = []
         let lines = markdown.components(separatedBy: "\n")
         var i = 0

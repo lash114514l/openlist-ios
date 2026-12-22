@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import SwiftUI
 import UIKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 struct OfflineFileRecord: Identifiable, Codable, Equatable {
     var id: String { "\(serverID.uuidString)|\(path)" }
@@ -143,6 +143,49 @@ private final class BackgroundTaskGuard: @unchecked Sendable {
     }
 }
 
+private final class LockedPathIndex: @unchecked Sendable {
+    static let shared = LockedPathIndex()
+    private let lock = NSLock()
+    private var map: [String: URL] = [:]
+
+    func replace(with newMap: [String: URL]) {
+        lock.lock()
+        map = newMap
+        lock.unlock()
+    }
+
+    func url(forKey key: String) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return map[key]
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count: Int = 0
+
+    func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    func decrement() -> Int {
+        lock.lock()
+        count = max(0, count - 1)
+        let remaining = count
+        lock.unlock()
+        return remaining
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
 @MainActor
 final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelegate {
     static let shared = OfflineManager()
@@ -177,15 +220,13 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         let resumeData: Data
     }
     private var autoResumeTasks: [String: PendingAutoResume] = [:]    // recordID -> delayed auto-resume
-    private let indexLock = NSLock()
-    private var localPathIndex: [String: URL] = [:]
+    private let localPathIndexBox = LockedPathIndex.shared
     private var activeDecryptFlags: [String: AtomicCancelFlag] = [:]  // recordID -> cancel flag
     private var activeDecryptTokens: [String: UUID] = [:]             // recordID -> per-attempt token
     private var userCancelledDecryptIDs: Set<String> = []
     private var userPausedDecryptIDs: Set<String> = []
     private var speedSamples: [String: (bytes: Int64, date: Date)] = [:]
-    private let bgWorkLock = NSLock()
-    private var pendingBackgroundCompletions: Int = 0
+    private let bgWorkCounter = LockedCounter()
     private var backgroundEventsFinished: Bool = false
     private var backgroundCompletionHandler: (() -> Void)?
 
@@ -258,25 +299,18 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     nonisolated private func enterBackgroundWork() {
-        bgWorkLock.lock()
-        pendingBackgroundCompletions += 1
-        bgWorkLock.unlock()
+        bgWorkCounter.increment()
     }
 
     private func leaveBackgroundWork() {
-        bgWorkLock.lock()
-        pendingBackgroundCompletions = max(0, pendingBackgroundCompletions - 1)
-        let remaining = pendingBackgroundCompletions
-        bgWorkLock.unlock()
+        let remaining = bgWorkCounter.decrement()
         if remaining == 0 {
             finishBackgroundEventsIfReady()
         }
     }
 
     private func finishBackgroundEventsIfReady() {
-        bgWorkLock.lock()
-        let remaining = pendingBackgroundCompletions
-        bgWorkLock.unlock()
+        let remaining = bgWorkCounter.value
         guard backgroundEventsFinished,
               remaining == 0,
               let handler = backgroundCompletionHandler else {
@@ -298,18 +332,18 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         for rec in files {
             map[rec.id] = baseDirectory.appendingPathComponent(rec.localFileName)
         }
-        indexLock.lock()
-        localPathIndex = map
-        indexLock.unlock()
+        localPathIndexBox.replace(with: map)
+    }
+
+    /// Thread-safe, zero-FileManager lookup usable off MainActor during fast scrolling.
+    nonisolated static func localURLFast(serverID: UUID, path: String) -> URL? {
+        let key = "\(serverID.uuidString)|\(PathUtils.normalizePath(path))"
+        return LockedPathIndex.shared.url(forKey: key)
     }
 
     /// Thread-safe, zero-FileManager lookup usable off MainActor during fast scrolling.
     nonisolated func localURLFast(serverID: UUID, path: String) -> URL? {
-        let key = "\(serverID.uuidString)|\(PathUtils.normalizePath(path))"
-        indexLock.lock()
-        let url = localPathIndex[key]
-        indexLock.unlock()
-        return url
+        Self.localURLFast(serverID: serverID, path: path)
     }
 
     func localURL(serverID: UUID, path: String) -> URL? {

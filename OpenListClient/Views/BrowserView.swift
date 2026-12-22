@@ -1535,9 +1535,9 @@ struct BrowserView: View {
             errorMessage = nil
             hasLoadedOnce = true
             showPasswordSheet = false
-        } catch OpenListAPIError.passwordRequired {
+        } catch OpenListAPIError.passwordRequired(let missingPath) {
             appState.setFolderPassword(previousPassword, serverID: server.id, path: path)
-            throw OpenListAPIError.passwordRequired
+            throw OpenListAPIError.passwordRequired(missingPath)
         } catch {
             appState.setFolderPassword(previousPassword, serverID: server.id, path: path)
             throw error

@@ -395,7 +395,7 @@ final class ThumbnailLoader {
         }
 
         // 0.5. If an offline local file exists, generate cover locally without touching the network.
-        let localFile = OfflineManager.shared.localURLFast(serverID: serverID, path: path)
+        let localFile = OfflineManager.localURLFast(serverID: serverID, path: path)
         if let localFile {
             if object.isImage, let img = Self.downsample(url: localFile, maxPixelSize: 640) {
                 cache.store(img, forKey: key)

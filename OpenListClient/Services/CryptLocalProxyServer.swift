@@ -808,20 +808,20 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         let activePort = try await ensureListenerStarted()
         var evictedSessions: [CryptFileSession] = []
         var evictedConnections: [ActiveConnectionEntry] = []
-        lock.lock()
-        sessions[sid] = session
-        sessionOrder.append(sid)
-        while sessionOrder.count > maxSessions {
-            let old = sessionOrder.removeFirst()
-            if let oldSess = sessions.removeValue(forKey: old) {
-                evictedSessions.append(oldSess)
-            }
-            for (cid, entry) in activeConnections where entry.sessionID == old {
-                evictedConnections.append(entry)
-                activeConnections.removeValue(forKey: cid)
+        lock.withLock {
+            sessions[sid] = session
+            sessionOrder.append(sid)
+            while sessionOrder.count > maxSessions {
+                let old = sessionOrder.removeFirst()
+                if let oldSess = sessions.removeValue(forKey: old) {
+                    evictedSessions.append(oldSess)
+                }
+                for (cid, entry) in activeConnections where entry.sessionID == old {
+                    evictedConnections.append(entry)
+                    activeConnections.removeValue(forKey: cid)
+                }
             }
         }
-        lock.unlock()
 
         for entry in evictedConnections {
             entry.task?.cancel()
@@ -978,13 +978,9 @@ final class CryptLocalProxyServer: @unchecked Sendable {
     }
 
     private func ensureListenerStarted() async throws -> UInt16 {
-        lock.lock()
-        if listener != nil, port > 0 {
-            let p = port
-            lock.unlock()
+        if let p = lock.withLock({ (listener != nil && port > 0) ? port : nil }) {
             return p
         }
-        lock.unlock()
 
         return try await withCheckedThrowingContinuation { continuation in
             queue.async { [weak self] in
@@ -1182,11 +1178,11 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             return
         }
 
-        lock.lock()
-        if activeConnections[connID] != nil {
-            activeConnections[connID]?.sessionID = sessionID
+        lock.withLock {
+            if activeConnections[connID] != nil {
+                activeConnections[connID]?.sessionID = sessionID
+            }
         }
-        lock.unlock()
 
         var rangeHeader: String?
         for line in lines.dropFirst() {
