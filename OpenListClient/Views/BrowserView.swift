@@ -157,6 +157,18 @@ struct BrowserView: View {
     }
 
     var body: some View {
+        let withNav = mainZStack
+            .navigationTitle(displayTitle)
+            .navigationBarTitleDisplayMode(isRootDirectory ? .large : .inline)
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "筛选当前目录")
+            .toolbar { browserToolbar }
+        let withLifecycle = applyLifecycle(to: withNav)
+        let withSheets = applySheets(to: withLifecycle)
+        let withAlerts = applyAlerts(to: withSheets)
+        return applyPresentations(to: withAlerts)
+    }
+
+    private var mainZStack: some View {
         ZStack {
             AmbientGlassBackground()
 
@@ -214,10 +226,10 @@ struct BrowserView: View {
                 .adaptiveGlassRect(cornerRadius: 22)
             }
         }
-        .navigationTitle(displayTitle)
-        .navigationBarTitleDisplayMode(isRootDirectory ? .large : .inline)
-        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "筛选当前目录")
-        .toolbar {
+    }
+
+    @ToolbarContentBuilder
+    private var browserToolbar: some ToolbarContent {
             if isSelectionMode {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button(selectedIDs.count == filteredItems.count ? "全不选" : "全选") {
@@ -394,130 +406,146 @@ struct BrowserView: View {
             }
             }
         }
-        .refreshable {
-            await ThumbnailLoader.shared.resetFailures()
-            await loadDirectory(forceRefresh: true)
-        }
-        .task {
-            if !hasLoadedOnce {
-                await loadDirectory(forceRefresh: false)
+    }
+
+    private func applyLifecycle<V: View>(to view: V) -> some View {
+        view
+            .refreshable {
+                await ThumbnailLoader.shared.resetFailures()
+                await loadDirectory(forceRefresh: true)
             }
-        }
-        .onChange(of: searchText) { _, _ in recomputeFilteredItems() }
-        .onChange(of: filter) { _, _ in recomputeFilteredItems() }
-        .onChange(of: appState.sortField) { _, _ in recomputeFilteredItems() }
-        .onChange(of: appState.sortAscending) { _, _ in recomputeFilteredItems() }
-        .onChange(of: appState.cryptProfiles) { _, _ in
-            Task {
-                await loadDirectory(forceRefresh: false)
-            }
-        }
-        .sheet(isPresented: $showPasswordSheet) {
-            PasswordPromptSheet(
-                path: path,
-                onSubmit: { pwd in
-                    appState.setFolderPassword(pwd, serverID: server.id, path: path)
-                    showPasswordSheet = false
-                    Task { await loadDirectory(forceRefresh: false) }
-                },
-                onCancel: {
-                    showPasswordSheet = false
+            .task {
+                if !hasLoadedOnce {
+                    await loadDirectory(forceRefresh: false)
                 }
+            }
+            .onChange(of: searchText) { _, _ in recomputeFilteredItems() }
+            .onChange(of: filter) { _, _ in recomputeFilteredItems() }
+            .onChange(of: appState.sortField) { _, _ in recomputeFilteredItems() }
+            .onChange(of: appState.sortAscending) { _, _ in recomputeFilteredItems() }
+            .onChange(of: appState.cryptProfiles) { _, _ in
+                Task {
+                    await loadDirectory(forceRefresh: false)
+                }
+            }
+    }
+
+    private func applySheets<V: View>(to view: V) -> some View {
+        view
+            .sheet(isPresented: $showPasswordSheet) {
+                PasswordPromptSheet(
+                    path: path,
+                    onSubmit: { pwd in
+                        appState.setFolderPassword(pwd, serverID: server.id, path: path)
+                        showPasswordSheet = false
+                        Task { await loadDirectory(forceRefresh: false) }
+                    },
+                    onCancel: {
+                        showPasswordSheet = false
+                    }
+                )
+                .presentationDetents([.medium])
+            }
+            .sheet(isPresented: $showAddServer) {
+                NavigationStack {
+                    ServerSetupView(editingServer: nil, isInitialSetup: false)
+                }
+            }
+            .sheet(isPresented: $showGlobalSearch) {
+                GlobalSearchView(server: server, startParent: normalizedPath)
+            }
+            .sheet(isPresented: $showMediaLibrary) {
+                MediaLibraryView(server: server)
+            }
+            .sheet(isPresented: $showMoveSheet) {
+                DirectoryPickerSheet(server: server, initialPath: normalizedPath) { dstDir in
+                    let targets = moveTargets
+                    moveTargets = []
+                    Task { await performMove(items: targets, to: dstDir) }
+                }
+            }
+            .photosPicker(
+                isPresented: $showUploadPicker,
+                selection: $uploadItems,
+                maxSelectionCount: 10,
+                matching: .any(of: [.images, .videos])
             )
-            .presentationDetents([.medium])
-        }
-        .sheet(isPresented: $showAddServer) {
-            NavigationStack {
-                ServerSetupView(editingServer: nil, isInitialSetup: false)
+            .onChange(of: uploadItems) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                let batch = newItems
+                uploadItems = []
+                Task { await performUploads(batch) }
             }
-        }
-        .sheet(isPresented: $showGlobalSearch) {
-            GlobalSearchView(server: server, startParent: normalizedPath)
-        }
-        .sheet(isPresented: $showMediaLibrary) {
-            MediaLibraryView(server: server)
-        }
-        .sheet(isPresented: $showMoveSheet) {
-            DirectoryPickerSheet(server: server, initialPath: normalizedPath) { dstDir in
-                let targets = moveTargets
-                moveTargets = []
-                Task { await performMove(items: targets, to: dstDir) }
+    }
+
+    private func applyAlerts<V: View>(to view: V) -> some View {
+        view
+            .alert("新建文件夹", isPresented: $showNewFolderAlert) {
+                TextField("文件夹名称", text: $newFolderName)
+                Button("取消", role: .cancel) {}
+                Button("创建") {
+                    let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else { return }
+                    Task { await performCreateFolder(name: name) }
+                }
             }
-        }
-        .photosPicker(
-            isPresented: $showUploadPicker,
-            selection: $uploadItems,
-            maxSelectionCount: 10,
-            matching: .any(of: [.images, .videos])
-        )
-        .onChange(of: uploadItems) { _, newItems in
-            guard !newItems.isEmpty else { return }
-            let batch = newItems
-            uploadItems = []
-            Task { await performUploads(batch) }
-        }
-        .alert("新建文件夹", isPresented: $showNewFolderAlert) {
-            TextField("文件夹名称", text: $newFolderName)
-            Button("取消", role: .cancel) {}
-            Button("创建") {
-                let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty else { return }
-                Task { await performCreateFolder(name: name) }
+            .alert("重命名", isPresented: Binding(
+                get: { renameTarget != nil },
+                set: { if !$0 { renameTarget = nil } }
+            )) {
+                TextField("新名称", text: $renameText)
+                Button("取消", role: .cancel) { renameTarget = nil }
+                Button("确定") {
+                    guard let target = renameTarget else { return }
+                    let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    renameTarget = nil
+                    guard !trimmed.isEmpty, trimmed != target.name else { return }
+                    Task { await performRename(item: target, newName: trimmed) }
+                }
             }
-        }
-        .alert("重命名", isPresented: Binding(
-            get: { renameTarget != nil },
-            set: { if !$0 { renameTarget = nil } }
-        )) {
-            TextField("新名称", text: $renameText)
-            Button("取消", role: .cancel) { renameTarget = nil }
-            Button("确定") {
-                guard let target = renameTarget else { return }
-                let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                renameTarget = nil
-                guard !trimmed.isEmpty, trimmed != target.name else { return }
-                Task { await performRename(item: target, newName: trimmed) }
+            .confirmationDialog(
+                "确定从服务器永久删除选中的 \(deleteTargets.count) 项？",
+                isPresented: $showDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("删除", role: .destructive) {
+                    let targets = deleteTargets
+                    deleteTargets = []
+                    Task { await performDelete(items: targets) }
+                }
+                Button("取消", role: .cancel) { deleteTargets = [] }
             }
-        }
-        .confirmationDialog(
-            "确定从服务器永久删除选中的 \(deleteTargets.count) 项？",
-            isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("删除", role: .destructive) {
-                let targets = deleteTargets
-                deleteTargets = []
-                Task { await performDelete(items: targets) }
+            .alert("提示", isPresented: Binding(
+                get: { actionAlertMessage != nil },
+                set: { if !$0 { actionAlertMessage = nil } }
+            )) {
+                Button("确定", role: .cancel) { actionAlertMessage = nil }
+            } message: {
+                Text(actionAlertMessage ?? "")
             }
-            Button("取消", role: .cancel) { deleteTargets = [] }
-        }
-        .fullScreenCover(item: $galleryPresentation) { presentation in
-            ImageGalleryView(
-                server: presentation.server,
-                directoryPath: presentation.directoryPath,
-                images: presentation.items,
-                startIndex: presentation.startIndex
-            )
-        }
-        .fullScreenCover(item: $videoPresentation) { presentation in
-            VideoPlayerView(
-                server: presentation.server,
-                directoryPath: presentation.directoryPath,
-                playlist: presentation.playlist,
-                startIndex: presentation.startIndex
-            )
-        }
-        .fullScreenCover(item: $genericPreviewPresentation) { presentation in
-            GenericFilePreviewDispatcher(presentation: presentation)
-        }
-        .alert("提示", isPresented: Binding(
-            get: { actionAlertMessage != nil },
-            set: { if !$0 { actionAlertMessage = nil } }
-        )) {
-            Button("确定", role: .cancel) { actionAlertMessage = nil }
-        } message: {
-            Text(actionAlertMessage ?? "")
-        }
+    }
+
+    private func applyPresentations<V: View>(to view: V) -> some View {
+        view
+            .fullScreenCover(item: $galleryPresentation) { presentation in
+                ImageGalleryView(
+                    server: presentation.server,
+                    directoryPath: presentation.directoryPath,
+                    images: presentation.items,
+                    startIndex: presentation.startIndex
+                )
+            }
+            .fullScreenCover(item: $videoPresentation) { presentation in
+                VideoPlayerView(
+                    server: presentation.server,
+                    directoryPath: presentation.directoryPath,
+                    playlist: presentation.playlist,
+                    startIndex: presentation.startIndex
+                )
+            }
+            .fullScreenCover(item: $genericPreviewPresentation) { presentation in
+                GenericFilePreviewDispatcher(presentation: presentation)
+            }
     }
 
     @ViewBuilder
