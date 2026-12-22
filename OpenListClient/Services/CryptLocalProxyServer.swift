@@ -203,12 +203,13 @@ private final class BoundedRangeFetchDelegate: NSObject, URLSessionDataDelegate,
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        task.delegate = nil
         lock.lock()
         let isCancelled = cancelled
         let resp = receivedResponse
         let data = buffer
         buffer = Data()
+        receivedResponse = nil
+        boundTask = nil
         lock.unlock()
 
         if let error {
