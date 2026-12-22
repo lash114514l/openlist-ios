@@ -16,7 +16,7 @@ final class HeaderFirstThumbnailPeekerTests: XCTestCase {
         exifOrientation: Int? = nil
     ) throws -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
         guard let ctx = CGContext(
             data: nil,
             width: width,

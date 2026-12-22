@@ -153,6 +153,22 @@ final class LoopbackHTTPTestServer: @unchecked Sendable {
 
     private func acceptLoop(listenFD: Int32) {
         while !isStopped() {
+            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, 100)
+            if ready == 0 {
+                continue
+            }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                break
+            }
+            if (pfd.revents & Int16(POLLIN)) == 0 {
+                continue
+            }
+
             var clientAddr = sockaddr_in()
             var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
@@ -161,7 +177,7 @@ final class LoopbackHTTPTestServer: @unchecked Sendable {
                 }
             }
             if clientFD < 0 {
-                if errno == EINTR { continue }
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
                 break
             }
 

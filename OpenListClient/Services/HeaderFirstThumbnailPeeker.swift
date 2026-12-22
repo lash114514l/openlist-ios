@@ -1221,6 +1221,10 @@ enum HeaderFirstThumbnailPeeker {
 
     // MARK: - 4. Compact Thumbnail Encoding
 
+    /// Serializes VideoToolbox HEIC hardware encoder sessions so bursty encrypted-directory
+    /// thumbnail generation never exhausts or deadlocks Apple's MediaToolbox XPC encoder pool.
+    private static let heicEncodeLock = NSLock()
+
     static func encodeCompactThumbnail(
         _ image: UIImage,
         quality: CGFloat = 0.78
@@ -1228,22 +1232,45 @@ enum HeaderFirstThumbnailPeeker {
         let clampedQuality = min(max(quality, 0.0), 1.0)
 
         if let cgImage = image.cgImage {
-            let mutableData = NSMutableData()
-            if let destination = CGImageDestinationCreateWithData(
-                mutableData as CFMutableData,
-                UTType.heic.identifier as CFString,
+            var properties: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: clampedQuality
+            ]
+            if image.imageOrientation != .up {
+                properties[kCGImagePropertyOrientation] = exifOrientation(from: image.imageOrientation)
+            }
+
+            #if !targetEnvironment(simulator)
+            let heicData: Data? = heicEncodeLock.withLock {
+                let mutableData = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(
+                    mutableData as CFMutableData,
+                    UTType.heic.identifier as CFString,
+                    1,
+                    nil
+                ) else {
+                    return nil
+                }
+                CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
+                guard CGImageDestinationFinalize(destination), mutableData.length > 0 else {
+                    return nil
+                }
+                return mutableData as Data
+            }
+            if let heicData {
+                return (heicData, true)
+            }
+            #endif
+
+            let jpegMutable = NSMutableData()
+            if let jpegDest = CGImageDestinationCreateWithData(
+                jpegMutable as CFMutableData,
+                UTType.jpeg.identifier as CFString,
                 1,
                 nil
             ) {
-                var properties: [CFString: Any] = [
-                    kCGImageDestinationLossyCompressionQuality: clampedQuality
-                ]
-                if image.imageOrientation != .up {
-                    properties[kCGImagePropertyOrientation] = exifOrientation(from: image.imageOrientation)
-                }
-                CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
-                if CGImageDestinationFinalize(destination), mutableData.length > 0 {
-                    return (mutableData as Data, true)
+                CGImageDestinationAddImage(jpegDest, cgImage, properties as CFDictionary)
+                if CGImageDestinationFinalize(jpegDest), jpegMutable.length > 0 {
+                    return (jpegMutable as Data, false)
                 }
             }
         }
