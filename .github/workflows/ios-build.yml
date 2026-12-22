@@ -137,7 +137,7 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
           else
             VERSION=$(grep -E 'MARKETING_VERSION:' project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
-            VERSION="${VERSION:-1.9.2}"
+            VERSION="${VERSION:-1.9.3}"
           fi
           BUILD="${GITHUB_RUN_NUMBER}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
