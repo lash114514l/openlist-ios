@@ -404,7 +404,6 @@ struct BrowserView: View {
                     Image(systemName: "ellipsis.circle")
                 }
             }
-            }
         }
     }
 
