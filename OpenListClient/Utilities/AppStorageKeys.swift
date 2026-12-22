@@ -10,6 +10,7 @@ enum AppStorageKeys {
     static let sortField = "openlist.sortField"
     static let sortAscending = "openlist.sortAscending"
     static let autoExtractVideoCover = "openlist.autoExtractVideoCover"
+    static let pairSiblingVideoCovers = "openlist.pairSiblingVideoCovers"
     static let videoThumbFraction = "openlist.videoThumbFraction"
     static let preferredPlayer = "openlist.preferredPlayer"
     static let builtInPlayerEngine = "openlist.builtInPlayerEngine"

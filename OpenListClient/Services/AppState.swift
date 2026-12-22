@@ -31,6 +31,9 @@ final class AppState: ObservableObject {
     @Published var autoExtractVideoCover: Bool {
         didSet { UserDefaults.standard.set(autoExtractVideoCover, forKey: Keys.autoExtractVideoCover) }
     }
+    @Published var pairSiblingVideoCovers: Bool {
+        didSet { UserDefaults.standard.set(pairSiblingVideoCovers, forKey: Keys.pairSiblingVideoCovers) }
+    }
     @Published var videoThumbFraction: Double {
         didSet { UserDefaults.standard.set(videoThumbFraction, forKey: Keys.videoThumbFraction) }
     }
@@ -94,6 +97,7 @@ final class AppState: ObservableObject {
         sortField = SortField(rawValue: ud.string(forKey: Keys.sortField) ?? "") ?? .name
         sortAscending = ud.object(forKey: Keys.sortAscending) as? Bool ?? true
         autoExtractVideoCover = ud.object(forKey: Keys.autoExtractVideoCover) as? Bool ?? true
+        pairSiblingVideoCovers = ud.object(forKey: Keys.pairSiblingVideoCovers) as? Bool ?? true
         let savedFraction = ud.double(forKey: Keys.videoThumbFraction)
         videoThumbFraction = savedFraction > 0 ? savedFraction : 0.1
         preferredPlayer = ExternalPlayerApp(rawValue: ud.string(forKey: Keys.preferredPlayer) ?? "") ?? .system

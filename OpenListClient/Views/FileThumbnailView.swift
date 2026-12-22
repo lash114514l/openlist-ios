@@ -63,12 +63,14 @@ struct FileThumbnailView: View {
     var contentMode: ContentMode = .fill
     var showBadges: Bool = true
     var progressRatio: Double = 0
+    var siblingCoverPath: String? = nil
+    var siblingCoverObject: OpenListObject? = nil
 
     @State private var image: UIImage?
     @State private var isLoading: Bool = false
 
     private var taskKey: String {
-        "\(server.id.uuidString)|\(path)|\(object.thumb)|\(object.size)|\(appState.autoExtractVideoCover)|\(appState.videoThumbFraction)|\(appState.thumbRefreshVersion)"
+        "\(server.id.uuidString)|\(path)|\(object.thumb)|\(object.size)|\(siblingCoverPath ?? "")|\(appState.autoExtractVideoCover)|\(appState.videoThumbFraction)|\(appState.thumbRefreshVersion)"
     }
 
     var body: some View {
@@ -345,6 +347,10 @@ struct FileThumbnailView: View {
         isLoading = true
         defer { isLoading = false }
 
+        let siblingPair: (path: String, object: OpenListObject)? = {
+            guard let sp = siblingCoverPath, let so = siblingCoverObject else { return nil }
+            return (sp, so)
+        }()
         let loaded = await ThumbnailLoader.shared.loadThumbnail(
             serverID: server.id,
             serverBase: serverBase,
@@ -354,7 +360,8 @@ struct FileThumbnailView: View {
             object: object,
             autoExtractVideoCover: appState.autoExtractVideoCover,
             videoThumbFraction: appState.videoThumbFraction,
-            cryptContext: appState.cryptContext(for: server, path: path)
+            cryptContext: appState.cryptContext(for: server, path: path),
+            siblingCover: siblingPair
         )
         guard !Task.isCancelled else { return }
         if let loaded {

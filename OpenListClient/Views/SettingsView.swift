@@ -140,6 +140,7 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("同名图片自动作为视频封面", isOn: $appState.pairSiblingVideoCovers)
                 Toggle("无封面时客户端自动抽帧", isOn: $appState.autoExtractVideoCover)
 
                 Picker("本地抽帧位置", selection: $appState.videoThumbFraction) {

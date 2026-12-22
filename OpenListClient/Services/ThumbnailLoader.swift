@@ -134,7 +134,8 @@ final class ThumbnailLoader {
         object: OpenListObject,
         autoExtractVideoCover: Bool,
         videoThumbFraction: Double = 0.1,
-        cryptContext: CryptDirectContext? = nil
+        cryptContext: CryptDirectContext? = nil,
+        siblingCover: (path: String, object: OpenListObject)? = nil
     ) async -> UIImage? {
         let key = Self.cacheKey(serverID: serverID, path: path, object: object)
         if let hit = cache.memoryImage(forKey: key) {
@@ -157,7 +158,8 @@ final class ThumbnailLoader {
                 object: object,
                 autoExtractVideoCover: autoExtractVideoCover,
                 videoThumbFraction: videoThumbFraction,
-                cryptContext: cryptContext
+                cryptContext: cryptContext,
+                siblingCover: siblingCover
             )
         }
     }
@@ -172,10 +174,38 @@ final class ThumbnailLoader {
         object: OpenListObject,
         autoExtractVideoCover: Bool,
         videoThumbFraction: Double,
-        cryptContext: CryptDirectContext?
+        cryptContext: CryptDirectContext?,
+        siblingCover: (path: String, object: OpenListObject)? = nil
     ) async -> UIImage? {
         if let hit = cache.image(forKey: key) {
             return hit
+        }
+
+        // 0. If a paired same-stem cover image exists in the same folder, load it first
+        //    (sharp cover, tiny read, zero AVAssetImageGenerator seek, zero black frame).
+        if object.isVideo, let sibling = siblingCover, sibling.object.isImage {
+            let siblingKey = Self.cacheKey(serverID: serverID, path: sibling.path, object: sibling.object)
+            if let cachedSibling = cache.image(forKey: siblingKey) {
+                cache.store(cachedSibling, forKey: key)
+                return cachedSibling
+            }
+            if let sidecarImage = await performLoadThumbnail(
+                key: siblingKey,
+                serverID: serverID,
+                serverBase: serverBase,
+                token: token,
+                path: sibling.path,
+                folderPassword: folderPassword,
+                object: sibling.object,
+                autoExtractVideoCover: false,
+                videoThumbFraction: videoThumbFraction,
+                cryptContext: cryptContext,
+                siblingCover: nil
+            ) {
+                cache.store(sidecarImage, forKey: key)
+                AppLogger.shared.debug("Thumb", "Sibling sidecar cover ok video=\(path)")
+                return sidecarImage
+            }
         }
 
         // 0. If an offline local file exists, generate cover locally without touching the network.

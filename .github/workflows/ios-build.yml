@@ -57,7 +57,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="1.6.0"
+            VERSION="1.7.0"
           fi
           BUILD="${GITHUB_RUN_NUMBER}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"

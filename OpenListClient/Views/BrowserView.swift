@@ -30,6 +30,8 @@ struct BrowserView: View {
 
     @State private var items: [OpenListObject] = []
     @State private var cachedFilteredItems: [OpenListObject] = []
+    @State private var siblingCoverMap: [String: OpenListObject] = [:]
+    @State private var hiddenSidecarCount: Int = 0
     @State private var videoCount: Int = 0
     @State private var imageCount: Int = 0
     @State private var audioCount: Int = 0
@@ -93,14 +95,49 @@ struct BrowserView: View {
 
     private func recomputeFilteredItems() {
         var vc = 0, ic = 0, ac = 0, dc = 0, arc = 0, fc = 0
+        var imagesByStem: [String: OpenListObject] = [:]
+        let extRank: (String) -> Int = { ext in
+            switch ext {
+            case "jpg": return 4
+            case "jpeg": return 3
+            case "webp": return 2
+            case "png": return 1
+            default: return 0
+            }
+        }
         for obj in items {
             if obj.isVideo { vc += 1 }
-            if obj.isImage { ic += 1 }
+            if obj.isImage {
+                ic += 1
+                let ext = obj.fileExtension
+                if extRank(ext) > 0 {
+                    let stem = ((obj.name as NSString).deletingPathExtension).lowercased()
+                    if !stem.isEmpty {
+                        if let existing = imagesByStem[stem], extRank(existing.fileExtension) >= extRank(ext) {
+                            continue
+                        }
+                        imagesByStem[stem] = obj
+                    }
+                }
+            }
             if obj.isAudio { ac += 1 }
             if obj.isDocumentLike { dc += 1 }
             if obj.isArchive { arc += 1 }
             if obj.isFolder { fc += 1 }
         }
+        var coverMap: [String: OpenListObject] = [:]
+        var hiddenIDs: Set<String> = []
+        if appState.pairSiblingVideoCovers {
+            for obj in items where obj.isVideo {
+                let stem = ((obj.name as NSString).deletingPathExtension).lowercased()
+                if let img = imagesByStem[stem] {
+                    coverMap[obj.id] = img
+                    hiddenIDs.insert(img.id)
+                }
+            }
+        }
+        siblingCoverMap = coverMap
+        hiddenSidecarCount = hiddenIDs.count
         videoCount = vc
         imageCount = ic
         audioCount = ac
@@ -109,6 +146,9 @@ struct BrowserView: View {
         folderCount = fc
 
         var result = items
+        if appState.pairSiblingVideoCovers && !hiddenIDs.isEmpty && filter != .image {
+            result = result.filter { !hiddenIDs.contains($0.id) }
+        }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !q.isEmpty {
             result = result.filter { $0.name.lowercased().contains(q) }
@@ -305,6 +345,17 @@ struct BrowserView: View {
                     }
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
+                            appState.pairSiblingVideoCovers.toggle()
+                        }
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    } label: {
+                        Label(
+                            appState.pairSiblingVideoCovers ? "显示同名封面图片" : "合并同名视频封面",
+                            systemImage: "photo.on.rectangle.angled"
+                        )
+                    }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
                             isSelectionMode = true
                             selectedIDs.removeAll()
                         }
@@ -422,6 +473,7 @@ struct BrowserView: View {
             .onChange(of: filter) { _, _ in recomputeFilteredItems() }
             .onChange(of: appState.sortField) { _, _ in recomputeFilteredItems() }
             .onChange(of: appState.sortAscending) { _, _ in recomputeFilteredItems() }
+            .onChange(of: appState.pairSiblingVideoCovers) { _, _ in recomputeFilteredItems() }
             .onChange(of: appState.cryptProfiles) { _, _ in
                 Task {
                     await loadDirectory(forceRefresh: false)
@@ -703,7 +755,7 @@ struct BrowserView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             AdaptiveGlassContainer(spacing: 8) {
                 HStack(spacing: 8) {
-                    chipButton(.all, icon: "square.grid.2x2", count: items.count)
+                    chipButton(.all, icon: "square.grid.2x2", count: max(0, items.count - hiddenSidecarCount))
                     if videoCount > 0 {
                         chipButton(.video, icon: "play.rectangle.fill", count: videoCount)
                     }
@@ -794,6 +846,8 @@ struct BrowserView: View {
         let isFav = appState.isFavorite(serverID: server.id, path: itemPath, isFolder: item.isFolder)
         let aspect: CGFloat = appState.compactMediaWall ? 1.0 : (16.0 / 10.0)
         let thumbRadius: CGFloat = appState.compactMediaWall ? 6 : 14
+        let sibling = item.isVideo ? siblingCoverMap[item.id] : nil
+        let siblingPath = sibling.map { PathUtils.join(directory: path, name: $0.wireName) }
 
         return VStack(alignment: .leading, spacing: appState.compactMediaWall ? 0 : 8) {
             ZStack(alignment: .topTrailing) {
@@ -807,7 +861,9 @@ struct BrowserView: View {
                             cornerRadius: thumbRadius,
                             contentMode: .fill,
                             showBadges: !appState.compactMediaWall || item.isVideo,
-                            progressRatio: progress
+                            progressRatio: progress,
+                            siblingCoverPath: siblingPath,
+                            siblingCoverObject: sibling
                         )
                     )
                     .clipShape(RoundedRectangle(cornerRadius: thumbRadius, style: .continuous))
@@ -923,6 +979,8 @@ struct BrowserView: View {
     }
 
     private func listRowBody(item: OpenListObject, itemPath: String, progress: Double, isSelected: Bool) -> some View {
+        let sibling = item.isVideo ? siblingCoverMap[item.id] : nil
+        let siblingPath = sibling.map { PathUtils.join(directory: path, name: $0.wireName) }
         HStack(spacing: 12) {
             if isSelectionMode {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -936,7 +994,9 @@ struct BrowserView: View {
                 cornerRadius: 10,
                 contentMode: .fill,
                 showBadges: false,
-                progressRatio: progress
+                progressRatio: progress,
+                siblingCoverPath: siblingPath,
+                siblingCoverObject: sibling
             )
             .frame(width: 58, height: 52)
             .overlay(
