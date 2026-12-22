@@ -128,7 +128,9 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     static let shared = OfflineManager()
     static let backgroundSessionIdentifier = "com.openlistclient.offline.background"
 
-    @Published var files: [OfflineFileRecord] = []
+    @Published var files: [OfflineFileRecord] = [] {
+        didSet { rebuildLocalPathIndex() }
+    }
     @Published var activeDownloads: [ActiveDownloadTask] = []
     @Published var lastErrorMessage: String?
 
@@ -149,7 +151,10 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     private var pausedDownloads: [String: PausedDownloadRecord] = [:] // recordID -> paused state
     private var taskObjects: [String: URLSessionDownloadTask] = [:]   // recordID -> task
     private var cryptLinkTasks: [String: Task<Void, Never>] = [:]     // recordID -> link fetch task
+    private let indexLock = NSLock()
+    private var localPathIndex: [String: URL] = [:]
     private var activeDecryptFlags: [String: AtomicCancelFlag] = [:]  // recordID -> cancel flag
+    private var activeDecryptTokens: [String: UUID] = [:]             // recordID -> per-attempt token
     private var userCancelledDecryptIDs: Set<String> = []
     private var userPausedDecryptIDs: Set<String> = []
     private var speedSamples: [String: (bytes: Int64, date: Date)] = [:]
@@ -220,6 +225,26 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         }
         AppLogger.shared.info("Offline", "Background session events arrived")
         backgroundCompletionHandler = completionHandler
+    }
+
+    private func rebuildLocalPathIndex() {
+        var map: [String: URL] = [:]
+        map.reserveCapacity(files.count)
+        for rec in files {
+            map[rec.id] = baseDirectory.appendingPathComponent(rec.localFileName)
+        }
+        indexLock.lock()
+        localPathIndex = map
+        indexLock.unlock()
+    }
+
+    /// Thread-safe, zero-FileManager lookup usable off MainActor during fast scrolling.
+    nonisolated func localURLFast(serverID: UUID, path: String) -> URL? {
+        let key = "\(serverID.uuidString)|\(PathUtils.normalizePath(path))"
+        indexLock.lock()
+        let url = localPathIndex[key]
+        indexLock.unlock()
+        return url
     }
 
     func localURL(serverID: UUID, path: String) -> URL? {
@@ -547,7 +572,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         let token = KeychainStore.get(KeychainStore.tokenKey(serverID: server.id))
         let bgGuard = BackgroundTaskGuard()
         bgGuard.start(name: "OpenListResume")
-        Task { [weak self] in
+        let task = Task { [weak self] in
             defer { bgGuard.end() }
             let api = OpenListAPI(baseURL: baseURL, token: token)
             var resolvedURL: URL?
@@ -558,13 +583,18 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             if resolvedURL == nil {
                 resolvedURL = PathUtils.directDownloadURL(base: baseURL, path: record.meta.path, sign: nil)
             }
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, let url = resolvedURL else {
-                    self?.activeDownloads.removeAll { $0.id == id }
-                    self?.lastErrorMessage = "「\(record.meta.name)」恢复下载失败：无法解析地址。"
+                guard let self else { return }
+                self.cryptLinkTasks.removeValue(forKey: id)
+                guard !Task.isCancelled, self.activeDownloads.contains(where: { $0.id == id }) else { return }
+                guard let url = resolvedURL else {
+                    self.activeDownloads.removeAll { $0.id == id }
+                    self.lastErrorMessage = "「\(record.meta.name)」恢复下载失败：无法解析地址。"
                     return
                 }
                 var req = URLRequest(url: url)
+                req.allowsCellularAccess = Self.allowsCellularDownload
                 if let token, !token.isEmpty, PathUtils.isSameOrigin(url, baseURL) {
                     req.setValue(token, forHTTPHeaderField: "Authorization")
                 }
@@ -587,6 +617,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 AppLogger.shared.info("Offline", "Resumed download via fresh link name=\(record.meta.name)")
             }
         }
+        cryptLinkTasks[id] = task
     }
 
     func pauseAll() {
@@ -830,7 +861,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         let salt = KeychainStore.get(KeychainStore.cryptSaltKey(profileID: profileID)) ?? ""
         let bgGuard = BackgroundTaskGuard()
         bgGuard.start(name: "OpenListCryptRelink")
-        Task { [weak self] in
+        let task = Task { [weak self] in
             defer { bgGuard.end() }
             do {
                 let req = try await Self.buildCryptDirectRequest(
@@ -841,8 +872,11 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     password: pw,
                     salt: salt
                 )
+                guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    self.cryptLinkTasks.removeValue(forKey: meta.id)
+                    guard !Task.isCancelled, self.activeDownloads.contains(where: { $0.id == meta.id }) else { return }
                     let retryMeta = PendingDownloadMeta(
                         jobID: UUID().uuidString,
                         id: meta.id,
@@ -862,14 +896,18 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     AppLogger.shared.info("Offline", "Crypt BG link refreshed & re-enqueued name=\(meta.name)")
                 }
             } catch {
+                let cancelled = Task.isCancelled || (error is CancellationError)
                 await MainActor.run { [weak self] in
                     guard let self else { return }
+                    self.cryptLinkTasks.removeValue(forKey: meta.id)
+                    guard !cancelled else { return }
                     self.activeDownloads.removeAll { $0.id == meta.id }
                     self.lastErrorMessage = "「\(meta.name)」刷新直链失败：\(error.localizedDescription)"
                     AppLogger.shared.error("Offline", "Crypt relink failed name=\(meta.name): \(error.localizedDescription)")
                 }
             }
         }
+        cryptLinkTasks[meta.id] = task
     }
 
     private func startDecrypt(meta: PendingDecryptMeta) {
@@ -894,13 +932,17 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         }
 
         let flag = AtomicCancelFlag()
+        let attemptToken = UUID()
         activeDecryptFlags[meta.id] = flag
+        activeDecryptTokens[meta.id] = attemptToken
         if let idx = activeDownloads.firstIndex(where: { $0.id == meta.id }) {
             activeDownloads[idx].errorMessage = "正在本地解密..."
         }
 
         let filename = Self.hashedFilename(id: meta.id, ext: meta.fileExtension)
         let dest = baseDirectory.appendingPathComponent(filename)
+        // Per-attempt temp file prevents Pause->Resume races from deleting the new task's output.
+        let tempDest = baseDirectory.appendingPathComponent("\(filename).\(attemptToken.uuidString).part")
         let bgGuard = BackgroundTaskGuard()
         bgGuard.start(name: "OpenListCryptDecrypt") {
             flag.cancel()
@@ -908,20 +950,24 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
 
         let throttle = ProgressThrottle(minInterval: 0.2)
         Task.detached(priority: .utility) { [weak self] in
-            defer { bgGuard.end() }
+            defer {
+                try? FileManager.default.removeItem(at: tempDest)
+                bgGuard.end()
+            }
             do {
                 guard let engine = RcloneCryptEngine.engine(for: profile, password: pw, salt: salt) else {
                     throw NSError(domain: "CryptDecrypt", code: 10, userInfo: [NSLocalizedDescriptionKey: "密钥派生失败"])
                 }
                 let ptBytes = try engine.decryptFile(
                     from: encURL,
-                    to: dest,
+                    to: tempDest,
                     shouldStop: { flag.isCancelled },
                     onProgress: { written, total in
                         let force = total > 0 && written >= total
                         guard throttle.shouldEmit(taskID: 2, force: force) else { return }
                         Task { @MainActor [weak self] in
                             guard let self,
+                                  self.activeDecryptTokens[meta.id] == attemptToken,
                                   let idx = self.activeDownloads.firstIndex(where: { $0.id == meta.id }) else { return }
                             self.activeDownloads[idx].bytesWritten = written
                             if total > 0 {
@@ -932,10 +978,19 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                         }
                     }
                 )
-                try? FileManager.default.removeItem(at: encURL)
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
+                let moved = await MainActor.run { [weak self] () -> Bool in
+                    guard let self, self.activeDecryptTokens[meta.id] == attemptToken else { return false }
+                    let fm = FileManager.default
+                    do {
+                        try? fm.removeItem(at: dest)
+                        try fm.moveItem(at: tempDest, to: dest)
+                    } catch {
+                        self.lastErrorMessage = "「\(meta.name)」保存解密文件失败：\(error.localizedDescription)"
+                        return false
+                    }
+                    try? fm.removeItem(at: encURL)
                     self.activeDecryptFlags.removeValue(forKey: meta.id)
+                    self.activeDecryptTokens.removeValue(forKey: meta.id)
                     self.userCancelledDecryptIDs.remove(meta.id)
                     self.pendingDecrypts.removeValue(forKey: meta.jobID)
                     self.savePendingDecrypts()
@@ -959,11 +1014,18 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     self.postCompletionNotification(name: meta.name, sizeBytes: ptBytes)
                     AppLogger.shared.info("Offline", "Crypt BG decrypt complete name=\(meta.name) bytes=\(ptBytes)")
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    return true
+                }
+                if !moved {
+                    try? FileManager.default.removeItem(at: tempDest)
                 }
             } catch is CancellationError {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    self.activeDecryptFlags.removeValue(forKey: meta.id)
+                    if self.activeDecryptTokens[meta.id] == attemptToken {
+                        self.activeDecryptFlags.removeValue(forKey: meta.id)
+                        self.activeDecryptTokens.removeValue(forKey: meta.id)
+                    }
                     if self.userCancelledDecryptIDs.remove(meta.id) != nil {
                         self.pendingDecrypts.removeValue(forKey: meta.jobID)
                         self.savePendingDecrypts()
@@ -976,14 +1038,51 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     }
                 }
             } catch {
-                try? FileManager.default.removeItem(at: encURL)
+                let nsErr = error as NSError
+                let isRecoverable = (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileWriteOutOfSpaceError)
+                    || (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOSPC))
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.activeDecryptTokens[meta.id] == attemptToken else { return }
                     self.activeDecryptFlags.removeValue(forKey: meta.id)
+                    self.activeDecryptTokens.removeValue(forKey: meta.id)
                     self.userCancelledDecryptIDs.remove(meta.id)
-                    self.pendingDecrypts.removeValue(forKey: meta.jobID)
-                    self.savePendingDecrypts()
-                    self.activeDownloads.removeAll { $0.id == meta.id }
+                    if isRecoverable {
+                        // Preserve .enc and record paused state so the user can retry after freeing space.
+                        let written = self.activeDownloads.first(where: { $0.id == meta.id })?.bytesWritten ?? 0
+                        let total = self.activeDownloads.first(where: { $0.id == meta.id })?.totalBytes ?? 0
+                        let fakeMeta = PendingDownloadMeta(
+                            jobID: meta.jobID,
+                            id: meta.id,
+                            serverID: meta.serverID,
+                            serverName: meta.serverName,
+                            path: meta.path,
+                            name: meta.name,
+                            fileExtension: meta.fileExtension,
+                            isVideo: meta.isVideo,
+                            isImage: meta.isImage,
+                            expectedSize: total,
+                            cryptProfileID: meta.cryptProfileID,
+                            cryptRetriedAuth: false,
+                            resumeAttempt: 0
+                        )
+                        self.pausedDownloads[meta.id] = PausedDownloadRecord(
+                            meta: fakeMeta,
+                            bytesWritten: written,
+                            totalBytes: total,
+                            resumeFileName: nil,
+                            isLocalDecrypt: true
+                        )
+                        self.savePausedDownloads()
+                        if let idx = self.activeDownloads.firstIndex(where: { $0.id == meta.id }) {
+                            self.activeDownloads[idx].isPaused = true
+                            self.activeDownloads[idx].failedMessage = "磁盘空间不足，释放空间后可重试"
+                        }
+                    } else {
+                        try? FileManager.default.removeItem(at: encURL)
+                        self.pendingDecrypts.removeValue(forKey: meta.jobID)
+                        self.savePendingDecrypts()
+                        self.activeDownloads.removeAll { $0.id == meta.id }
+                    }
                     self.lastErrorMessage = "「\(meta.name)」本地解密失败：\(error.localizedDescription)"
                     AppLogger.shared.error("Offline", "Crypt decrypt error name=\(meta.name): \(error.localizedDescription)")
                 }

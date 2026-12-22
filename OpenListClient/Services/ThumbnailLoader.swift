@@ -29,39 +29,111 @@ actor ThumbnailFailureTracker {
 }
 
 actor InFlightThumbnailRegistry {
-    private var tasks: [String: Task<UIImage?, Never>] = [:]
+    private struct Entry {
+        let task: Task<UIImage?, Never>
+        var waiters: Int
+    }
+    private var entries: [String: Entry] = [:]
 
-    func getOrCreate(key: String, work: @escaping () async -> UIImage?) async -> UIImage? {
-        if let existing = tasks[key] {
-            return await existing.value
+    func getOrCreate(key: String, work: @escaping @Sendable () async -> UIImage?) async -> UIImage? {
+        if Task.isCancelled { return nil }
+        let task: Task<UIImage?, Never>
+        if var existing = entries[key] {
+            existing.waiters += 1
+            entries[key] = existing
+            task = existing.task
+        } else {
+            let newTask = Task { await work() }
+            entries[key] = Entry(task: newTask, waiters: 1)
+            task = newTask
         }
-        let task = Task {
-            await work()
+
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { await self.cancelWaiter(key: key, task: task) }
         }
-        tasks[key] = task
-        let result = await task.value
-        tasks.removeValue(forKey: key)
+        finishWaiter(key: key, task: task)
         return result
+    }
+
+    private func cancelWaiter(key: String, task: Task<UIImage?, Never>) {
+        guard var entry = entries[key], entry.task == task else { return }
+        entry.waiters = max(0, entry.waiters - 1)
+        if entry.waiters == 0 {
+            entry.task.cancel()
+            entries.removeValue(forKey: key)
+        } else {
+            entries[key] = entry
+        }
+    }
+
+    private func finishWaiter(key: String, task: Task<UIImage?, Never>) {
+        guard let entry = entries[key], entry.task == task else { return }
+        let remaining = max(0, entry.waiters - 1)
+        if remaining == 0 {
+            entries.removeValue(forKey: key)
+        } else {
+            var updated = entry
+            updated.waiters = remaining
+            entries[key] = updated
+        }
     }
 }
 
 actor InFlightFullImageRegistry {
-    private var tasks: [String: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>] = [:]
+    private struct Entry {
+        let task: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>
+        var waiters: Int
+    }
+    private var entries: [String: Entry] = [:]
 
     func getOrCreate(
         key: String,
-        work: @escaping () async -> (image: UIImage, exif: PhotoEXIFInfo)?
+        work: @escaping @Sendable () async -> (image: UIImage, exif: PhotoEXIFInfo)?
     ) async -> (image: UIImage, exif: PhotoEXIFInfo)? {
-        if let existing = tasks[key] {
-            return await existing.value
+        if Task.isCancelled { return nil }
+        let task: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>
+        if var existing = entries[key] {
+            existing.waiters += 1
+            entries[key] = existing
+            task = existing.task
+        } else {
+            let newTask = Task { await work() }
+            entries[key] = Entry(task: newTask, waiters: 1)
+            task = newTask
         }
-        let task = Task {
-            await work()
+
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { await self.cancelWaiter(key: key, task: task) }
         }
-        tasks[key] = task
-        let result = await task.value
-        tasks.removeValue(forKey: key)
+        finishWaiter(key: key, task: task)
         return result
+    }
+
+    private func cancelWaiter(key: String, task: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>) {
+        guard var entry = entries[key], entry.task == task else { return }
+        entry.waiters = max(0, entry.waiters - 1)
+        if entry.waiters == 0 {
+            entry.task.cancel()
+            entries.removeValue(forKey: key)
+        } else {
+            entries[key] = entry
+        }
+    }
+
+    private func finishWaiter(key: String, task: Task<(image: UIImage, exif: PhotoEXIFInfo)?, Never>) {
+        guard let entry = entries[key], entry.task == task else { return }
+        let remaining = max(0, entry.waiters - 1)
+        if remaining == 0 {
+            entries.removeValue(forKey: key)
+        } else {
+            var updated = entry
+            updated.waiters = remaining
+            entries[key] = updated
+        }
     }
 }
 
@@ -183,35 +255,41 @@ final class ThumbnailLoader {
 
         // 0. If a paired same-stem cover image exists in the same folder, load it first
         //    (sharp cover, tiny read, zero AVAssetImageGenerator seek, zero black frame).
+        //    Route through failureTracker + inFlightRegistry and alias memory-only on the video key
+        //    to avoid duplicate downloads and double JPEG disk writes.
         if object.isVideo, let sibling = siblingCover, sibling.object.isImage {
             let siblingKey = Self.cacheKey(serverID: serverID, path: sibling.path, object: sibling.object)
             if let cachedSibling = cache.image(forKey: siblingKey) {
-                cache.store(cachedSibling, forKey: key)
+                cache.storeMemoryOnly(cachedSibling, forKey: key)
                 return cachedSibling
             }
-            if let sidecarImage = await performLoadThumbnail(
-                key: siblingKey,
-                serverID: serverID,
-                serverBase: serverBase,
-                token: token,
-                path: sibling.path,
-                folderPassword: folderPassword,
-                object: sibling.object,
-                autoExtractVideoCover: false,
-                videoThumbFraction: videoThumbFraction,
-                cryptContext: cryptContext,
-                siblingCover: nil
-            ) {
-                cache.store(sidecarImage, forKey: key)
-                AppLogger.shared.debug("Thumb", "Sibling sidecar cover ok video=\(path)")
-                return sidecarImage
+            if !(await failureTracker.isFailed(siblingKey)) {
+                let sidecarImage = await inFlightRegistry.getOrCreate(key: siblingKey) { [weak self] in
+                    guard let self else { return nil }
+                    return await self.performLoadThumbnail(
+                        key: siblingKey,
+                        serverID: serverID,
+                        serverBase: serverBase,
+                        token: token,
+                        path: sibling.path,
+                        folderPassword: folderPassword,
+                        object: sibling.object,
+                        autoExtractVideoCover: false,
+                        videoThumbFraction: videoThumbFraction,
+                        cryptContext: cryptContext,
+                        siblingCover: nil
+                    )
+                }
+                if let sidecarImage {
+                    cache.storeMemoryOnly(sidecarImage, forKey: key)
+                    AppLogger.shared.debug("Thumb", "Sibling sidecar cover ok video=\(path)")
+                    return sidecarImage
+                }
             }
         }
 
-        // 0. If an offline local file exists, generate cover locally without touching the network.
-        let localFile = await MainActor.run {
-            OfflineManager.shared.localURL(serverID: serverID, path: path)
-        }
+        // 0.5. If an offline local file exists, generate cover locally without touching the network.
+        let localFile = OfflineManager.shared.localURLFast(serverID: serverID, path: path)
         if let localFile {
             if object.isImage, let data = try? Data(contentsOf: localFile),
                let img = Self.downsample(data: data, maxPixelSize: 640) {
@@ -440,16 +518,17 @@ final class ThumbnailLoader {
         return await inFlightFullImageRegistry.getOrCreate(key: dedupKey) { [weak self] in
             guard let self else { return nil }
             if let ctx = cryptContext {
-                if let data = try? await CryptLocalProxyServer.shared.fetchDecryptedData(
-                    server: ctx.server,
-                    adminToken: ctx.adminToken,
-                    virtualPath: path,
-                    filename: (path as NSString).lastPathComponent,
-                    profile: ctx.profile,
-                    password: ctx.password,
-                    salt: ctx.salt,
-                    maxBytes: 40 * 1024 * 1024
-                ) {
+                do {
+                    let data = try await CryptLocalProxyServer.shared.fetchDecryptedData(
+                        server: ctx.server,
+                        adminToken: ctx.adminToken,
+                        virtualPath: path,
+                        filename: (path as NSString).lastPathComponent,
+                        profile: ctx.profile,
+                        password: ctx.password,
+                        salt: ctx.salt,
+                        maxBytes: 40 * 1024 * 1024
+                    )
                     let exif = ImageMetadataParser.parse(data: data)
                     if Self.isAnimatedGIF(data: data), let animated = Self.decodeAnimatedGIF(data: data) {
                         AppLogger.shared.info("Crypt", "Direct full GIF ok path=\(path)")
@@ -459,7 +538,11 @@ final class ThumbnailLoader {
                         AppLogger.shared.info("Crypt", "Direct full image ok path=\(path) bytes=\(data.count)")
                         return (img, exif)
                     }
+                } catch {
+                    AppLogger.shared.warn("Crypt", "Direct full image failed path=\(path): \(error.localizedDescription)")
                 }
+                // Never fall back to OpenList VPS proxy for Crypt images (preserves zero-VPS-traffic).
+                return nil
             }
             guard let url = await self.resolveStreamURL(
                 serverBase: serverBase,
@@ -659,11 +742,25 @@ final class ThumbnailLoader {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let count = CGImageSourceGetCount(source)
         guard count > 1 else { return nil }
-        let maxFrames = min(count, 120)
+        let maxFrames = min(count, 100)
+        let maxPixelSize: CGFloat = 1024
+        let maxDecodedBytes: Int64 = 128 * 1024 * 1024 // Cap uncompressed RAM at ~128 MB
+        var usedBytes: Int64 = 0
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
         var frames: [UIImage] = []
         var totalDuration: Double = 0
         for i in 0..<maxFrames {
-            guard let cg = CGImageSourceCreateImageAtIndex(source, i, nil) else { continue }
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(source, i, thumbOptions as CFDictionary) else { continue }
+            let frameBytes = Int64(cg.width) * Int64(cg.height) * 4
+            if usedBytes + frameBytes > maxDecodedBytes, !frames.isEmpty {
+                break
+            }
+            usedBytes += frameBytes
             var frameDuration = 0.1
             if let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any],
                let gifProps = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {

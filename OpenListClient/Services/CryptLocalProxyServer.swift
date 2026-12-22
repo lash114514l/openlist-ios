@@ -139,17 +139,19 @@ actor CryptFileSession {
         var data = Data()
         var httpResp: HTTPURLResponse?
         var authRetried = false
+        var transientAttempt = 0
         var activeURL = directURL
         var activeHeaders = headers
 
-        for attempt in 1...3 {
+        while true {
+            try Task.checkCancellation()
             var req = URLRequest(url: activeURL)
             req.timeoutInterval = 20
             req.setValue("bytes=0-\(initialEnd)", forHTTPHeaderField: "Range")
             for (k, v) in activeHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
             do {
-                let (d, resp) = try await httpSession.data(for: req)
+                let (d, resp) = try await Self.fetchBoundedRangeData(session: httpSession, request: req, expectedMaxBytes: initialEnd + 1)
                 guard let http = resp as? HTTPURLResponse else {
                     throw OpenListAPIError.httpStatus(-1, "直连响应异常")
                 }
@@ -165,8 +167,9 @@ actor CryptFileSession {
                         continue
                     }
                 }
-                if (http.statusCode == 429 || http.statusCode == 500 || http.statusCode == 502 || http.statusCode == 503 || http.statusCode == 504), attempt < 3 {
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 200_000_000)
+                if (http.statusCode == 429 || http.statusCode == 500 || http.statusCode == 502 || http.statusCode == 503 || http.statusCode == 504), transientAttempt < 2 {
+                    transientAttempt += 1
+                    try await Task.sleep(nanoseconds: UInt64(transientAttempt) * 200_000_000)
                     continue
                 }
                 guard (200...299).contains(http.statusCode) else {
@@ -176,8 +179,10 @@ actor CryptFileSession {
                 httpResp = http
                 break
             } catch {
-                if attempt < 3, Self.isTransientNetworkError(error), !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 200_000_000)
+                if error is CancellationError || Task.isCancelled { throw error }
+                if transientAttempt < 2, Self.isTransientNetworkError(error) {
+                    transientAttempt += 1
+                    try await Task.sleep(nanoseconds: UInt64(transientAttempt) * 200_000_000)
                     continue
                 }
                 throw error
@@ -320,16 +325,24 @@ actor CryptFileSession {
         }
 
         var authRetried = false
+        var transientAttempt = 0
         var ctData = Data()
         var succeeded = false
-        for attempt in 1...3 {
+        let expectedBytes = Int(encEndExcl - encStart)
+        while true {
+            try Task.checkCancellation()
             var req = URLRequest(url: meta.directURL)
             req.timeoutInterval = 35
             req.setValue("bytes=\(encStart)-\(encEndExcl - 1)", forHTTPHeaderField: "Range")
             for (k, v) in meta.headers { req.setValue(v, forHTTPHeaderField: k) }
 
             do {
-                let (data, resp) = try await httpSession.data(for: req)
+                let (data, resp) = try await Self.fetchBoundedRangeData(
+                    session: httpSession,
+                    request: req,
+                    expectedMaxBytes: expectedBytes,
+                    rejectUnrequestedFullBodyAtZero: encStart == 0
+                )
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
                 if (status == 401 || status == 403) && !authRetried {
                     authRetried = true
@@ -337,8 +350,9 @@ actor CryptFileSession {
                     meta = try await ensureMetadata(forceRefreshLink: true)
                     continue
                 }
-                if (status == 429 || status == 500 || status == 502 || status == 503 || status == 504), attempt < 3 {
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 250_000_000)
+                if (status == 429 || status == 500 || status == 502 || status == 503 || status == 504), transientAttempt < 2 {
+                    transientAttempt += 1
+                    try await Task.sleep(nanoseconds: UInt64(transientAttempt) * 250_000_000)
                     continue
                 }
                 guard status == 206 || status == 200 else {
@@ -351,9 +365,11 @@ actor CryptFileSession {
                 succeeded = true
                 break
             } catch {
-                if attempt < 3, Self.isTransientNetworkError(error), !Task.isCancelled {
-                    AppLogger.shared.warn("Crypt", "Transient block error, retry \(attempt)/2: \(error.localizedDescription)")
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 250_000_000)
+                if error is CancellationError || Task.isCancelled { throw error }
+                if transientAttempt < 2, Self.isTransientNetworkError(error) {
+                    transientAttempt += 1
+                    AppLogger.shared.warn("Crypt", "Transient block error, retry \(transientAttempt)/2: \(error.localizedDescription)")
+                    try await Task.sleep(nanoseconds: UInt64(transientAttempt) * 250_000_000)
                     continue
                 }
                 throw error
@@ -377,6 +393,39 @@ actor CryptFileSession {
             offset += expectedCT
         }
         lastFetchedEndBlock = endBlock
+    }
+
+    private static func fetchBoundedRangeData(
+        session: URLSession,
+        request: URLRequest,
+        expectedMaxBytes: Int,
+        rejectUnrequestedFullBodyAtZero: Bool = false
+    ) async throws -> (Data, URLResponse) {
+        let (bytes, resp) = try await session.bytes(for: request)
+        guard let http = resp as? HTTPURLResponse else {
+            return (Data(), resp)
+        }
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            // Do not buffer arbitrary error bodies.
+            return (Data(), resp)
+        }
+        let hardLimit = max(expectedMaxBytes, 64 * 1024)
+        if http.statusCode == 200 {
+            let cl = http.expectedContentLength
+            if cl > Int64(hardLimit) && (rejectUnrequestedFullBodyAtZero || expectedMaxBytes <= 512 * 1024) {
+                throw NSError(domain: "CryptProxy", code: 6, userInfo: [NSLocalizedDescriptionKey: "上游忽略 Range 返回了完整大文件"])
+            }
+        }
+        var out = Data()
+        out.reserveCapacity(min(hardLimit, 2 * 1024 * 1024))
+        for try await byte in bytes {
+            if Task.isCancelled { throw CancellationError() }
+            if out.count >= hardLimit {
+                break
+            }
+            out.append(byte)
+        }
+        return (out, resp)
     }
 
     private static func isTransientNetworkError(_ error: Error) -> Bool {
@@ -454,6 +503,8 @@ final class CryptLocalProxyServer: @unchecked Sendable {
     private let lock = NSLock()
     private var listener: NWListener?
     private var port: UInt16 = 0
+    private var isStartingListener: Bool = false
+    private var listenerWaiters: [CheckedContinuation<UInt16, Error>] = []
     private var sessions: [String: CryptFileSession] = [:]
     private var sessionOrder: [String] = []
     private let maxSessions = 12
@@ -545,17 +596,8 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         let meta = try await session.ensureMetadata()
         let end = min(meta.plaintextSize - 1, Int64(maxBytes - 1))
         guard end >= 0 else { return Data() }
-        var out = Data()
-        out.reserveCapacity(Int(end + 1))
-        var cursor: Int64 = 0
-        while cursor <= end {
-            try Task.checkCancellation()
-            let batchEnd = min(end, cursor + chunkBatchBytes - 1)
-            let chunk = try await session.readDecryptedRange(start: cursor, endInclusive: batchEnd)
-            out.append(chunk)
-            cursor = batchEnd + 1
-        }
-        return out
+        // Fetch remaining cover/image bytes in a single Range request instead of serial 1 MiB RTTs.
+        return try await session.readDecryptedRange(start: 0, endInclusive: end)
     }
 
     func downloadDecryptedToFile(
@@ -643,36 +685,67 @@ final class CryptLocalProxyServer: @unchecked Sendable {
                     continuation.resume(returning: existing)
                     return
                 }
+                self.listenerWaiters.append(continuation)
+                if self.isStartingListener {
+                    self.lock.unlock()
+                    return
+                }
+                self.isStartingListener = true
                 self.lock.unlock()
+
+                let finishAll: (Result<UInt16, Error>) -> Void = { [weak self] result in
+                    guard let self else { return }
+                    self.lock.lock()
+                    self.isStartingListener = false
+                    let waiters = self.listenerWaiters
+                    self.listenerWaiters.removeAll()
+                    self.lock.unlock()
+                    for w in waiters {
+                        switch result {
+                        case .success(let p): w.resume(returning: p)
+                        case .failure(let e): w.resume(throwing: e)
+                        }
+                    }
+                }
 
                 let params = NWParameters.tcp
                 params.acceptLocalOnly = true
                 params.allowLocalEndpointReuse = true
                 do {
                     let nwListener = try NWListener(using: params, on: .any)
-                    var resumed = false
+                    self.lock.lock()
+                    self.listener = nwListener
+                    self.lock.unlock()
+
                     nwListener.stateUpdateHandler = { [weak self] state in
                         guard let self else { return }
                         switch state {
                         case .ready:
                             let boundPort = nwListener.port?.rawValue ?? 0
-                            self.lock.lock()
-                            self.listener = nwListener
-                            self.port = boundPort
-                            self.lock.unlock()
-                            if !resumed {
-                                resumed = true
-                                continuation.resume(returning: boundPort)
+                            if boundPort > 0 {
+                                self.lock.lock()
+                                self.port = boundPort
+                                self.lock.unlock()
+                                finishAll(.success(boundPort))
+                            } else {
+                                self.lock.lock()
+                                self.listener = nil
+                                self.port = 0
+                                self.lock.unlock()
+                                finishAll(.failure(NSError(domain: "CryptProxy", code: 21, userInfo: [NSLocalizedDescriptionKey: "本地代理端口绑定失败"])))
                             }
                         case .failed(let err):
                             self.lock.lock()
                             self.listener = nil
                             self.port = 0
                             self.lock.unlock()
-                            if !resumed {
-                                resumed = true
-                                continuation.resume(throwing: err)
-                            }
+                            finishAll(.failure(err))
+                        case .cancelled:
+                            self.lock.lock()
+                            self.listener = nil
+                            self.port = 0
+                            self.lock.unlock()
+                            finishAll(.failure(CancellationError()))
                         default:
                             break
                         }
@@ -682,7 +755,11 @@ final class CryptLocalProxyServer: @unchecked Sendable {
                     }
                     nwListener.start(queue: self.queue)
                 } catch {
-                    continuation.resume(throwing: error)
+                    self.lock.lock()
+                    self.listener = nil
+                    self.port = 0
+                    self.lock.unlock()
+                    finishAll(.failure(error))
                 }
             }
         }

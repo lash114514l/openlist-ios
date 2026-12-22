@@ -277,6 +277,7 @@ struct RecentView: View {
                         }
                         guard let resolved = url else { return }
                         let tok = PathUtils.isSameOrigin(resolved, base) ? appState.token(for: server) : nil
+                        let cryptCtx = appState.cryptContext(for: server, path: item.path)
                         AudioPlayerManager.shared.play(queue: [
                             AudioTrackItem(
                                 serverID: server.id,
@@ -284,7 +285,8 @@ struct RecentView: View {
                                 path: item.path,
                                 title: item.name,
                                 url: resolved,
-                                sameOriginToken: tok
+                                sameOriginToken: tok,
+                                cryptContext: cryptCtx
                             )
                         ], startIndex: 0)
                     }

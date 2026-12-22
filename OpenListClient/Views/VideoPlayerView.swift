@@ -245,7 +245,7 @@ private final class VideoPlayerController: ObservableObject {
     func load(server: ServerConfig, directoryPath: String, object: OpenListObject, forceRestart: Bool = false) async {
         loadGeneration += 1
         let gen = loadGeneration
-        teardown(saveProgress: true)
+        teardownPlayerOnly(saveProgress: true)
 
         currentServer = server
         currentDirectory = directoryPath
@@ -529,6 +529,7 @@ private final class VideoPlayerController: ObservableObject {
     }
 
     func teardown(saveProgress: Bool) {
+        loadGeneration += 1
         teardownPlayerOnly(saveProgress: saveProgress)
     }
 
@@ -540,6 +541,7 @@ private final class VideoPlayerController: ObservableObject {
         forceRestart: Bool,
         isTranscode: Bool
     ) {
+        AudioPlayerManager.shared.pause()
         configureAudioSession()
 
         let token = appState?.token(for: server)
@@ -797,10 +799,19 @@ struct VideoPlayerView: View {
     let startIndex: Int
 
     @State private var overrideUseAether: Bool?
+    @State private var activeIndex: Int
+
+    init(server: ServerConfig, directoryPath: String, playlist: [OpenListObject], startIndex: Int) {
+        self.server = server
+        self.directoryPath = directoryPath
+        self.playlist = playlist
+        self.startIndex = startIndex
+        _activeIndex = State(initialValue: max(0, min(startIndex, max(0, playlist.count - 1))))
+    }
 
     private var useAether: Bool {
         if let overrideUseAether { return overrideUseAether }
-        let idx = max(0, min(startIndex, max(0, playlist.count - 1)))
+        let idx = max(0, min(activeIndex, max(0, playlist.count - 1)))
         let ext = playlist.indices.contains(idx) ? playlist[idx].fileExtension : ""
         return appState.builtInPlayerEngine.shouldUseAether(forExtension: ext)
     }
@@ -812,7 +823,8 @@ struct VideoPlayerView: View {
                     server: server,
                     directoryPath: directoryPath,
                     playlist: playlist,
-                    startIndex: startIndex,
+                    startIndex: activeIndex,
+                    onIndexChange: { activeIndex = $0 },
                     onSwitchToAVPlayer: {
                         overrideUseAether = false
                     }
@@ -822,7 +834,8 @@ struct VideoPlayerView: View {
                     server: server,
                     directoryPath: directoryPath,
                     playlist: playlist,
-                    startIndex: startIndex,
+                    startIndex: activeIndex,
+                    onIndexChange: { activeIndex = $0 },
                     onSwitchToAether: {
                         overrideUseAether = true
                     }
@@ -840,11 +853,14 @@ private struct AVVideoPlayerView: View {
     let directoryPath: String
     let playlist: [OpenListObject]
     let startIndex: Int
+    var onIndexChange: ((Int) -> Void)? = nil
     var onSwitchToAether: (() -> Void)? = nil
 
     @StateObject private var controller = VideoPlayerController()
     @StateObject private var downloader = VideoDownloadSaver()
     @State private var currentIndex: Int = 0
+    @State private var activeLoadTask: Task<Void, Never>?
+    @State private var activeTranscodeTask: Task<Void, Never>?
     @State private var showResumePill: Bool = false
     @State private var resumePillTask: Task<Void, Never>?
     @State private var showShareSheet: Bool = false
@@ -859,12 +875,14 @@ private struct AVVideoPlayerView: View {
         directoryPath: String,
         playlist: [OpenListObject],
         startIndex: Int,
+        onIndexChange: ((Int) -> Void)? = nil,
         onSwitchToAether: (() -> Void)? = nil
     ) {
         self.server = server
         self.directoryPath = directoryPath
         self.playlist = playlist
         self.startIndex = startIndex
+        self.onIndexChange = onIndexChange
         self.onSwitchToAether = onSwitchToAether
         _currentIndex = State(initialValue: max(0, min(startIndex, max(0, playlist.count - 1))))
     }
@@ -1038,7 +1056,7 @@ private struct AVVideoPlayerView: View {
                     }
                 }
             }
-            .onChange(of: rootGeo.size) { newSize in
+            .onChange(of: rootGeo.size) { _, newSize in
                 guard UIDevice.current.userInterfaceIdiom == .phone,
                       newSize.width > 0, newSize.height > 0 else { return }
                 let isLandscape = newSize.width > newSize.height
@@ -1059,18 +1077,23 @@ private struct AVVideoPlayerView: View {
             controller.onVideoEnded = {
                 if appState.autoPlayNext, currentIndex < playlist.count - 1 {
                     currentIndex += 1
-                    Task { await loadCurrentVideo() }
+                    onIndexChange?(currentIndex)
+                    activeLoadTask?.cancel()
+                    activeLoadTask = Task { await loadCurrentVideo() }
                 }
             }
-            Task { await loadCurrentVideo() }
+            activeLoadTask?.cancel()
+            activeLoadTask = Task { await loadCurrentVideo() }
         }
         .onDisappear {
+            activeLoadTask?.cancel()
+            activeTranscodeTask?.cancel()
             resumePillTask?.cancel()
-            OrientationHelper.request(landscape: false, allowAutoRotateAfter: false)
+            OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
             downloader.cancel()
             controller.teardown(saveProgress: true)
         }
-        .onChange(of: controller.resumedFromSeconds) { newValue in
+        .onChange(of: controller.resumedFromSeconds) { _, newValue in
             resumePillTask?.cancel()
             guard newValue != nil else {
                 showResumePill = false
@@ -1095,8 +1118,10 @@ private struct AVVideoPlayerView: View {
     private var portraitHeaderBar: some View {
         HStack(spacing: 12) {
             Button {
+                activeLoadTask?.cancel()
+                activeTranscodeTask?.cancel()
                 resumePillTask?.cancel()
-                OrientationHelper.request(landscape: false, allowAutoRotateAfter: false)
+                OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
                 downloader.cancel()
                 controller.teardown(saveProgress: true)
                 dismiss()
@@ -1176,6 +1201,8 @@ private struct AVVideoPlayerView: View {
                     Divider()
                     if let onSwitchToAether {
                         Button {
+                            activeLoadTask?.cancel()
+                            activeTranscodeTask?.cancel()
                             controller.teardown(saveProgress: true)
                             onSwitchToAether()
                         } label: {
@@ -1183,7 +1210,8 @@ private struct AVVideoPlayerView: View {
                         }
                     }
                     Button {
-                        Task { await controller.tryTranscodeFallback() }
+                        activeTranscodeTask?.cancel()
+                        activeTranscodeTask = Task { await controller.tryTranscodeFallback() }
                     } label: {
                         Label("尝试服务端 HLS 转码", systemImage: "wand.and.stars")
                     }
@@ -1393,7 +1421,9 @@ private struct AVVideoPlayerView: View {
             HStack(spacing: 12) {
                 Button {
                     currentIndex = max(0, currentIndex - 1)
-                    Task { await loadCurrentVideo() }
+                    onIndexChange?(currentIndex)
+                    activeLoadTask?.cancel()
+                    activeLoadTask = Task { await loadCurrentVideo() }
                 } label: {
                     Label("上一个", systemImage: "backward.fill")
                         .font(.subheadline.weight(.medium))
@@ -1405,7 +1435,9 @@ private struct AVVideoPlayerView: View {
 
                 Button {
                     currentIndex = min(playlist.count - 1, currentIndex + 1)
-                    Task { await loadCurrentVideo() }
+                    onIndexChange?(currentIndex)
+                    activeLoadTask?.cancel()
+                    activeLoadTask = Task { await loadCurrentVideo() }
                 } label: {
                     Label("下一个", systemImage: "forward.fill")
                         .font(.subheadline.weight(.medium))
@@ -1508,6 +1540,8 @@ private struct AVVideoPlayerView: View {
                 HStack(spacing: 8) {
                     if let onSwitchToAether {
                         Button("Aether 引擎") {
+                            activeLoadTask?.cancel()
+                            activeTranscodeTask?.cancel()
                             controller.teardown(saveProgress: true)
                             onSwitchToAether()
                         }
@@ -1516,7 +1550,8 @@ private struct AVVideoPlayerView: View {
                     }
                     if !controller.isUsingTranscode {
                         Button("云端转码") {
-                            Task { await controller.tryTranscodeFallback() }
+                            activeTranscodeTask?.cancel()
+                            activeTranscodeTask = Task { await controller.tryTranscodeFallback() }
                         }
                         .adaptiveGlassButton(prominent: onSwitchToAether == nil)
                         .controlSize(.small)

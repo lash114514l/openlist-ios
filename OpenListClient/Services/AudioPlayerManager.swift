@@ -39,6 +39,7 @@ final class AudioPlayerManager: ObservableObject {
     private var wasPlayingBeforeInterruption: Bool = false
     private var activeCryptSessionID: String?
     private var cryptResolveTask: Task<Void, Never>?
+    private var trackGeneration: Int = 0
 
     var currentTrack: AudioTrackItem? {
         guard queue.indices.contains(currentIndex) else { return nil }
@@ -59,7 +60,9 @@ final class AudioPlayerManager: ObservableObject {
     func resume() {
         guard let player else { return }
         errorMessage = nil
-        try? AVAudioSession.sharedInstance().setActive(true)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        try? session.setActive(true)
         player.play()
         isPlaying = true
         updateNowPlaying()
@@ -124,6 +127,8 @@ final class AudioPlayerManager: ObservableObject {
 
     private func startCurrentTrack() {
         guard let track = currentTrack else { return }
+        trackGeneration += 1
+        let gen = trackGeneration
         cleanupPlayer()
         errorMessage = nil
 
@@ -182,20 +187,16 @@ final class AudioPlayerManager: ObservableObject {
                         password: ctx.password,
                         salt: ctx.salt
                     )
-                    guard !Task.isCancelled, self.currentTrack?.id == trackID else {
+                    guard !Task.isCancelled, self.trackGeneration == gen, self.currentTrack?.id == trackID else {
                         CryptLocalProxyServer.shared.releaseSession(id: sid)
                         return
                     }
-                    await MainActor.run {
-                        self.activeCryptSessionID = sid
-                        self.mountAndPlayAsset(url: localURL, options: [:], track: track)
-                    }
+                    self.activeCryptSessionID = sid
+                    self.mountAndPlayAsset(url: localURL, options: [:], track: track)
                 } catch {
-                    guard !Task.isCancelled, self.currentTrack?.id == trackID else { return }
+                    guard !Task.isCancelled, self.trackGeneration == gen, self.currentTrack?.id == trackID else { return }
                     AppLogger.shared.warn("Audio", "Crypt direct audio failed, falling back to URL: \(error.localizedDescription)")
-                    await MainActor.run {
-                        self.mountAndPlayAsset(url: track.url, options: options, track: track)
-                    }
+                    self.mountAndPlayAsset(url: track.url, options: options, track: track)
                 }
             }
             return
@@ -246,9 +247,6 @@ final class AudioPlayerManager: ObservableObject {
                 if t.isFinite { self.currentTime = max(0, t) }
                 if let dur = p.currentItem.map({ CMTimeGetSeconds($0.duration) }), dur.isFinite, dur > 0 {
                     self.duration = dur
-                }
-                if p.timeControlStatus == .playing {
-                    self.updateNowPlaying()
                 }
             }
         }

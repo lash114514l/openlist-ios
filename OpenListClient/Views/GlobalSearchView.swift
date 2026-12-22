@@ -78,11 +78,24 @@ struct GlobalSearchView: View {
                             action: { Task { await runSearch(reset: true) } }
                         )
                     } else if hasSearched && filteredResults.isEmpty {
-                        EmptyStateView(
-                            systemImage: "doc.text.magnifyingglass",
-                            title: "未找到匹配结果",
-                            description: "请换个关键词，或在 OpenList 后台确认已构建搜索索引。"
-                        )
+                        if canLoadMore {
+                            EmptyStateView(
+                                systemImage: "line.3.horizontal.decrease.circle",
+                                title: "当前页没有匹配筛选条件的结果",
+                                description: "共找到 \(totalCount) 项，可继续加载下一页或切换筛选分类。",
+                                actionTitle: isSearching ? "加载中..." : "加载更多",
+                                action: {
+                                    guard !isSearching else { return }
+                                    Task { await runSearch(reset: false) }
+                                }
+                            )
+                        } else {
+                            EmptyStateView(
+                                systemImage: "doc.text.magnifyingglass",
+                                title: "未找到匹配结果",
+                                description: "请换个关键词，或在 OpenList 后台确认已构建搜索索引。"
+                            )
+                        }
                     } else if !hasSearched {
                         EmptyStateView(
                             systemImage: "sparkle.magnifyingglass",
@@ -134,14 +147,22 @@ struct GlobalSearchView: View {
                     }
                 }
             }
-            .searchable(text: $keyword, placement: .navigationBarDrawer(displayMode: .always), prompt: "输入文件名关键词")
+            .searchable(
+                text: $keyword,
+                placement: showCloseButton ? .navigationBarDrawer(displayMode: .always) : .automatic,
+                prompt: "输入文件名关键词"
+            )
             .onChange(of: keyword) { _, newValue in
                 debounceTask?.cancel()
                 let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else {
+                    searchGeneration += 1
                     results = []
                     cachedFilteredResults = []
+                    totalCount = 0
+                    errorMessage = nil
                     hasSearched = false
+                    isSearching = false
                     return
                 }
                 debounceTask = Task {
@@ -211,6 +232,17 @@ struct GlobalSearchView: View {
     }
 
     private func downloadSearchResultOffline(node: SearchResultNode, object: OpenListObject) async {
+        if let ctx = appState.cryptContext(for: server, path: node.fullPath) {
+            OfflineManager.shared.enqueueCryptDirect(
+                server: server,
+                path: node.fullPath,
+                object: object,
+                cryptContext: ctx
+            )
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            toastMessage = "已加入直连加密离线队列。"
+            return
+        }
         guard let url = await resolveURL(for: node) else {
             toastMessage = "无法获取下载地址。"
             return
@@ -228,8 +260,8 @@ struct GlobalSearchView: View {
 
     private var searchControls: some View {
         VStack(spacing: 10) {
-            AdaptiveGlassContainer(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                AdaptiveGlassContainer(spacing: 8) {
                     HStack(spacing: 8) {
                         ForEach(BrowserFilter.allCases) { f in
                             let selected = scopeFilter == f
@@ -253,6 +285,9 @@ struct GlobalSearchView: View {
 
                         Button {
                             searchCurrentSubtreeOnly.toggle()
+                            if hasSearched && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Task { await runSearch(reset: true) }
+                            }
                         } label: {
                             Label(
                                 searchCurrentSubtreeOnly ? "仅当前目录树" : "整个站点",

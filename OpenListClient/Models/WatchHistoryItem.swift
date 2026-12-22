@@ -24,7 +24,9 @@ struct WatchHistoryItem: Identifiable, Codable, Equatable {
     }
 
     func toObject() -> OpenListObject {
-        OpenListObject(
+        let leaf = (path as NSString).lastPathComponent
+        let raw = (!leaf.isEmpty && leaf != name) ? leaf : nil
+        return OpenListObject(
             name: name,
             size: size,
             isDir: false,
@@ -32,7 +34,8 @@ struct WatchHistoryItem: Identifiable, Codable, Equatable {
             created: lastOpenedAt,
             sign: sign,
             thumb: thumb,
-            type: isVideo ? OpenListFileKind.video.rawValue : OpenListFileKind.image.rawValue
+            type: isVideo ? OpenListFileKind.video.rawValue : OpenListFileKind.image.rawValue,
+            rawName: raw
         )
     }
 }
@@ -62,6 +65,8 @@ struct FavoriteItem: Identifiable, Codable, Equatable {
         } else {
             kind = OpenListFileKind.unknown.rawValue
         }
+        let leaf = (path as NSString).lastPathComponent
+        let raw = (!leaf.isEmpty && leaf != name) ? leaf : nil
         return OpenListObject(
             name: name,
             size: size,
@@ -70,7 +75,8 @@ struct FavoriteItem: Identifiable, Codable, Equatable {
             created: addedAt,
             sign: sign,
             thumb: thumb,
-            type: kind
+            type: kind,
+            rawName: raw
         )
     }
 }

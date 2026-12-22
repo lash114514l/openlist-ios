@@ -200,6 +200,17 @@ struct FileDetailFallbackSheet: View {
     }
 
     private func downloadOffline() async {
+        if let ctx = appState.cryptContext(for: server, path: filePath) {
+            OfflineManager.shared.enqueueCryptDirect(
+                server: server,
+                path: filePath,
+                object: object,
+                cryptContext: ctx
+            )
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            toastMessage = "已加入直连加密离线队列。"
+            return
+        }
         guard let url = await resolveURL() else {
             toastMessage = "无法获取下载地址。"
             return

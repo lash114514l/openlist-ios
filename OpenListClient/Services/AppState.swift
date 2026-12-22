@@ -85,6 +85,11 @@ final class AppState: ObservableObject {
 
     // Session-scoped folder passwords: serverID|path -> password
     private var folderPasswords: [String: String] = [:]
+    // In-memory Keychain caches so 120Hz scrolling never issues blocking XPC calls per cell.
+    private var tokenCache: [UUID: String] = [:]
+    private var tokenCacheLoaded: Set<UUID> = []
+    private var cryptPasswordCache: [UUID: String] = [:]
+    private var cryptSaltCache: [UUID: String] = [:]
     private let persistQueue = DispatchQueue(label: "com.openlistclient.appstate.persist", qos: .utility)
     private var historyPersistWorkItem: DispatchWorkItem?
     private var pendingHistorySnapshot: [WatchHistoryItem]?
@@ -152,7 +157,13 @@ final class AppState: ObservableObject {
 
     func token(for server: ServerConfig) -> String? {
         guard server.authMode != .guest else { return nil }
-        return KeychainStore.get(KeychainStore.tokenKey(serverID: server.id))
+        if tokenCacheLoaded.contains(server.id) {
+            return tokenCache[server.id]
+        }
+        let fetched = KeychainStore.get(KeychainStore.tokenKey(serverID: server.id))
+        tokenCacheLoaded.insert(server.id)
+        if let fetched { tokenCache[server.id] = fetched }
+        return fetched
     }
 
     func api(for server: ServerConfig) -> OpenListAPI? {
@@ -169,6 +180,8 @@ final class AppState: ObservableObject {
         if config.authMode == .guest {
             KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
             KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
+            tokenCache.removeValue(forKey: config.id)
+            tokenCacheLoaded.insert(config.id)
         } else {
             if config.authMode == .token {
                 KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
@@ -177,9 +190,12 @@ final class AppState: ObservableObject {
                 let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
+                    tokenCache.removeValue(forKey: config.id)
                 } else {
                     KeychainStore.set(trimmed, for: KeychainStore.tokenKey(serverID: config.id))
+                    tokenCache[config.id] = trimmed
                 }
+                tokenCacheLoaded.insert(config.id)
             }
             if let password, config.authMode == .password {
                 if password.isEmpty {
@@ -195,6 +211,8 @@ final class AppState: ObservableObject {
 
     func updateToken(_ token: String, for serverID: UUID) {
         KeychainStore.set(token, for: KeychainStore.tokenKey(serverID: serverID))
+        tokenCache[serverID] = token
+        tokenCacheLoaded.insert(serverID)
         objectWillChange.send()
     }
 
@@ -202,10 +220,14 @@ final class AppState: ObservableObject {
         servers.removeAll { $0.id == config.id }
         KeychainStore.delete(KeychainStore.tokenKey(serverID: config.id))
         KeychainStore.delete(KeychainStore.passwordKey(serverID: config.id))
+        tokenCache.removeValue(forKey: config.id)
+        tokenCacheLoaded.remove(config.id)
         let removedProfiles = cryptProfiles.filter { $0.serverID == config.id }
         for p in removedProfiles {
             KeychainStore.delete(KeychainStore.cryptPasswordKey(profileID: p.id))
             KeychainStore.delete(KeychainStore.cryptSaltKey(profileID: p.id))
+            cryptPasswordCache.removeValue(forKey: p.id)
+            cryptSaltCache.removeValue(forKey: p.id)
         }
         cryptProfiles.removeAll { $0.serverID == config.id }
         persistCryptProfiles()
@@ -255,12 +277,13 @@ final class AppState: ObservableObject {
         path: String,
         object: OpenListObject,
         positionSeconds: Double = 0,
-        durationSeconds: Double = 0
+        durationSeconds: Double = 0,
+        resetPosition: Bool = false
     ) {
         let normalized = PathUtils.normalizePath(path)
         let id = "\(server.id.uuidString)|\(normalized)"
         let existing = history.first(where: { $0.id == id })
-        let nextPos = positionSeconds > 0 ? positionSeconds : (existing?.positionSeconds ?? 0)
+        let nextPos: Double = resetPosition ? 0 : (positionSeconds > 0 ? positionSeconds : (existing?.positionSeconds ?? 0))
         let nextDur = durationSeconds > 0 ? durationSeconds : (existing?.durationSeconds ?? 0)
         let updated = WatchHistoryItem(
             serverID: server.id,
@@ -276,7 +299,8 @@ final class AppState: ObservableObject {
             lastOpenedAt: Date()
         )
         // Avoid broadcasting full AppState objectWillChange for tiny periodic ticks on the head item.
-        if let head = history.first, head.id == id,
+        if !resetPosition,
+           let head = history.first, head.id == id,
            let dur = (nextDur > 0 ? nextDur : nil),
            abs(nextPos - head.positionSeconds) < max(2.0, dur * 0.015),
            abs(nextDur - head.durationSeconds) < 1.0,
@@ -321,11 +345,17 @@ final class AppState: ObservableObject {
     }
 
     func clearHistory() {
+        historyPersistWorkItem?.cancel()
+        historyPersistWorkItem = nil
+        pendingHistorySnapshot = nil
         history.removeAll()
         persistHistory()
     }
 
     func removeHistoryItem(_ item: WatchHistoryItem) {
+        historyPersistWorkItem?.cancel()
+        historyPersistWorkItem = nil
+        pendingHistorySnapshot = nil
         history.removeAll { $0.id == item.id }
         persistHistory()
     }
@@ -382,15 +412,19 @@ final class AppState: ObservableObject {
         if let password {
             if password.isEmpty {
                 KeychainStore.delete(KeychainStore.cryptPasswordKey(profileID: profile.id))
+                cryptPasswordCache[profile.id] = ""
             } else {
                 KeychainStore.set(password, for: KeychainStore.cryptPasswordKey(profileID: profile.id))
+                cryptPasswordCache[profile.id] = password
             }
         }
         if let salt {
             if salt.isEmpty {
                 KeychainStore.delete(KeychainStore.cryptSaltKey(profileID: profile.id))
+                cryptSaltCache[profile.id] = ""
             } else {
                 KeychainStore.set(salt, for: KeychainStore.cryptSaltKey(profileID: profile.id))
+                cryptSaltCache[profile.id] = salt
             }
         }
         RcloneCryptEngine.clearCache()
@@ -401,16 +435,24 @@ final class AppState: ObservableObject {
         cryptProfiles.removeAll { $0.id == profile.id }
         KeychainStore.delete(KeychainStore.cryptPasswordKey(profileID: profile.id))
         KeychainStore.delete(KeychainStore.cryptSaltKey(profileID: profile.id))
+        cryptPasswordCache.removeValue(forKey: profile.id)
+        cryptSaltCache.removeValue(forKey: profile.id)
         RcloneCryptEngine.clearCache()
         persistCryptProfiles()
     }
 
     func cryptPassword(for profileID: UUID) -> String {
-        KeychainStore.get(KeychainStore.cryptPasswordKey(profileID: profileID)) ?? ""
+        if let cached = cryptPasswordCache[profileID] { return cached }
+        let fetched = KeychainStore.get(KeychainStore.cryptPasswordKey(profileID: profileID)) ?? ""
+        cryptPasswordCache[profileID] = fetched
+        return fetched
     }
 
     func cryptSalt(for profileID: UUID) -> String {
-        KeychainStore.get(KeychainStore.cryptSaltKey(profileID: profileID)) ?? ""
+        if let cached = cryptSaltCache[profileID] { return cached }
+        let fetched = KeychainStore.get(KeychainStore.cryptSaltKey(profileID: profileID)) ?? ""
+        cryptSaltCache[profileID] = fetched
+        return fetched
     }
 
     func matchingCryptProfile(serverID: UUID, path: String) -> CryptProfile? {

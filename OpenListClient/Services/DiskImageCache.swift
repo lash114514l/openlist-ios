@@ -61,6 +61,11 @@ final class DiskImageCache {
         }
     }
 
+    func storeMemoryOnly(_ image: UIImage, forKey key: String) {
+        let cost = Int(image.size.width * image.size.height * 4)
+        memory.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
     func remove(forKey key: String) {
         memory.removeObject(forKey: key as NSString)
         ioQueue.async { [weak self] in

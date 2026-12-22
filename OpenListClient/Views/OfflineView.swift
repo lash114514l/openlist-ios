@@ -165,12 +165,15 @@ struct OfflineSectionView: View {
                                     let url = offline.localURL(for: record)
                                     if record.isVideo {
                                         if let server = appState.servers.first(where: { $0.id == record.serverID }) {
+                                            let leaf = (record.path as NSString).lastPathComponent
+                                            let raw = (!leaf.isEmpty && leaf != record.name) ? leaf : nil
                                             let obj = OpenListObject(
                                                 name: record.name,
                                                 size: record.sizeBytes,
                                                 isDir: false,
                                                 modified: record.downloadedAt,
-                                                type: OpenListFileKind.video.rawValue
+                                                type: OpenListFileKind.video.rawValue,
+                                                rawName: raw
                                             )
                                             theaterVideo = VideoPresentation(
                                                 server: server,

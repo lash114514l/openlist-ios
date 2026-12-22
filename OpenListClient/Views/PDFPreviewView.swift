@@ -176,14 +176,24 @@ struct PDFPreviewView: View {
                         }
                         if let remote = remoteURLForOffline, !remote.isFileURL {
                             Button {
-                                OfflineManager.shared.enqueue(
-                                    server: server,
-                                    path: filePath,
-                                    object: object,
-                                    remoteURL: remote,
-                                    token: appState.token(for: server)
-                                )
-                                showToast("已加入离线下载队列")
+                                if let ctx = appState.cryptContext(for: server, path: filePath) {
+                                    OfflineManager.shared.enqueueCryptDirect(
+                                        server: server,
+                                        path: filePath,
+                                        object: object,
+                                        cryptContext: ctx
+                                    )
+                                    showToast("已加入直连加密离线队列")
+                                } else {
+                                    OfflineManager.shared.enqueue(
+                                        server: server,
+                                        path: filePath,
+                                        object: object,
+                                        remoteURL: remote,
+                                        token: appState.token(for: server)
+                                    )
+                                    showToast("已加入离线下载队列")
+                                }
                             } label: {
                                 Label("下载离线缓存", systemImage: "arrow.down.circle")
                             }

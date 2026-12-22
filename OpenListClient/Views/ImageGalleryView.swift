@@ -2,11 +2,6 @@ import SwiftUI
 import UIKit
 import MapKit
 
-private struct MapPinItem: Identifiable {
-    let id = UUID()
-    let coordinate: CLLocationCoordinate2D
-}
-
 struct ImageGalleryView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
@@ -32,6 +27,7 @@ struct ImageGalleryView: View {
     @State private var prefetchTasks: [String: Task<Void, Never>] = [:]
     @State private var currentPageZoomed: Bool = false
     @State private var dragOffsetY: CGFloat = 0
+    @State private var isVerticalDismissDrag: Bool = false
 
     init(server: ServerConfig, directoryPath: String, images: [OpenListObject], startIndex: Int) {
         self.server = server
@@ -102,16 +98,24 @@ struct ImageGalleryView: View {
                         guard !currentPageZoomed else { return }
                         let dy = value.translation.height
                         let dx = abs(value.translation.width)
-                        if dy > 16 && dy > dx * 1.4 {
-                            dragOffsetY = dy
+                        if !isVerticalDismissDrag {
+                            guard dy > 16 && dy > dx * 1.4 else { return }
+                            isVerticalDismissDrag = true
                         }
+                        dragOffsetY = max(0, dy)
                     }
                     .onEnded { value in
-                        guard !currentPageZoomed else {
-                            if dragOffsetY != 0 { dragOffsetY = 0 }
+                        let wasVertical = isVerticalDismissDrag
+                        isVerticalDismissDrag = false
+                        guard !currentPageZoomed, wasVertical else {
+                            if dragOffsetY != 0 {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                    dragOffsetY = 0
+                                }
+                            }
                             return
                         }
-                        if dragOffsetY > 120 || value.predictedEndTranslation.height > 260 {
+                        if dragOffsetY > 120 || (value.translation.height > 60 && value.predictedEndTranslation.height > 260) {
                             stopSlideshow()
                             cancelPrefetchTasks()
                             dismiss()
@@ -162,9 +166,11 @@ struct ImageGalleryView: View {
             stopSlideshow()
             cancelPrefetchTasks()
         }
-        .onChange(of: currentIndex) { _ in
+        .onChange(of: currentIndex) { _, _ in
             currentPageZoomed = false
             dragOffsetY = 0
+            isVerticalDismissDrag = false
+            pruneMemoryCaches()
             recordCurrentImage()
             prefetchAdjacentImages()
         }
@@ -308,7 +314,7 @@ struct ImageGalleryView: View {
             .onAppear {
                 proxy.scrollTo(currentIndex, anchor: .center)
             }
-            .onChange(of: currentIndex) { newIdx in
+            .onChange(of: currentIndex) { _, newIdx in
                 withAnimation(.easeInOut(duration: 0.22)) {
                     proxy.scrollTo(newIdx, anchor: .center)
                 }
@@ -444,8 +450,9 @@ struct ImageGalleryView: View {
                             center: coord,
                             span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
                         )
-                        Map(coordinateRegion: .constant(region), annotationItems: [MapPinItem(coordinate: coord)]) { pin in
-                            MapMarker(coordinate: pin.coordinate, tint: .cyan)
+                        Map(initialPosition: .region(region)) {
+                            Marker("", coordinate: coord)
+                                .tint(.cyan)
                         }
                         .frame(height: 170)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -504,6 +511,16 @@ struct ImageGalleryView: View {
     private func recordCurrentImage() {
         guard let obj = currentObject else { return }
         appState.recordHistory(server: server, path: currentPath, object: obj)
+    }
+
+    private func pruneMemoryCaches() {
+        let keepIndices = (max(0, currentIndex - 2)...min(images.count - 1, currentIndex + 2))
+        var keepPaths = Set<String>()
+        for idx in keepIndices where images.indices.contains(idx) {
+            keepPaths.insert(PathUtils.join(directory: directoryPath, name: images[idx].wireName))
+        }
+        currentImageCache = currentImageCache.filter { keepPaths.contains($0.key) }
+        exifCache = exifCache.filter { keepPaths.contains($0.key) }
     }
 
     private func prefetchAdjacentImages() {

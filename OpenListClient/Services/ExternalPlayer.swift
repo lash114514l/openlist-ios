@@ -4,7 +4,7 @@ enum ExternalPlayerLauncher {
     static func schemeURL(for app: ExternalPlayerApp, streamURL: URL) -> URL? {
         let raw = streamURL.absoluteString
         var queryValueAllowed = CharacterSet.urlQueryAllowed
-        queryValueAllowed.remove(charactersIn: "&=+#;")
+        queryValueAllowed.remove(charactersIn: "&=+#;%")
         let encoded = raw.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? raw
         switch app {
         case .system:
@@ -24,7 +24,8 @@ enum ExternalPlayerLauncher {
 
     @MainActor
     static func open(_ app: ExternalPlayerApp, streamURL: URL) -> Bool {
-        guard let url = schemeURL(for: app, streamURL: streamURL) else {
+        guard let url = schemeURL(for: app, streamURL: streamURL),
+              UIApplication.shared.canOpenURL(url) else {
             return false
         }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)

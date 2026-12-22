@@ -119,7 +119,7 @@ struct SettingsView: View {
                 }
                 Toggle("自动续播上次进度", isOn: $appState.autoResumePlayback)
                 Toggle("自动连播下一集", isOn: $appState.autoPlayNext)
-                Toggle("播失败时自动尝试服务端转码", isOn: $appState.autoTryTranscode)
+                Toggle("播放失败时自动尝试服务端转码", isOn: $appState.autoTryTranscode)
                 Toggle("自动加载同目录 SRT / VTT 字幕", isOn: $appState.autoLoadSubtitles)
                 Picker("字幕字号", selection: $appState.subtitleFontScale) {
                     Text("小").tag(0.85)
@@ -170,6 +170,7 @@ struct SettingsView: View {
                         cacheAlertTitle = "已清除封面缓存"
                     }
                 }
+                .disabled(cacheSizeBytes == 0)
             } header: {
                 Text("视频封面预览")
             } footer: {
@@ -263,7 +264,7 @@ struct SettingsView: View {
                 HStack {
                     Text("最低系统要求")
                     Spacer()
-                    Text("iOS 16.0（iOS 26 启用液态玻璃）")
+                    Text("iOS 17.4（iOS 26 启用液态玻璃）")
                         .foregroundColor(.secondary)
                 }
                 NavigationLink {

@@ -100,6 +100,7 @@ private final class AetherPlayerController: ObservableObject {
     private var currentPath: String = ""
     private var currentObject: OpenListObject?
     private var activeCryptSession: CryptFileSession?
+    private var isEndingCurrentItem: Bool = false
     private var loadGeneration: Int = 0
     private var lastSavedAt: Date = .distantPast
     private var cancellables: Set<AnyCancellable> = []
@@ -154,6 +155,7 @@ private final class AetherPlayerController: ObservableObject {
                 case .ended:
                     self.isLoading = false
                     self.isPlaying = false
+                    self.isEndingCurrentItem = true
                     self.saveProgress(force: true, markCompleted: true)
                     self.onVideoEnded?()
                 case .error(let msg):
@@ -275,7 +277,11 @@ private final class AetherPlayerController: ObservableObject {
         loadGeneration += 1
         let gen = loadGeneration
 
-        saveProgress(force: true)
+        if !isEndingCurrentItem {
+            saveProgress(force: true)
+        }
+        isEndingCurrentItem = false
+        AudioPlayerManager.shared.pause()
         engine.stop()
         releaseCryptSession()
 
@@ -295,8 +301,8 @@ private final class AetherPlayerController: ObservableObject {
         duration = 0
 
         let autoResume = appState?.autoResumePlayback ?? true
-        let savedPos = (autoResume && !forceRestart) ? (appState?.playbackProgress(serverID: server.id, path: itemPath)?.positionSeconds ?? 0) : 0
-        let startPosition: Double? = savedPos >= 5 ? savedPos : nil
+        let savedRecord = (autoResume && !forceRestart) ? appState?.playbackProgress(serverID: server.id, path: itemPath) : nil
+        let startPosition: Double? = (savedRecord?.shouldOfferResume == true) ? savedRecord?.positionSeconds : nil
 
         // 1. Offline file takes priority (zero network).
         if let localURL = OfflineManager.shared.localURL(serverID: server.id, path: itemPath) {
@@ -602,7 +608,7 @@ private final class AetherPlayerController: ObservableObject {
         lastSavedAt = Date()
         let dur = duration > 0 ? duration : 0
         let pos = markCompleted ? 0 : (engine?.clock.currentTime ?? 0)
-        appState.recordHistory(server: server, path: currentPath, object: obj, positionSeconds: pos, durationSeconds: dur)
+        appState.recordHistory(server: server, path: currentPath, object: obj, positionSeconds: pos, durationSeconds: dur, resetPosition: markCompleted)
     }
 
     func teardown(saveProgress: Bool) {
@@ -650,6 +656,7 @@ struct AetherVideoPlayerView: View {
     let directoryPath: String
     let playlist: [OpenListObject]
     let startIndex: Int
+    var onIndexChange: ((Int) -> Void)? = nil
     let onSwitchToAVPlayer: () -> Void
 
     @StateObject private var controller = AetherPlayerController()
@@ -667,6 +674,7 @@ struct AetherVideoPlayerView: View {
     @State private var dragAxis: AetherDragAxis = .undecided
     @State private var dragStartValue: Double = 0
     @State private var dragSeekTarget: Double = 0
+    @GestureState private var isLongPressActive: Bool = false
     @State private var isSpeedBoosting: Bool = false
     @State private var savedRateBeforeBoost: Float = 1.0
     @State private var gestureHUD: AetherGestureHUD?
@@ -678,12 +686,14 @@ struct AetherVideoPlayerView: View {
         directoryPath: String,
         playlist: [OpenListObject],
         startIndex: Int,
+        onIndexChange: ((Int) -> Void)? = nil,
         onSwitchToAVPlayer: @escaping () -> Void
     ) {
         self.server = server
         self.directoryPath = directoryPath
         self.playlist = playlist
         self.startIndex = startIndex
+        self.onIndexChange = onIndexChange
         self.onSwitchToAVPlayer = onSwitchToAVPlayer
         _currentIndex = State(initialValue: max(0, min(startIndex, max(0, playlist.count - 1))))
     }
@@ -778,26 +788,25 @@ struct AetherVideoPlayerView: View {
                         )
                         .simultaneousGesture(
                             LongPressGesture(minimumDuration: 0.45)
-                                .onEnded { _ in
-                                    guard !isLocked, !isSpeedBoosting, controller.isPlaying else { return }
-                                    savedRateBeforeBoost = controller.playbackRate
-                                    isSpeedBoosting = true
-                                    controller.setRate(2.0)
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    showHUD(.speedBoost, autoDismiss: false)
+                                .sequenced(before: DragGesture(minimumDistance: 0))
+                                .updating($isLongPressActive) { value, state, _ in
+                                    if case .second(true, _) = value {
+                                        state = true
+                                    }
                                 }
                         )
-                        .onChange(of: dragAxis) { _, _ in }
-                }
-
-                if isSpeedBoosting {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .ignoresSafeArea()
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onEnded { _ in endSpeedBoost() }
-                        )
+                        .onChange(of: isLongPressActive) { _, active in
+                            if active {
+                                guard !isLocked, !isSpeedBoosting, controller.isPlaying else { return }
+                                savedRateBeforeBoost = controller.playbackRate
+                                isSpeedBoosting = true
+                                controller.setRate(2.0)
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                showHUD(.speedBoost, autoDismiss: false)
+                            } else {
+                                endSpeedBoost()
+                            }
+                        }
                 }
 
                 if let gestureHUD {
@@ -970,7 +979,7 @@ struct AetherVideoPlayerView: View {
         .onDisappear {
             hideControlsTask?.cancel()
             resumePillTask?.cancel()
-            OrientationHelper.request(landscape: false, allowAutoRotateAfter: false)
+            OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
             controller.teardown(saveProgress: true)
         }
         .onChange(of: controller.resumedFromSeconds) { _, newValue in
@@ -1033,7 +1042,7 @@ struct AetherVideoPlayerView: View {
             Button {
                 hideControlsTask?.cancel()
                 resumePillTask?.cancel()
-                OrientationHelper.request(landscape: false, allowAutoRotateAfter: false)
+                OrientationHelper.request(landscape: false, allowAutoRotateAfter: true)
                 controller.teardown(saveProgress: true)
                 dismiss()
             } label: {
@@ -1370,6 +1379,7 @@ struct AetherVideoPlayerView: View {
     private func switchTo(_ index: Int) {
         guard playlist.indices.contains(index) else { return }
         currentIndex = index
+        onIndexChange?(index)
         bumpControls()
         Task { await loadCurrent() }
     }

@@ -15,7 +15,23 @@ enum SubtitleParser {
             .replacingOccurrences(of: "\r", with: "\n")
             .replacingOccurrences(of: "\u{FEFF}", with: "")
 
-        let blocks = normalized.components(separatedBy: "\n\n")
+        let blockRegex = try? NSRegularExpression(pattern: #"\n[ \t]*\n+"#)
+        let fullRange = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        let blocks: [String]
+        if let blockRegex {
+            var parts: [String] = []
+            var cursor = normalized.startIndex
+            for match in blockRegex.matches(in: normalized, range: fullRange) {
+                if let range = Range(match.range, in: normalized) {
+                    parts.append(String(normalized[cursor..<range.lowerBound]))
+                    cursor = range.upperBound
+                }
+            }
+            parts.append(String(normalized[cursor...]))
+            blocks = parts
+        } else {
+            blocks = normalized.components(separatedBy: "\n\n")
+        }
         var cues: [LocalSubtitleCue] = []
         var nextID = 0
 
@@ -65,20 +81,33 @@ enum SubtitleParser {
 
     static func activeCue(in cues: [LocalSubtitleCue], at time: Double) -> String? {
         guard !cues.isEmpty else { return nil }
+        // Binary search to first cue whose start <= time, then collect all overlapping active cues.
         var low = 0
-        var high = cues.count - 1
-        while low <= high {
+        var high = cues.count
+        while low < high {
             let mid = (low + high) / 2
-            let cue = cues[mid]
-            if time < cue.start {
-                high = mid - 1
-            } else if time > cue.end {
+            if cues[mid].start <= time {
                 low = mid + 1
             } else {
-                return cue.text
+                high = mid
             }
         }
-        return nil
+        guard low > 0 else { return nil }
+        var matches: [String] = []
+        var idx = low - 1
+        var scanned = 0
+        while idx >= 0 && scanned < 12 {
+            let cue = cues[idx]
+            if cue.start <= time && time <= cue.end {
+                matches.append(cue.text)
+            } else if time - cue.start > 120 {
+                break
+            }
+            idx -= 1
+            scanned += 1
+        }
+        guard !matches.isEmpty else { return nil }
+        return matches.reversed().joined(separator: "\n")
     }
 
     private static func decodeText(_ data: Data) -> String? {

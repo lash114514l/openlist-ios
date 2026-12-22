@@ -35,7 +35,7 @@ struct MediaLibraryView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
                     .padding(.bottom, 6)
-                    .onChange(of: mediaType) { _ in
+                    .onChange(of: mediaType) { _, _ in
                         Task { await loadMedia(reset: true) }
                     }
 

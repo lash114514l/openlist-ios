@@ -16,6 +16,8 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
     private var cursor: Int64 = 0
     private var activeTask: Task<Void, Never>?
     private var activeReadCancelled: Bool = false
+    private var isClosed: Bool = false
+    private var readGeneration: Int = 0
 
     init(session: CryptFileSession, plaintextSize: Int64) {
         self.session = session
@@ -28,7 +30,14 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
         guard let buffer, size > 0 else { return -1 }
 
         lock.lock()
+        if isClosed {
+            lock.unlock()
+            return -1
+        }
         let start = cursor
+        readGeneration += 1
+        let gen = readGeneration
+        activeReadCancelled = false
         lock.unlock()
 
         guard start < totalSize else { return 0 } // EOF
@@ -51,10 +60,19 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
             }
         }
 
+        var cancelledBeforeStart = false
         lock.lock()
-        activeReadCancelled = false
-        activeTask = task
+        if isClosed || activeReadCancelled || readGeneration != gen {
+            cancelledBeforeStart = true
+        } else {
+            activeTask = task
+        }
         lock.unlock()
+        if cancelledBeforeStart {
+            task.cancel()
+            _ = sem.wait(timeout: .now() + 2)
+            return -1
+        }
 
         let waitResult = sem.wait(timeout: .now() + 45)
         if waitResult == .timedOut {
@@ -64,8 +82,8 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
         }
 
         lock.lock()
-        let wasCancelled = activeReadCancelled
-        if activeTask != nil { activeTask = nil }
+        let wasCancelled = isClosed || activeReadCancelled || readGeneration != gen
+        if readGeneration == gen { activeTask = nil }
         lock.unlock()
 
         if wasCancelled || waitResult == .timedOut {
@@ -118,8 +136,10 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
 
     func cancel() {
         lock.lock()
+        readGeneration += 1
         activeReadCancelled = true
         let task = activeTask
+        activeTask = nil
         lock.unlock()
         task?.cancel()
     }
@@ -128,7 +148,14 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
         // Intentionally do NOT invalidate `session`: AetherEngine reuses the reader on in-place
         // rebuilds and calls `close()` per independent cursor. `AetherPlayerController` owns
         // `session.invalidate()` on teardown / item switch.
-        cancel()
+        lock.lock()
+        isClosed = true
+        readGeneration += 1
+        activeReadCancelled = true
+        let task = activeTask
+        activeTask = nil
+        lock.unlock()
+        task?.cancel()
     }
 
     func makeIndependentReader() -> IOReader? {

@@ -45,6 +45,7 @@ struct BrowserView: View {
     @State private var readmeMarkdown: String = ""
     @State private var canWrite: Bool = false
     @State private var isLoading: Bool = false
+    @State private var loadGeneration: Int = 0
     @State private var hasLoadedOnce: Bool = false
     @State private var errorMessage: String?
     @State private var showPasswordSheet: Bool = false
@@ -272,14 +273,16 @@ struct BrowserView: View {
     private var browserToolbar: some ToolbarContent {
             if isSelectionMode {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button(selectedIDs.count == filteredItems.count ? "全不选" : "全选") {
-                        if selectedIDs.count == filteredItems.count {
+                    let allSelected = !filteredItems.isEmpty && selectedObjects.count == filteredItems.count
+                    Button(allSelected ? "全不选" : "全选") {
+                        if allSelected {
                             selectedIDs.removeAll()
                         } else {
                             selectedIDs = Set(filteredItems.map(\.id))
                         }
                         UISelectionFeedbackGenerator().selectionChanged()
                     }
+                    .disabled(filteredItems.isEmpty)
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") {
@@ -829,6 +832,9 @@ struct BrowserView: View {
                 gridCardBody(item: item, itemPath: itemPath, progress: 0, isSelected: false)
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                itemContextMenu(for: item, itemPath: itemPath)
+            }
         } else {
             Button {
                 handleTap(item: item)
@@ -965,6 +971,9 @@ struct BrowserView: View {
                 listRowBody(item: item, itemPath: itemPath, progress: 0, isSelected: false)
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                itemContextMenu(for: item, itemPath: itemPath)
+            }
         } else {
             Button {
                 handleTap(item: item)
@@ -998,7 +1007,7 @@ struct BrowserView: View {
                 siblingCoverPath: siblingPath,
                 siblingCoverObject: sibling
             )
-            .frame(width: 58, height: 52)
+            .frame(width: 80, height: 48)
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(.white.opacity(0.20), lineWidth: 0.5)
@@ -1100,6 +1109,10 @@ struct BrowserView: View {
             Button {
                 Task {
                     await ThumbnailLoader.shared.evict(serverID: server.id, path: itemPath, object: item)
+                    if let sibling = siblingCoverMap[item.id] {
+                        let siblingPath = PathUtils.join(directory: path, name: sibling.wireName)
+                        await ThumbnailLoader.shared.evict(serverID: server.id, path: siblingPath, object: sibling)
+                    }
                     appState.bumpThumbRefreshVersion()
                 }
             } label: {
@@ -1113,11 +1126,13 @@ struct BrowserView: View {
         }
         if canWrite {
             Divider()
-            Button {
-                renameText = item.name
-                renameTarget = item
-            } label: {
-                Label("重命名", systemImage: "pencil")
+            if appState.matchingCryptRemoteProfile(serverID: server.id, path: path) == nil {
+                Button {
+                    renameText = item.name
+                    renameTarget = item
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
             }
             Button {
                 moveTargets = [item]
@@ -1346,32 +1361,42 @@ struct BrowserView: View {
             errorMessage = "服务器地址无效。"
             return
         }
+        loadGeneration += 1
+        let gen = loadGeneration
         isLoading = true
-        errorMessage = nil
+        if items.isEmpty { errorMessage = nil }
         defer {
-            isLoading = false
-            hasLoadedOnce = true
+            if gen == loadGeneration {
+                isLoading = false
+                hasLoadedOnce = true
+            }
         }
 
         do {
             let folderPassword = appState.folderPassword(serverID: server.id, path: path)
             let response = try await api.listDirectory(path: path, password: folderPassword, refresh: forceRefresh)
+            guard gen == loadGeneration else { return }
             items = await decryptRawItemsIfNeeded(response.content)
+            guard gen == loadGeneration else { return }
             recomputeFilteredItems()
             serverTotalCount = response.total
             headerMarkdown = response.header.trimmingCharacters(in: .whitespacesAndNewlines)
             readmeMarkdown = response.readme.trimmingCharacters(in: .whitespacesAndNewlines)
             canWrite = response.write
             provider = response.provider
+            errorMessage = nil
         } catch OpenListAPIError.passwordRequired {
+            guard gen == loadGeneration else { return }
             showPasswordSheet = true
             errorMessage = "该目录受密码保护。"
         } catch OpenListAPIError.unauthorized(let msg) {
+            guard gen == loadGeneration else { return }
             if server.authMode == .password,
                let baseURL = server.baseURL,
                let savedPwd = appState.savedPassword(for: server.id) {
                 let authAPI = OpenListAPI(baseURL: baseURL, token: nil)
                 if let newToken = try? await authAPI.loginHash(username: server.username, password: savedPwd) {
+                    guard gen == loadGeneration else { return }
                     appState.updateToken(newToken, for: server.id)
                     let retryAPI = OpenListAPI(baseURL: baseURL, token: newToken)
                     if let resp = try? await retryAPI.listDirectory(
@@ -1379,20 +1404,29 @@ struct BrowserView: View {
                         password: appState.folderPassword(serverID: server.id, path: path),
                         refresh: forceRefresh
                     ) {
+                        guard gen == loadGeneration else { return }
                         items = await decryptRawItemsIfNeeded(resp.content)
+                        guard gen == loadGeneration else { return }
                         recomputeFilteredItems()
                         serverTotalCount = resp.total
                         headerMarkdown = resp.header.trimmingCharacters(in: .whitespacesAndNewlines)
                         readmeMarkdown = resp.readme.trimmingCharacters(in: .whitespacesAndNewlines)
                         canWrite = resp.write
                         provider = resp.provider
+                        errorMessage = nil
                         return
                     }
                 }
             }
-            errorMessage = msg.isEmpty ? "登录状态已失效，请在设置中重新验证服务器。" : msg
+            let message = msg.isEmpty ? "登录状态已失效，请在设置中重新验证服务器。" : msg
+            if items.isEmpty { errorMessage = message } else { actionAlertMessage = message }
         } catch {
-            errorMessage = error.localizedDescription
+            guard gen == loadGeneration else { return }
+            if items.isEmpty {
+                errorMessage = error.localizedDescription
+            } else {
+                actionAlertMessage = "刷新失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -1508,6 +1542,10 @@ struct BrowserView: View {
     }
 
     private func performCreateFolder(name: String) async {
+        if let rawCryptProfile = appState.matchingCryptRemoteProfile(serverID: server.id, path: path) {
+            actionAlertMessage = "原始加密远端目录禁止直接新建文件夹，请前往 \(rawCryptProfile.normalizedMountPath) 操作。"
+            return
+        }
         guard let api = appState.api(for: server) else { return }
         do {
             try await api.mkdir(path: PathUtils.join(directory: normalizedPath, name: name))
@@ -1526,6 +1564,16 @@ struct BrowserView: View {
         guard let api = appState.api(for: server) else { return }
         do {
             try await api.rename(path: PathUtils.join(directory: normalizedPath, name: item.wireName), newName: newName)
+            if item.isVideo, let sibling = siblingCoverMap[item.id] {
+                let newStem = (newName as NSString).deletingPathExtension
+                let ext = sibling.fileExtension
+                if !newStem.isEmpty && !ext.isEmpty {
+                    try? await api.rename(
+                        path: PathUtils.join(directory: normalizedPath, name: sibling.wireName),
+                        newName: "\(newStem).\(ext)"
+                    )
+                }
+            }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             await loadDirectory(forceRefresh: true)
         } catch {
@@ -1533,12 +1581,26 @@ struct BrowserView: View {
         }
     }
 
+    private func expandedNamesWithSidecars(for targets: [OpenListObject]) -> [String] {
+        var names: [String] = []
+        var seen: Set<String> = []
+        for target in targets {
+            if seen.insert(target.wireName).inserted {
+                names.append(target.wireName)
+            }
+            if target.isVideo, let sibling = siblingCoverMap[target.id], seen.insert(sibling.wireName).inserted {
+                names.append(sibling.wireName)
+            }
+        }
+        return names
+    }
+
     private func performDelete(items targets: [OpenListObject]) async {
         guard let api = appState.api(for: server), !targets.isEmpty else { return }
         isBatchBusy = true
         defer { isBatchBusy = false }
         do {
-            try await api.remove(dir: normalizedPath, names: targets.map(\.wireName))
+            try await api.remove(dir: normalizedPath, names: expandedNamesWithSidecars(for: targets))
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             isSelectionMode = false
             selectedIDs.removeAll()
@@ -1554,7 +1616,7 @@ struct BrowserView: View {
         isBatchBusy = true
         defer { isBatchBusy = false }
         do {
-            try await api.move(srcDir: normalizedPath, dstDir: dstDir, names: targets.map(\.wireName))
+            try await api.move(srcDir: normalizedPath, dstDir: dstDir, names: expandedNamesWithSidecars(for: targets))
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             isSelectionMode = false
             selectedIDs.removeAll()
