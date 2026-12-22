@@ -893,7 +893,7 @@ actor CryptFileSession {
         }
     }
 
-    private static func fetchBoundedRangeData(
+    static func fetchBoundedRangeData(
         session: URLSession,
         request: URLRequest,
         expectedMaxBytes: Int,

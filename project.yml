@@ -44,3 +44,45 @@ targets:
         CODE_SIGN_IDENTITY: ""
         ENABLE_BITCODE: NO
         IPHONEOS_DEPLOYMENT_TARGET: "17.4"
+  OpenListClientTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.4"
+    sources:
+      - path: OpenListClient/Crypt
+      - path: OpenListClient/Models
+      - path: OpenListClient/Utilities
+      - path: OpenListClient/Services
+        excludes:
+          - "CryptIOReader.swift"
+      - path: OpenListClientTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.openlistclient.tests
+        PRODUCT_NAME: OpenListClientTests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: OpenListClient/OpenListClient-Bridging-Header.h
+        SWIFT_VERSION: "5.9"
+        DEVELOPMENT_TEAM: ""
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        ENABLE_BITCODE: NO
+        IPHONEOS_DEPLOYMENT_TARGET: "17.4"
+schemes:
+  OpenListClient:
+    build:
+      targets:
+        OpenListClient: all
+        OpenListClientTests: [test]
+    test:
+      targets:
+        - OpenListClientTests
+  OpenListClientTests:
+    build:
+      targets:
+        OpenListClientTests: [test]
+    test:
+      targets:
+        - OpenListClientTests

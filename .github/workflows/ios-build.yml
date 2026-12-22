@@ -4,13 +4,89 @@ on:
   push:
     branches: [ main ]
     tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  test:
+    name: Static Guardrails & iOS Simulator Tests
+    runs-on: macos-15
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Static iOS safety guardrails
+        run: python3 scripts/check_ios_safety_guardrails.py
+
+      - name: Select Xcode 26 (Liquid Glass SDK)
+        run: |
+          XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "${XCODE_26}" ]; then
+            echo "Selecting ${XCODE_26}"
+            sudo xcode-select -s "${XCODE_26}/Contents/Developer"
+          else
+            echo "::error::Xcode 26 not found on runner"
+            exit 1
+          fi
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Select available iPhone Simulator
+        id: sim
+        run: |
+          SIM_UDID=$(python3 - <<'PYEOF'
+          import json, subprocess, sys
+          out = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"], text=True)
+          data = json.loads(out)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((runtime, d["name"], d["udid"]))
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          candidates.sort()
+          chosen = candidates[-1]
+          print(f"Selected simulator: {chosen[1]} ({chosen[0]}) UDID={chosen[2]}", file=sys.stderr)
+          print(chosen[2])
+          PYEOF
+          )
+          echo "udid=${SIM_UDID}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run OpenListClientTests on iOS Simulator
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project OpenListClient.xcodeproj \
+            -scheme OpenListClientTests \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build/TestDerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
   build:
+    name: Build Release IPA
+    needs: [ test ]
     runs-on: macos-15
     timeout-minutes: 25
 
@@ -57,7 +133,8 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="1.9.0"
+            VERSION=$(grep -E 'MARKETING_VERSION:' project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+            VERSION="${VERSION:-1.9.2}"
           fi
           BUILD="${GITHUB_RUN_NUMBER}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
