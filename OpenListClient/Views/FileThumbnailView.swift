@@ -74,30 +74,35 @@ struct FileThumbnailView: View {
     }
 
     var body: some View {
-        ZStack {
-            placeholderView
-
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
+        // Use a layout-neutral Color.clear host so .aspectRatio(.fill) inside the overlay
+        // never expands the card/row frame or pushes corner badges outside visible bounds.
+        Color.clear
+            .overlay(placeholderView)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
+                }
             }
-
-            if showBadges && object.isVideo {
-                videoOverlay
-            } else if showBadges && !object.isFolder && !object.isImage && image == nil {
-                formatCornerPill
+            .clipped()
+            .overlay {
+                if showBadges && object.isVideo {
+                    videoOverlay
+                } else if showBadges && !object.isFolder && !object.isImage && image == nil {
+                    formatCornerPill
+                }
             }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .onAppear {
-            if image == nil {
-                image = ThumbnailLoader.shared.memoryCachedImage(serverID: server.id, path: path, object: object)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .onAppear {
+                if image == nil {
+                    image = ThumbnailLoader.shared.memoryCachedImage(serverID: server.id, path: path, object: object)
+                }
             }
-        }
-        .task(id: taskKey) {
-            await loadIfNeeded()
-        }
+            .task(id: taskKey) {
+                await loadIfNeeded()
+            }
     }
 
     private var formatCornerPill: some View {

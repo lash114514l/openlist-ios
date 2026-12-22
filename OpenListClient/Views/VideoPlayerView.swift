@@ -1294,6 +1294,7 @@ private struct AVVideoPlayerView: View {
                                         .resizable()
                                         .aspectRatio(contentMode: .fill)
                                         .frame(width: 126, height: 74)
+                                        .clipped()
                                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     Text(Formatters.duration(frame.timestamp))
                                         .font(.caption2.bold().monospacedDigit())

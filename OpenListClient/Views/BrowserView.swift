@@ -921,7 +921,7 @@ struct BrowserView: View {
                     Text(item.name)
                         .font(.caption.weight(.semibold))
                         .foregroundColor(.primary)
-                        .lineLimit(2)
+                        .lineLimit(2, reservesSpace: true)
                         .multilineTextAlignment(.leading)
 
                     if appState.gridColumnCount <= 3 {

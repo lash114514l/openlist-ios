@@ -116,6 +116,7 @@ struct MediaLibraryView: View {
                 Color.clear
                     .aspectRatio(2.0 / 3.0, contentMode: .fit)
                     .overlay(posterImage(url: resolvedCoverURL(for: item)))
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -254,22 +255,24 @@ private struct MediaItemDetailSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         HStack(alignment: .top, spacing: 16) {
-                            Group {
-                                if let coverURL {
-                                    AsyncImage(url: coverURL) { phase in
-                                        switch phase {
-                                        case .success(let image):
-                                            image.resizable().aspectRatio(contentMode: .fill)
-                                        default:
-                                            Color.secondary.opacity(0.2)
+                            Color.clear
+                                .frame(width: 112, height: 168)
+                                .overlay {
+                                    if let coverURL {
+                                        AsyncImage(url: coverURL) { phase in
+                                            switch phase {
+                                            case .success(let image):
+                                                image.resizable().aspectRatio(contentMode: .fill)
+                                            default:
+                                                Color.secondary.opacity(0.2)
+                                            }
                                         }
+                                    } else {
+                                        Color.secondary.opacity(0.2)
                                     }
-                                } else {
-                                    Color.secondary.opacity(0.2)
                                 }
-                            }
-                            .frame(width: 112, height: 168)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(item.displayTitle)
