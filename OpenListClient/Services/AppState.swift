@@ -73,35 +73,20 @@ final class AppState: ObservableObject {
     @Published var allowWebPreviewJS: Bool {
         didSet { UserDefaults.standard.set(allowWebPreviewJS, forKey: Keys.allowWebPreviewJS) }
     }
+    @Published var allowsCellularOfflineDownload: Bool {
+        didSet { UserDefaults.standard.set(allowsCellularOfflineDownload, forKey: Keys.allowsCellularOfflineDownload) }
+    }
+    @Published var notifyDownloadComplete: Bool {
+        didSet { UserDefaults.standard.set(notifyDownloadComplete, forKey: Keys.notifyDownloadComplete) }
+    }
 
     // Session-scoped folder passwords: serverID|path -> password
     private var folderPasswords: [String: String] = [:]
+    private let persistQueue = DispatchQueue(label: "com.openlistclient.appstate.persist", qos: .utility)
+    private var historyPersistWorkItem: DispatchWorkItem?
+    private var pendingHistorySnapshot: [WatchHistoryItem]?
 
-    private enum Keys {
-        static let servers = "openlist.servers.v1"
-        static let activeServerID = "openlist.activeServerID.v1"
-        static let history = "openlist.history.v1"
-        static let favorites = "openlist.favorites.v1"
-        static let cryptProfiles = "openlist.cryptProfiles.v1"
-        static let layoutMode = "openlist.layoutMode"
-        static let sortField = "openlist.sortField"
-        static let sortAscending = "openlist.sortAscending"
-        static let autoExtractVideoCover = "openlist.autoExtractVideoCover"
-        static let videoThumbFraction = "openlist.videoThumbFraction"
-        static let preferredPlayer = "openlist.preferredPlayer"
-        static let builtInPlayerEngine = "openlist.builtInPlayerEngine"
-        static let autoResumePlayback = "openlist.autoResumePlayback"
-        static let autoPlayNext = "openlist.autoPlayNext"
-        static let autoTryTranscode = "openlist.autoTryTranscode"
-        static let autoLoadSubtitles = "openlist.autoLoadSubtitles"
-        static let slideshowIntervalSeconds = "openlist.slideshowIntervalSeconds"
-        static let subtitleFontScale = "openlist.subtitleFontScale"
-        static let gridColumnCount = "openlist.gridColumnCount"
-        static let compactMediaWall = "openlist.compactMediaWall"
-        static let textPreviewFontSize = "openlist.textPreviewFontSize"
-        static let textPreviewWrapLines = "openlist.textPreviewWrapLines"
-        static let allowWebPreviewJS = "openlist.allowWebPreviewJS"
-    }
+    private typealias Keys = AppStorageKeys
 
     init() {
         let ud = UserDefaults.standard
@@ -128,6 +113,8 @@ final class AppState: ObservableObject {
         textPreviewFontSize = savedTextSize >= 10 ? savedTextSize : 13.0
         textPreviewWrapLines = ud.object(forKey: Keys.textPreviewWrapLines) as? Bool ?? true
         allowWebPreviewJS = ud.object(forKey: Keys.allowWebPreviewJS) as? Bool ?? false
+        allowsCellularOfflineDownload = ud.object(forKey: Keys.allowsCellularOfflineDownload) as? Bool ?? true
+        notifyDownloadComplete = ud.object(forKey: Keys.notifyDownloadComplete) as? Bool ?? true
 
         if let data = ud.data(forKey: Keys.servers),
            let decoded = try? JSONDecoder().decode([ServerConfig].self, from: data) {
@@ -269,6 +256,8 @@ final class AppState: ObservableObject {
         let normalized = PathUtils.normalizePath(path)
         let id = "\(server.id.uuidString)|\(normalized)"
         let existing = history.first(where: { $0.id == id })
+        let nextPos = positionSeconds > 0 ? positionSeconds : (existing?.positionSeconds ?? 0)
+        let nextDur = durationSeconds > 0 ? durationSeconds : (existing?.durationSeconds ?? 0)
         let updated = WatchHistoryItem(
             serverID: server.id,
             serverName: server.displayName,
@@ -278,16 +267,48 @@ final class AppState: ObservableObject {
             isVideo: object.isVideo,
             thumb: object.thumb.isEmpty ? (existing?.thumb ?? "") : object.thumb,
             sign: object.sign.isEmpty ? (existing?.sign ?? "") : object.sign,
-            positionSeconds: positionSeconds > 0 ? positionSeconds : (existing?.positionSeconds ?? 0),
-            durationSeconds: durationSeconds > 0 ? durationSeconds : (existing?.durationSeconds ?? 0),
+            positionSeconds: nextPos,
+            durationSeconds: nextDur,
             lastOpenedAt: Date()
         )
+        // Avoid broadcasting full AppState objectWillChange for tiny periodic ticks on the head item.
+        if let head = history.first, head.id == id,
+           let dur = (nextDur > 0 ? nextDur : nil),
+           abs(nextPos - head.positionSeconds) < max(2.0, dur * 0.015),
+           abs(nextDur - head.durationSeconds) < 1.0,
+           head.name == updated.name {
+            pendingHistorySnapshot = [updated] + history.dropFirst()
+            scheduleDebouncedHistoryPersist()
+            return
+        }
         history.removeAll { $0.id == id }
         history.insert(updated, at: 0)
         if history.count > 100 {
             history = Array(history.prefix(100))
         }
-        persistHistory()
+        pendingHistorySnapshot = history
+        scheduleDebouncedHistoryPersist()
+    }
+
+    private func scheduleDebouncedHistoryPersist() {
+        historyPersistWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.persistHistory()
+            }
+        }
+        historyPersistWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    private func persistHistory() {
+        let snapshot = pendingHistorySnapshot ?? history
+        pendingHistorySnapshot = nil
+        persistQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: Keys.history)
+            }
+        }
     }
 
     func playbackProgress(serverID: UUID, path: String) -> WatchHistoryItem? {
@@ -432,12 +453,6 @@ final class AppState: ObservableObject {
             UserDefaults.standard.set(activeServerID.uuidString, forKey: Keys.activeServerID)
         } else {
             UserDefaults.standard.removeObject(forKey: Keys.activeServerID)
-        }
-    }
-
-    private func persistHistory() {
-        if let data = try? JSONEncoder().encode(history) {
-            UserDefaults.standard.set(data, forKey: Keys.history)
         }
     }
 

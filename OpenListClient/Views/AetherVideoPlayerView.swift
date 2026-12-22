@@ -25,6 +25,43 @@ private final class AetherPiPDelegateProxy: NSObject, AVPictureInPictureControll
     }
 }
 
+enum AetherAudioPreset: String, CaseIterable, Identifiable {
+    case off
+    case dialogueBoost
+    case nightMode
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .off: return "原音直出"
+        case .dialogueBoost: return "人声增强 (+6dB)"
+        case .nightMode: return "夜间模式（压动态）"
+        }
+    }
+
+    var shaping: AudioShaping {
+        switch self {
+        case .off: return AudioShaping()
+        case .dialogueBoost: return AudioShaping(dialogueGainDB: 6)
+        case .nightMode: return AudioShaping(dialogueGainDB: 3, compressor: .night)
+        }
+    }
+}
+
+private enum AetherGestureHUD: Equatable {
+    case brightness(Float)
+    case volume(Float)
+    case seek(target: Double, delta: Double)
+    case speedBoost
+}
+
+private enum AetherDragAxis {
+    case undecided
+    case brightness
+    case volume
+    case seek
+}
+
 @MainActor
 private final class AetherPlayerController: ObservableObject {
     let engine: AetherEngine?
@@ -44,6 +81,11 @@ private final class AetherPlayerController: ObservableObject {
     @Published var subtitleTracks: [TrackInfo] = []
     @Published var activeSubtitleTrackIndex: Int?
     @Published var subtitleCues: [SubtitleCue] = []
+    @Published var secondarySubtitleCues: [SubtitleCue] = []
+    @Published var activeSecondarySubtitleTrackIndex: Int?
+    @Published var subtitleDelaySeconds: Double = 0
+    @Published var chapters: [ChapterInfo] = []
+    @Published var audioPreset: AetherAudioPreset = .off
     @Published var sourceLabel: String = ""
     @Published var remoteShareURL: URL?
     @Published var resumedFromSeconds: Double?
@@ -203,6 +245,21 @@ private final class AetherPlayerController: ObservableObject {
         eng.$subtitleCues
             .receive(on: DispatchQueue.main)
             .sink { [weak self] cues in self?.subtitleCues = cues }
+            .store(in: &cancellables)
+
+        eng.$secondarySubtitleCues
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] cues in self?.secondarySubtitleCues = cues }
+            .store(in: &cancellables)
+
+        eng.$activeSecondarySubtitleTrackIndex
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] idx in self?.activeSecondarySubtitleTrackIndex = idx }
+            .store(in: &cancellables)
+
+        eng.$mediaChapters
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] chs in self?.chapters = chs }
             .store(in: &cancellables)
 
         eng.clock.$currentTime
@@ -472,6 +529,39 @@ private final class AetherPlayerController: ObservableObject {
         }
     }
 
+    func selectSecondarySubtitleTrack(_ id: Int?) {
+        guard let engine else { return }
+        if let id {
+            engine.selectSecondarySubtitleTrack(index: id)
+        } else {
+            engine.clearSecondarySubtitle()
+        }
+    }
+
+    func setSubtitleDelay(_ seconds: Double) {
+        let clamped = max(-5.0, min(5.0, seconds))
+        subtitleDelaySeconds = clamped
+        engine?.setSoftwareSubtitleDelay(clamped)
+    }
+
+    func selectChapter(_ id: Int) {
+        engine?.selectChapter(id: id)
+    }
+
+    func setAudioPreset(_ preset: AetherAudioPreset) {
+        audioPreset = preset
+        engine?.setAudioShaping(preset.shaping)
+    }
+
+    func fetchScrubThumbnail(at seconds: Double) async -> UIImage? {
+        guard let engine, duration > 0 else { return nil }
+        let clamped = max(0, min(duration, seconds))
+        guard let cg = await engine.vodScrubThumbnail(atSeconds: clamped, maxWidth: 260) else {
+            return nil
+        }
+        return UIImage(cgImage: cg)
+    }
+
     func togglePiP() {
         if pipController == nil {
             refreshPiPController()
@@ -572,6 +662,15 @@ struct AetherVideoPlayerView: View {
     @State private var resumePillTask: Task<Void, Never>?
     @State private var showShareSheet: Bool = false
     @State private var showPlaylistSheet: Bool = false
+    @State private var showDiagnostics: Bool = false
+    @State private var isLocked: Bool = false
+    @State private var dragAxis: AetherDragAxis = .undecided
+    @State private var dragStartValue: Double = 0
+    @State private var dragSeekTarget: Double = 0
+    @State private var isSpeedBoosting: Bool = false
+    @State private var savedRateBeforeBoost: Float = 1.0
+    @State private var gestureHUD: AetherGestureHUD?
+    @State private var hudDismissTask: Task<Void, Never>?
     @State private var toastMessage: String?
 
     init(
@@ -632,9 +731,33 @@ struct AetherVideoPlayerView: View {
                 if let engine = controller.engine {
                     AetherPlayerSurface(engine: engine)
                         .ignoresSafeArea()
+
+                    AetherSubtitleOverlay(
+                        clock: engine.clock,
+                        primaryCues: controller.subtitleCues,
+                        secondaryCues: controller.secondarySubtitleCues,
+                        subtitleDelaySeconds: controller.subtitleDelaySeconds,
+                        fontScale: appState.subtitleFontScale
+                    )
+                    .allowsHitTesting(false)
+                    .ignoresSafeArea()
+
+                    // Unified touch/gesture surface (tap, double-tap L/C/R, brightness/volume/seek drag, long-press 2x).
+                    Color.clear
                         .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            controller.togglePlayPause()
+                        .ignoresSafeArea()
+                        .onTapGesture(count: 2) { location in
+                            guard !isLocked else { return }
+                            let w = max(1, geo.size.width)
+                            if location.x < w * 0.32 {
+                                controller.seek(by: -10)
+                                showToast("快退 10 秒")
+                            } else if location.x > w * 0.68 {
+                                controller.seek(by: 10)
+                                showToast("快进 10 秒")
+                            } else {
+                                controller.togglePlayPause()
+                            }
                             bumpControls()
                         }
                         .onTapGesture(count: 1) {
@@ -643,14 +766,49 @@ struct AetherVideoPlayerView: View {
                             }
                             if showControls { scheduleHideControls() }
                         }
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 14)
+                                .onChanged { value in
+                                    guard !isLocked else { return }
+                                    handleDragChanged(value, size: geo.size, currentTime: engine.clock.currentTime)
+                                }
+                                .onEnded { _ in
+                                    handleDragEnded()
+                                }
+                        )
+                        .simultaneousGesture(
+                            LongPressGesture(minimumDuration: 0.45)
+                                .onEnded { _ in
+                                    guard !isLocked, !isSpeedBoosting, controller.isPlaying else { return }
+                                    savedRateBeforeBoost = controller.playbackRate
+                                    isSpeedBoosting = true
+                                    controller.setRate(2.0)
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    showHUD(.speedBoost, autoDismiss: false)
+                                }
+                        )
+                        .onChange(of: dragAxis) { _, _ in }
+                }
 
-                    AetherSubtitleOverlay(
-                        clock: engine.clock,
-                        cues: controller.subtitleCues,
-                        fontScale: appState.subtitleFontScale
-                    )
-                    .allowsHitTesting(false)
-                    .ignoresSafeArea()
+                if isSpeedBoosting {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .ignoresSafeArea()
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onEnded { _ in endSpeedBoost() }
+                        )
+                }
+
+                if let gestureHUD {
+                    gestureHUDView(gestureHUD)
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+
+                if showDiagnostics {
+                    diagnosticsOverlay
+                        .transition(.opacity)
                 }
 
                 if controller.isLoading || controller.isBuffering {
@@ -719,24 +877,55 @@ struct AetherVideoPlayerView: View {
                 }
 
                 if showControls {
-                    VStack(spacing: 0) {
-                        topBar
-                        Spacer()
-                        if let engine = controller.engine {
-                            AetherTransportBar(
-                                clock: engine.clock,
-                                controller: controller,
-                                hasPrev: currentIndex > 0,
-                                hasNext: currentIndex < playlist.count - 1,
-                                isFullscreen: isFullscreen,
-                                onPrev: { switchTo(currentIndex - 1) },
-                                onNext: { switchTo(currentIndex + 1) },
-                                onToggleFullscreen: { toggleFullscreen() },
-                                onInteract: { scheduleHideControls() }
-                            )
+                    if isLocked {
+                        VStack {
+                            HStack {
+                                Button {
+                                    isLocked = false
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    showToast("已解锁屏幕手势")
+                                    bumpControls()
+                                } label: {
+                                    Image(systemName: "lock.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.yellow)
+                                        .frame(width: 40, height: 40)
+                                        .adaptiveGlassCircle(tint: .black.opacity(0.45), interactive: true, clear: true)
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                            }
+                            .padding(.leading, 18)
+                            .padding(.top, isFullscreen ? 18 : 14)
+                            Spacer()
                         }
+                        .transition(.opacity)
+                    } else {
+                        VStack(spacing: 0) {
+                            topBar
+                            Spacer()
+                            if let engine = controller.engine {
+                                AetherTransportBar(
+                                    clock: engine.clock,
+                                    controller: controller,
+                                    hasPrev: currentIndex > 0,
+                                    hasNext: currentIndex < playlist.count - 1,
+                                    isFullscreen: isFullscreen,
+                                    onPrev: { switchTo(currentIndex - 1) },
+                                    onNext: { switchTo(currentIndex + 1) },
+                                    onToggleFullscreen: { toggleFullscreen() },
+                                    onLock: {
+                                        isLocked = true
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        showToast("已锁定手势防误触")
+                                        scheduleHideControls()
+                                    },
+                                    onInteract: { scheduleHideControls() }
+                                )
+                            }
+                        }
+                        .transition(.opacity)
                     }
-                    .transition(.opacity)
                 }
 
                 if let toastMessage {
@@ -765,6 +954,10 @@ struct AetherVideoPlayerView: View {
         .onAppear {
             AppLogger.shared.info("Aether", "Appear dir=\(directoryPath) count=\(playlist.count) startIndex=\(startIndex) name=\(currentObject?.name ?? "nil")")
             OrientationHelper.unlockAll()
+            if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+               let window = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first {
+                SystemVolumeController.shared.attachIfNeeded(to: window)
+            }
             controller.configure(appState: appState)
             controller.onVideoEnded = {
                 if appState.autoPlayNext, currentIndex < playlist.count - 1 {
@@ -971,6 +1164,98 @@ struct AetherVideoPlayerView: View {
                 Label("字幕（\(controller.subtitleTracks.count)）", systemImage: "captions.bubble")
             }
 
+            // Secondary subtitle tracks (bilingual)
+            if !controller.subtitleTracks.isEmpty {
+                Menu {
+                    Button {
+                        controller.selectSecondarySubtitleTrack(nil)
+                        showToast("已关闭副字幕")
+                    } label: {
+                        HStack {
+                            Text("关闭副字幕")
+                            if controller.activeSecondarySubtitleTrackIndex == nil {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    ForEach(controller.subtitleTracks) { track in
+                        Button {
+                            controller.selectSecondarySubtitleTrack(track.id)
+                            showToast("已切换副字幕")
+                        } label: {
+                            HStack {
+                                Text(subtitleTrackLabel(track))
+                                if controller.activeSecondarySubtitleTrackIndex == track.id {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("副字幕（双语）", systemImage: "captions.bubble.fill")
+                }
+            }
+
+            // Subtitle delay fine-tuning
+            Menu {
+                ForEach([-2.0, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 2.0], id: \.self) { offset in
+                    Button {
+                        controller.setSubtitleDelay(offset)
+                        showToast(offset == 0 ? "字幕延迟已重置" : String(format: "字幕延迟 %+.2gs", offset))
+                    } label: {
+                        HStack {
+                            Text(offset == 0 ? "默认 (0s)" : String(format: "%+.2gs", offset))
+                            if abs(controller.subtitleDelaySeconds - offset) < 0.01 {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label(String(format: "字幕延迟（%+.2gs）", controller.subtitleDelaySeconds), systemImage: "clock.arrow.2.circlepath")
+            }
+
+            // Audio shaping (Dialogue lift / Night mode)
+            Menu {
+                ForEach(AetherAudioPreset.allCases) { preset in
+                    Button {
+                        controller.setAudioPreset(preset)
+                        showToast("音效：\(preset.displayName)")
+                    } label: {
+                        HStack {
+                            Text(preset.displayName)
+                            if controller.audioPreset == preset {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label("音频增强（\(controller.audioPreset.displayName)）", systemImage: "speaker.wave.2.bubble.left")
+            }
+
+            // Chapters
+            if !controller.chapters.isEmpty {
+                Menu {
+                    ForEach(controller.chapters) { chapter in
+                        Button {
+                            controller.selectChapter(chapter.id)
+                            showToast("跳转：\(chapter.name.isEmpty ? "章节 \(chapter.id + 1)" : chapter.name)")
+                        } label: {
+                            Text("\(Formatters.duration(chapter.startSeconds)) · \(chapter.name.isEmpty ? "章节 \(chapter.id + 1)" : chapter.name)")
+                        }
+                    }
+                } label: {
+                    Label("章节（\(controller.chapters.count)）", systemImage: "bookmark.fill")
+                }
+            }
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { showDiagnostics.toggle() }
+            } label: {
+                Label(showDiagnostics ? "隐藏播放信息" : "显示播放信息", systemImage: "info.circle")
+            }
+
             // Speed menu
             Menu {
                 ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
@@ -1121,6 +1406,155 @@ struct AetherVideoPlayerView: View {
         }
     }
 
+    private func handleDragChanged(_ value: DragGesture.Value, size: CGSize, currentTime: Double) {
+        let dx = value.translation.width
+        let dy = value.translation.height
+        if dragAxis == .undecided {
+            if abs(dx) > abs(dy) {
+                guard controller.duration > 0 else { return }
+                dragAxis = .seek
+                dragStartValue = currentTime
+                dragSeekTarget = currentTime
+            } else if value.startLocation.x < size.width * 0.5 {
+                dragAxis = .brightness
+                dragStartValue = Double(ScreenBrightnessHelper.current)
+            } else {
+                dragAxis = .volume
+                dragStartValue = Double(SystemVolumeController.shared.currentVolume)
+            }
+        }
+        switch dragAxis {
+        case .brightness:
+            let delta = Double(-dy / max(180, size.height * 0.65))
+            let next = min(1.0, max(0.0, dragStartValue + delta))
+            ScreenBrightnessHelper.set(CGFloat(next))
+            showHUD(.brightness(Float(next)), autoDismiss: false)
+        case .volume:
+            let delta = Double(-dy / max(180, size.height * 0.65))
+            let next = min(1.0, max(0.0, dragStartValue + delta))
+            SystemVolumeController.shared.currentVolume = Float(next)
+            showHUD(.volume(Float(next)), autoDismiss: false)
+        case .seek:
+            let span = min(180.0, max(60.0, controller.duration * 0.35))
+            let delta = Double(dx / max(220, size.width * 0.85)) * span
+            let target = max(0, min(controller.duration, dragStartValue + delta))
+            dragSeekTarget = target
+            showHUD(.seek(target: target, delta: target - dragStartValue), autoDismiss: false)
+        case .undecided:
+            break
+        }
+    }
+
+    private func handleDragEnded() {
+        let axis = dragAxis
+        dragAxis = .undecided
+        if axis == .seek {
+            controller.seek(to: dragSeekTarget)
+        }
+        if axis != .undecided {
+            scheduleHUDDismiss()
+        }
+    }
+
+    private func endSpeedBoost() {
+        guard isSpeedBoosting else { return }
+        isSpeedBoosting = false
+        controller.setRate(savedRateBeforeBoost)
+        scheduleHUDDismiss(delay: 0.25)
+    }
+
+    private func showHUD(_ value: AetherGestureHUD, autoDismiss: Bool) {
+        hudDismissTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.1)) {
+            gestureHUD = value
+        }
+        if autoDismiss { scheduleHUDDismiss() }
+    }
+
+    private func scheduleHUDDismiss(delay: Double = 0.85) {
+        hudDismissTask?.cancel()
+        hudDismissTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    gestureHUD = nil
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func gestureHUDView(_ hud: AetherGestureHUD) -> some View {
+        switch hud {
+        case .brightness(let val):
+            HStack(spacing: 8) {
+                Image(systemName: "sun.max.fill").foregroundColor(.yellow)
+                ProgressView(value: Double(val)).frame(width: 90).tint(.yellow)
+                Text("\(Int(val * 100))%").font(.caption.monospacedDigit()).foregroundColor(.white)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .adaptiveGlassCapsule(tint: .black.opacity(0.45), clear: true)
+        case .volume(let val):
+            HStack(spacing: 8) {
+                Image(systemName: val <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill").foregroundColor(.cyan)
+                ProgressView(value: Double(val)).frame(width: 90).tint(.cyan)
+                Text("\(Int(val * 100))%").font(.caption.monospacedDigit()).foregroundColor(.white)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .adaptiveGlassCapsule(tint: .black.opacity(0.45), clear: true)
+        case .seek(let target, let delta):
+            VStack(spacing: 4) {
+                Text(Formatters.duration(target))
+                    .font(.headline.monospacedDigit())
+                    .foregroundColor(.white)
+                Text(String(format: "%+.0f 秒", delta))
+                    .font(.caption.weight(.medium))
+                    .foregroundColor(.cyan)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .adaptiveGlassRect(cornerRadius: 16, tint: .black.opacity(0.5), clear: true)
+        case .speedBoost:
+            VStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "forward.fill").foregroundColor(.cyan)
+                    Text("2× 倍速播放中").font(.caption.weight(.semibold)).foregroundColor(.white)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .adaptiveGlassCapsule(tint: .black.opacity(0.5), clear: true)
+                .padding(.top, isFullscreen ? 54 : 62)
+                Spacer()
+            }
+        }
+    }
+
+    private var diagnosticsOverlay: some View {
+        VStack {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("播放信息").font(.caption.bold()).foregroundColor(.cyan)
+                    Text("来源：\(controller.sourceLabel)").font(.caption2.monospaced()).foregroundColor(.white)
+                    Text("路径：\(String(describing: controller.videoRoute)) · 编码：\(controller.videoCodecName.isEmpty ? "-" : controller.videoCodecName)").font(.caption2.monospaced()).foregroundColor(.white)
+                    Text("动态范围：\(String(describing: controller.videoFormat)) · 音效：\(controller.audioPreset.displayName)").font(.caption2.monospaced()).foregroundColor(.white)
+                    Text(String(format: "倍速：%.2g× · 字幕延迟：%+.2gs · 章节：%d", controller.playbackRate, controller.subtitleDelaySeconds, controller.chapters.count)).font(.caption2.monospaced()).foregroundColor(.white)
+                }
+                .padding(12)
+                .adaptiveGlassRect(cornerRadius: 14, tint: .black.opacity(0.58), clear: true)
+                Spacer()
+            }
+            .padding(.leading, 16)
+            .padding(.top, isFullscreen ? 58 : 66)
+            Spacer()
+        }
+        .onTapGesture {
+            withAnimation { showDiagnostics = false }
+        }
+    }
+
     private func showToast(_ text: String) {
         withAnimation { toastMessage = text }
         Task {
@@ -1141,10 +1575,14 @@ private struct AetherTransportBar: View {
     let onPrev: () -> Void
     let onNext: () -> Void
     let onToggleFullscreen: () -> Void
+    let onLock: () -> Void
     let onInteract: () -> Void
 
     @State private var isScrubbing: Bool = false
     @State private var scrubValue: Double = 0
+    @State private var scrubPreview: UIImage?
+    @State private var scrubTask: Task<Void, Never>?
+    @State private var lastPreviewTime: Double = -999
 
     private var displayedTime: Double {
         isScrubbing ? scrubValue : clock.currentTime
@@ -1152,31 +1590,79 @@ private struct AetherTransportBar: View {
 
     var body: some View {
         VStack(spacing: 10) {
+            if isScrubbing {
+                VStack(spacing: 4) {
+                    if let scrubPreview {
+                        Image(uiImage: scrubPreview)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 160, maxHeight: 90)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.35), lineWidth: 0.7))
+                    }
+                    Text(Formatters.duration(scrubValue))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.6), in: Capsule())
+                }
+                .transition(.opacity)
+            }
+
             HStack(spacing: 10) {
                 Text(Formatters.duration(displayedTime))
                     .font(.caption2.monospacedDigit())
                     .foregroundColor(.white.opacity(0.9))
                     .frame(minWidth: 42, alignment: .leading)
 
-                Slider(
-                    value: Binding(
-                        get: { controller.duration > 0 ? min(controller.duration, displayedTime) : 0 },
-                        set: { newVal in
-                            scrubValue = newVal
+                ZStack {
+                    Slider(
+                        value: Binding(
+                            get: { controller.duration > 0 ? min(controller.duration, displayedTime) : 0 },
+                            set: { newVal in
+                                scrubValue = newVal
+                                if isScrubbing {
+                                    scheduleScrubPreview(at: newVal)
+                                }
+                                onInteract()
+                            }
+                        ),
+                        in: 0...max(controller.duration, 1),
+                        onEditingChanged: { editing in
+                            isScrubbing = editing
+                            if editing {
+                                scrubValue = clock.currentTime
+                                scheduleScrubPreview(at: scrubValue)
+                            } else {
+                                scrubTask?.cancel()
+                                scrubPreview = nil
+                                lastPreviewTime = -999
+                                controller.seek(to: scrubValue)
+                            }
                             onInteract()
                         }
-                    ),
-                    in: 0...max(controller.duration, 1),
-                    onEditingChanged: { editing in
-                        isScrubbing = editing
-                        if !editing {
-                            controller.seek(to: scrubValue)
+                    )
+                    .tint(.cyan)
+                    .disabled(controller.duration <= 0)
+
+                    // Chapter tick marks along slider track.
+                    if controller.duration > 0 && !controller.chapters.isEmpty {
+                        GeometryReader { g in
+                            ForEach(controller.chapters) { ch in
+                                let ratio = max(0, min(1, ch.startSeconds / controller.duration))
+                                if ratio > 0.01 && ratio < 0.99 {
+                                    Capsule()
+                                        .fill(Color.yellow.opacity(0.85))
+                                        .frame(width: 2, height: 8)
+                                        .position(x: g.size.width * ratio, y: g.size.height * 0.5)
+                                }
+                            }
                         }
-                        onInteract()
+                        .allowsHitTesting(false)
                     }
-                )
-                .tint(.cyan)
-                .disabled(controller.duration <= 0)
+                }
+                .frame(height: 28)
 
                 Text(Formatters.duration(controller.duration))
                     .font(.caption2.monospacedDigit())
@@ -1231,6 +1717,15 @@ private struct AetherTransportBar: View {
 
                 Spacer()
 
+                Button(action: onLock) {
+                    Image(systemName: "lock.open")
+                        .font(.subheadline)
+                        .foregroundColor(.white)
+                        .frame(width: 34, height: 34)
+                        .adaptiveGlassCircle(tint: .white.opacity(0.14), interactive: true, clear: true)
+                }
+                .buttonStyle(.plain)
+
                 Button(action: onToggleFullscreen) {
                     Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                         .font(.subheadline.weight(.semibold))
@@ -1253,65 +1748,98 @@ private struct AetherTransportBar: View {
             .ignoresSafeArea(edges: .bottom)
         )
     }
+
+    private func scheduleScrubPreview(at target: Double) {
+        guard abs(target - lastPreviewTime) >= 1.5 else { return }
+        scrubTask?.cancel()
+        scrubTask = Task {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            lastPreviewTime = target
+            let img = await controller.fetchScrubThumbnail(at: target)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if let img { scrubPreview = img }
+            }
+        }
+    }
 }
 
 private struct AetherSubtitleOverlay: View {
     @ObservedObject var clock: PlaybackClock
-    let cues: [SubtitleCue]
+    let primaryCues: [SubtitleCue]
+    let secondaryCues: [SubtitleCue]
+    let subtitleDelaySeconds: Double
     let fontScale: Double
 
-    private var activeCues: [SubtitleCue] {
-        guard !cues.isEmpty else { return [] }
-        let t = clock.sourceTime
-        return cues.filter { t >= $0.startTime && t <= $0.endTime }
+    private func active(in list: [SubtitleCue]) -> [SubtitleCue] {
+        guard !list.isEmpty else { return [] }
+        let t = clock.sourceTime - subtitleDelaySeconds
+        return list.filter { t >= $0.startTime && t <= $0.endTime }
     }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                ForEach(activeCues) { cue in
-                    switch cue.body {
-                    case .text(let str):
-                        VStack {
-                            Spacer()
-                            Text(str)
-                                .font(.system(size: 18 * fontScale, weight: .semibold))
-                                .foregroundColor(.white)
-                                .multilineTextAlignment(.center)
-                                .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
-                                .padding(.horizontal, 24)
-                                .padding(.bottom, 56)
-                        }
-                    case .richText(let runs):
-                        VStack {
-                            Spacer()
-                            runsText(runs)
-                                .font(.system(size: 18 * fontScale, weight: .semibold))
-                                .multilineTextAlignment(.center)
-                                .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
-                                .padding(.horizontal, 24)
-                                .padding(.bottom, 56)
-                        }
-                    case .image(let subImg):
-                        let pos = subImg.position
-                        let w = max(1, pos.width * geo.size.width)
-                        let h = max(1, pos.height * geo.size.height)
-                        let x = (pos.origin.x + pos.width * 0.5) * geo.size.width
-                        let y = (pos.origin.y + pos.height * 0.5) * geo.size.height
-                        Image(decorative: subImg.cgImage, scale: 1.0)
-                            .resizable()
-                            .frame(width: w, height: h)
-                            .position(x: x, y: y)
+        let primary = active(in: primaryCues)
+        let secondary = active(in: secondaryCues)
+        if primary.isEmpty && secondary.isEmpty {
+            EmptyView()
+        } else {
+            GeometryReader { geo in
+                ZStack {
+                    ForEach(primary) { cue in
+                        cueView(cue, geo: geo, isSecondary: false)
+                    }
+                    ForEach(secondary) { cue in
+                        cueView(cue, geo: geo, isSecondary: true)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func cueView(_ cue: SubtitleCue, geo: GeometryProxy, isSecondary: Bool) -> some View {
+        let baseSize = (isSecondary ? 14.5 : 18.0) * fontScale
+        let bottomPad: CGFloat = isSecondary ? 104 : 56
+        switch cue.body {
+        case .text(let str):
+            VStack {
+                Spacer()
+                Text(str)
+                    .font(.system(size: baseSize, weight: isSecondary ? .medium : .semibold))
+                    .foregroundColor(isSecondary ? .yellow.opacity(0.95) : .white)
+                    .multilineTextAlignment(.center)
+                    .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, bottomPad)
+            }
+        case .richText(let runs):
+            VStack {
+                Spacer()
+                runsText(runs)
+                    .font(.system(size: baseSize, weight: isSecondary ? .medium : .semibold))
+                    .multilineTextAlignment(.center)
+                    .shadow(color: .black.opacity(0.9), radius: 2, x: 0, y: 1)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, bottomPad)
+            }
+        case .image(let subImg):
+            let pos = subImg.position
+            let w = max(1, pos.width * geo.size.width)
+            let h = max(1, pos.height * geo.size.height)
+            let x = (pos.origin.x + pos.width * 0.5) * geo.size.width
+            let y = (pos.origin.y + pos.height * 0.5) * geo.size.height
+            Image(decorative: subImg.cgImage, scale: 1.0)
+                .resizable()
+                .frame(width: w, height: h)
+                .position(x: x, y: y)
         }
     }
 

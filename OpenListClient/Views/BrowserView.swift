@@ -264,18 +264,27 @@ struct BrowserView: View {
 
                 Menu {
                     if canWrite {
-                        Button {
-                            newFolderName = ""
-                            showNewFolderAlert = true
-                        } label: {
-                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                        if let rawCryptProfile = appState.matchingCryptRemoteProfile(serverID: server.id, path: path) {
+                            Button {
+                                actionAlertMessage = "当前位于原始加密远端目录，直接新建/上传/重命名会写入未加密的明文名称。请切换到对应的 Crypt 挂载点（\(rawCryptProfile.normalizedMountPath)）再执行写操作。"
+                            } label: {
+                                Label("写操作已保护（前往 \(rawCryptProfile.normalizedMountPath)）", systemImage: "lock.shield")
+                            }
+                            Divider()
+                        } else {
+                            Button {
+                                newFolderName = ""
+                                showNewFolderAlert = true
+                            } label: {
+                                Label("新建文件夹", systemImage: "folder.badge.plus")
+                            }
+                            Button {
+                                showUploadPicker = true
+                            } label: {
+                                Label("从相册上传", systemImage: "arrow.up.circle")
+                            }
+                            Divider()
                         }
-                        Button {
-                            showUploadPicker = true
-                        } label: {
-                            Label("从相册上传", systemImage: "arrow.up.circle")
-                        }
-                        Divider()
                     }
                     Button {
                         showMediaLibrary = true
@@ -398,6 +407,11 @@ struct BrowserView: View {
         .onChange(of: filter) { _, _ in recomputeFilteredItems() }
         .onChange(of: appState.sortField) { _, _ in recomputeFilteredItems() }
         .onChange(of: appState.sortAscending) { _, _ in recomputeFilteredItems() }
+        .onChange(of: appState.cryptProfiles) { _, _ in
+            Task {
+                await loadDirectory(forceRefresh: false)
+            }
+        }
         .sheet(isPresented: $showPasswordSheet) {
             PasswordPromptSheet(
                 path: path,
@@ -436,7 +450,7 @@ struct BrowserView: View {
             maxSelectionCount: 10,
             matching: .any(of: [.images, .videos])
         )
-        .onChange(of: uploadItems) { newItems in
+        .onChange(of: uploadItems) { _, newItems in
             guard !newItems.isEmpty else { return }
             let batch = newItems
             uploadItems = []
@@ -1068,6 +1082,7 @@ struct BrowserView: View {
         let serverID = server.id
         let serverDisplayName = server.displayName
         let dirPath = path
+        let dirCryptContext = appState.cryptContext(for: server, path: path)
 
         isResolvingExternal = true
         defer { isResolvingExternal = false }
@@ -1099,7 +1114,8 @@ struct BrowserView: View {
                             path: p,
                             title: obj.name,
                             url: url,
-                            sameOriginToken: authToken
+                            sameOriginToken: authToken,
+                            cryptContext: dirCryptContext
                         )
                         return (idx, item)
                     }
@@ -1416,6 +1432,10 @@ struct BrowserView: View {
     }
 
     private func performRename(item: OpenListObject, newName: String) async {
+        if let rawCryptProfile = appState.matchingCryptRemoteProfile(serverID: server.id, path: path) {
+            actionAlertMessage = "原始加密远端目录禁止直接重命名，请前往 \(rawCryptProfile.normalizedMountPath) 操作。"
+            return
+        }
         guard let api = appState.api(for: server) else { return }
         do {
             try await api.rename(path: PathUtils.join(directory: normalizedPath, name: item.wireName), newName: newName)
@@ -1458,6 +1478,10 @@ struct BrowserView: View {
     }
 
     private func performUploads(_ pickerItems: [PhotosPickerItem]) async {
+        if let rawCryptProfile = appState.matchingCryptRemoteProfile(serverID: server.id, path: path) {
+            actionAlertMessage = "原始加密远端目录禁止直接上传，请前往 \(rawCryptProfile.normalizedMountPath) 操作。"
+            return
+        }
         guard let api = appState.api(for: server) else { return }
         var succeeded = 0
         var lastError: String?

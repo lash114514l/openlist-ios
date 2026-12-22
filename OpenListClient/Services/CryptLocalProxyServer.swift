@@ -35,6 +35,10 @@ actor DirectLinkCache {
     func remove(key: String) {
         entries.removeValue(forKey: key)
     }
+
+    func clearAll() {
+        entries.removeAll()
+    }
 }
 
 /// Actor backing one encrypted file on Google Drive (or any Range-capable upstream returned

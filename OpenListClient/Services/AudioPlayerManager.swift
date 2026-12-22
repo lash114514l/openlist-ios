@@ -10,6 +10,11 @@ struct AudioTrackItem: Identifiable, Equatable {
     let title: String
     let url: URL
     let sameOriginToken: String?
+    var cryptContext: CryptDirectContext? = nil
+
+    static func == (lhs: AudioTrackItem, rhs: AudioTrackItem) -> Bool {
+        lhs.id == rhs.id && lhs.url == rhs.url && lhs.title == rhs.title
+    }
 }
 
 @MainActor
@@ -32,6 +37,8 @@ final class AudioPlayerManager: ObservableObject {
     private var timeControlObservation: NSKeyValueObservation?
     private var remoteCommandsConfigured: Bool = false
     private var wasPlayingBeforeInterruption: Bool = false
+    private var activeCryptSessionID: String?
+    private var cryptResolveTask: Task<Void, Never>?
 
     var currentTrack: AudioTrackItem? {
         guard queue.indices.contains(currentIndex) else { return nil }
@@ -155,7 +162,50 @@ final class AudioPlayerManager: ObservableObject {
         if let token = track.sameOriginToken, !token.isEmpty {
             options["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token]
         }
-        let asset = AVURLAsset(url: track.url, options: options.isEmpty ? nil : options)
+
+        // Prefer zero-VPS-traffic direct rclone Crypt decryption when playing audio inside a Crypt drive.
+        if let ctx = track.cryptContext, !track.url.isFileURL {
+            errorMessage = nil
+            currentTime = 0
+            duration = 0
+            isPlaying = true
+            let trackID = track.id
+            cryptResolveTask = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let (localURL, sid) = try await CryptLocalProxyServer.shared.preparePlaybackURL(
+                        server: ctx.server,
+                        adminToken: ctx.adminToken,
+                        virtualPath: track.path,
+                        filename: track.title,
+                        profile: ctx.profile,
+                        password: ctx.password,
+                        salt: ctx.salt
+                    )
+                    guard !Task.isCancelled, self.currentTrack?.id == trackID else {
+                        CryptLocalProxyServer.shared.releaseSession(id: sid)
+                        return
+                    }
+                    await MainActor.run {
+                        self.activeCryptSessionID = sid
+                        self.mountAndPlayAsset(url: localURL, options: [:], track: track)
+                    }
+                } catch {
+                    guard !Task.isCancelled, self.currentTrack?.id == trackID else { return }
+                    AppLogger.shared.warn("Audio", "Crypt direct audio failed, falling back to URL: \(error.localizedDescription)")
+                    await MainActor.run {
+                        self.mountAndPlayAsset(url: track.url, options: options, track: track)
+                    }
+                }
+            }
+            return
+        }
+
+        mountAndPlayAsset(url: track.url, options: options, track: track)
+    }
+
+    private func mountAndPlayAsset(url: URL, options: [String: Any], track: AudioTrackItem) {
+        let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         let item = AVPlayerItem(asset: asset)
         let newPlayer = AVPlayer(playerItem: item)
 
@@ -230,6 +280,12 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func cleanupPlayer() {
+        cryptResolveTask?.cancel()
+        cryptResolveTask = nil
+        if let sid = activeCryptSessionID {
+            CryptLocalProxyServer.shared.releaseSession(id: sid)
+            activeCryptSessionID = nil
+        }
         statusObservation?.invalidate()
         statusObservation = nil
         timeControlObservation?.invalidate()

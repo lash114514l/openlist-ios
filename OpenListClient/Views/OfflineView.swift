@@ -90,15 +90,26 @@ struct OfflineSectionView: View {
                                             .font(.subheadline.weight(.medium))
                                             .lineLimit(1)
                                         ProgressView(value: task.progress)
-                                            .tint(task.isPaused ? .orange : .cyan)
-                                        HStack {
-                                            if let status = task.errorMessage, !status.isEmpty {
+                                            .tint(task.failedMessage != nil ? .red : (task.isPaused ? .orange : .cyan))
+                                        HStack(spacing: 6) {
+                                            if let failed = task.failedMessage, !failed.isEmpty {
+                                                Text("失败：\(failed)")
+                                                    .foregroundColor(.red)
+                                                    .lineLimit(1)
+                                            } else if let status = task.errorMessage, !status.isEmpty {
                                                 Text(status)
                                                     .foregroundColor(task.isPaused ? .orange : .cyan)
                                             } else {
                                                 Text(Formatters.byteCount(task.bytesWritten))
                                                 if task.totalBytes > 0 {
                                                     Text("/ \(Formatters.byteCount(task.totalBytes))")
+                                                }
+                                                if task.speedBytesPerSecond > 1024 {
+                                                    Text("· \(Formatters.byteCount(Int64(task.speedBytesPerSecond)))/s")
+                                                        .foregroundColor(.cyan)
+                                                }
+                                                if let eta = task.etaSeconds, eta.isFinite, eta < 86400 * 7 {
+                                                    Text("· 剩 \(Formatters.duration(eta))")
                                                 }
                                             }
                                             Spacer()
@@ -114,9 +125,9 @@ struct OfflineSectionView: View {
                                             offline.pauseDownload(id: task.id)
                                         }
                                     } label: {
-                                        Image(systemName: task.isPaused ? "play.circle.fill" : "pause.circle.fill")
+                                        Image(systemName: task.failedMessage != nil ? "arrow.clockwise.circle.fill" : (task.isPaused ? "play.circle.fill" : "pause.circle.fill"))
                                             .font(.title3)
-                                            .foregroundColor(task.isPaused ? .green : .cyan)
+                                            .foregroundColor(task.failedMessage != nil ? .orange : (task.isPaused ? .green : .cyan))
                                     }
                                     .buttonStyle(.borderless)
                                     Button {

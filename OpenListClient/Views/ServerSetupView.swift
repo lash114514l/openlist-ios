@@ -83,7 +83,7 @@ struct ServerSetupView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: authMode) { _ in
+                .onChange(of: authMode) { _, _ in
                     errorMessage = nil
                     needsTwoFactor = false
                 }

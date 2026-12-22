@@ -44,6 +44,16 @@ struct CryptSettingsView: View {
                     } label: {
                         Label("手动添加加密直连配置", systemImage: "plus.circle")
                     }
+
+                    Button {
+                        Task {
+                            await DirectLinkCache.shared.clearAll()
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            alertMessage = "已清空直连链接缓存，下次打开文件将重新获取 Google Drive 直链。"
+                        }
+                    } label: {
+                        Label("清空直连链接缓存", systemImage: "arrow.triangle.2.circlepath")
+                    }
                 } header: {
                     Text("配置管理")
                 }

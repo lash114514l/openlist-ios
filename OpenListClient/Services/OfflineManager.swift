@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 import SwiftUI
 import UIKit
+import UserNotifications
 
 struct OfflineFileRecord: Identifiable, Codable, Equatable {
     var id: String { "\(serverID.uuidString)|\(path)" }
@@ -26,6 +27,15 @@ struct ActiveDownloadTask: Identifiable {
     var totalBytes: Int64
     var errorMessage: String?
     var isPaused: Bool = false
+    var speedBytesPerSecond: Double = 0
+    var failedMessage: String? = nil
+
+    var etaSeconds: Double? {
+        guard !isPaused, failedMessage == nil, speedBytesPerSecond > 1024, totalBytes > bytesWritten else {
+            return nil
+        }
+        return Double(totalBytes - bytesWritten) / speedBytesPerSecond
+    }
 }
 
 private struct PausedDownloadRecord: Codable, Equatable {
@@ -142,7 +152,36 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     private var activeDecryptFlags: [String: AtomicCancelFlag] = [:]  // recordID -> cancel flag
     private var userCancelledDecryptIDs: Set<String> = []
     private var userPausedDecryptIDs: Set<String> = []
+    private var speedSamples: [String: (bytes: Int64, date: Date)] = [:]
     private var backgroundCompletionHandler: (() -> Void)?
+
+    private static var allowsCellularDownload: Bool {
+        UserDefaults.standard.object(forKey: AppStorageKeys.allowsCellularOfflineDownload) as? Bool ?? true
+    }
+
+    private static var notifyOnComplete: Bool {
+        UserDefaults.standard.object(forKey: AppStorageKeys.notifyDownloadComplete) as? Bool ?? true
+    }
+
+    private func requestNotificationPermissionIfNeeded() {
+        guard Self.notifyOnComplete else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+    }
+
+    private func postCompletionNotification(name: String, sizeBytes: Int64) {
+        guard Self.notifyOnComplete else { return }
+        guard UIApplication.shared.applicationState != .active else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "离线下载完成"
+        content.body = "\(name)（\(Formatters.byteCount(sizeBytes))）"
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: "ol_dl_\(UUID().uuidString)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
 
     private override init() {
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -218,9 +257,11 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         }
 
         var request = URLRequest(url: remoteURL)
+        request.allowsCellularAccess = Self.allowsCellularDownload
         if let token, !token.isEmpty, let base = server.baseURL, PathUtils.isSameOrigin(remoteURL, base) {
             request.setValue(token, forHTTPHeaderField: "Authorization")
         }
+        requestNotificationPermissionIfNeeded()
         let ext = object.fileExtension.isEmpty ? (object.isVideo ? "mp4" : "bin") : object.fileExtension
         let jobID = UUID().uuidString
         let meta = PendingDownloadMeta(
@@ -259,6 +300,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             return
         }
         let ext = object.fileExtension.isEmpty ? (object.isVideo ? "mp4" : "bin") : object.fileExtension
+        requestNotificationPermissionIfNeeded()
         activeDownloads.append(ActiveDownloadTask(
             id: key,
             name: object.name,
@@ -444,8 +486,11 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
 
         if let idx = activeDownloads.firstIndex(where: { $0.id == id }) {
             activeDownloads[idx].isPaused = false
+            activeDownloads[idx].failedMessage = nil
+            activeDownloads[idx].speedBytesPerSecond = 0
             activeDownloads[idx].errorMessage = record.isLocalDecrypt ? "正在本地解密..." : nil
         }
+        speedSamples.removeValue(forKey: id)
 
         if record.isLocalDecrypt {
             if let decMeta = pendingDecrypts.values.first(where: { $0.id == id }) {
@@ -749,6 +794,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         }
         var request = URLRequest(url: directURL)
         request.timeoutInterval = 60
+        request.allowsCellularAccess = Self.allowsCellularDownload
         for (k, v) in link.flatHeaders {
             request.setValue(v, forHTTPHeaderField: k)
         }
@@ -756,7 +802,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     private static func loadSavedServer(id: UUID) -> ServerConfig? {
-        guard let data = UserDefaults.standard.data(forKey: "openlist.servers.v1"),
+        guard let data = UserDefaults.standard.data(forKey: AppStorageKeys.servers),
               let servers = try? JSONDecoder().decode([ServerConfig].self, from: data) else {
             return nil
         }
@@ -764,7 +810,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     }
 
     private static func loadSavedCryptProfile(id: UUID) -> CryptProfile? {
-        guard let data = UserDefaults.standard.data(forKey: "openlist.cryptProfiles.v1"),
+        guard let data = UserDefaults.standard.data(forKey: AppStorageKeys.cryptProfiles),
               let profiles = try? JSONDecoder().decode([CryptProfile].self, from: data) else {
             return nil
         }
@@ -909,6 +955,8 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     self.files.removeAll { $0.id == record.id }
                     self.files.insert(record, at: 0)
                     self.saveIndex()
+                    self.speedSamples.removeValue(forKey: meta.id)
+                    self.postCompletionNotification(name: meta.name, sizeBytes: ptBytes)
                     AppLogger.shared.info("Offline", "Crypt BG decrypt complete name=\(meta.name) bytes=\(ptBytes)")
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 }
@@ -1053,6 +1101,17 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                   let meta = self.pendingDownloads[jobID],
                   let idx = self.activeDownloads.firstIndex(where: { $0.id == meta.id }) else { return }
             let denom = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : self.activeDownloads[idx].totalBytes
+            let now = Date()
+            if let prev = self.speedSamples[meta.id] {
+                let dt = now.timeIntervalSince(prev.date)
+                let db = totalBytesWritten - prev.bytes
+                if dt >= 0.15 && db >= 0 {
+                    let instant = Double(db) / dt
+                    let existing = self.activeDownloads[idx].speedBytesPerSecond
+                    self.activeDownloads[idx].speedBytesPerSecond = existing > 0 ? (existing * 0.65 + instant * 0.35) : instant
+                }
+            }
+            self.speedSamples[meta.id] = (totalBytesWritten, now)
             self.activeDownloads[idx].bytesWritten = totalBytesWritten
             if denom > 0 {
                 self.activeDownloads[idx].totalBytes = denom
@@ -1182,6 +1241,8 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 self.files.removeAll { $0.id == record.id }
                 self.files.insert(record, at: 0)
                 self.saveIndex()
+                self.speedSamples.removeValue(forKey: meta.id)
+                self.postCompletionNotification(name: meta.name, sizeBytes: size)
                 AppLogger.shared.info("Offline", "BG download complete name=\(meta.name) bytes=\(size)")
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             case .failure(let error):
@@ -1232,8 +1293,27 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                 return
             }
 
-            self.activeDownloads.removeAll { $0.id == meta.id }
-            if !isCancelled {
+            self.speedSamples.removeValue(forKey: meta.id)
+            if isCancelled {
+                self.activeDownloads.removeAll { $0.id == meta.id }
+            } else {
+                // Keep failed task visible & resumable/retryable in place instead of silently dropping it.
+                let written = self.activeDownloads.first(where: { $0.id == meta.id })?.bytesWritten ?? 0
+                let total = max(self.activeDownloads.first(where: { $0.id == meta.id })?.totalBytes ?? 0, meta.expectedSize)
+                self.pausedDownloads[meta.id] = PausedDownloadRecord(
+                    meta: meta,
+                    bytesWritten: written,
+                    totalBytes: total,
+                    resumeFileName: nil,
+                    isLocalDecrypt: false
+                )
+                self.savePausedDownloads()
+                if let idx = self.activeDownloads.firstIndex(where: { $0.id == meta.id }) {
+                    self.activeDownloads[idx].isPaused = true
+                    self.activeDownloads[idx].speedBytesPerSecond = 0
+                    self.activeDownloads[idx].failedMessage = error.localizedDescription
+                    self.activeDownloads[idx].errorMessage = nil
+                }
                 self.lastErrorMessage = "「\(meta.name)」下载失败：\(error.localizedDescription)"
                 AppLogger.shared.error("Offline", "BG download error name=\(meta.name): \(error.localizedDescription)")
             }

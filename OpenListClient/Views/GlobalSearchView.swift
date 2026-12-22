@@ -6,11 +6,14 @@ struct GlobalSearchView: View {
 
     let server: ServerConfig
     let startParent: String
+    var showCloseButton: Bool = true
 
     @State private var keyword: String = ""
     @State private var scopeFilter: BrowserFilter = .all
     @State private var searchCurrentSubtreeOnly: Bool = false
     @State private var results: [SearchResultNode] = []
+    @State private var cachedFilteredResults: [SearchResultNode] = []
+    @State private var debounceTask: Task<Void, Never>?
     @State private var totalCount: Int64 = 0
     @State private var currentPage: Int = 1
     @State private var searchGeneration: Int = 0
@@ -25,8 +28,10 @@ struct GlobalSearchView: View {
 
     private let pageSize: Int = 60
 
-    private var filteredResults: [SearchResultNode] {
-        results.filter { node in
+    private var filteredResults: [SearchResultNode] { cachedFilteredResults }
+
+    private func recomputeFilteredResults() {
+        cachedFilteredResults = results.filter { node in
             let obj = node.toObject()
             switch scopeFilter {
             case .all: return true
@@ -123,12 +128,32 @@ struct GlobalSearchView: View {
             .navigationTitle("全站搜索")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                if showCloseButton {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { dismiss() }
+                    }
                 }
             }
             .searchable(text: $keyword, placement: .navigationBarDrawer(displayMode: .always), prompt: "输入文件名关键词")
+            .onChange(of: keyword) { _, newValue in
+                debounceTask?.cancel()
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    results = []
+                    cachedFilteredResults = []
+                    hasSearched = false
+                    return
+                }
+                debounceTask = Task {
+                    try? await Task.sleep(nanoseconds: 320_000_000)
+                    guard !Task.isCancelled else { return }
+                    await runSearch(reset: true)
+                }
+            }
+            .onChange(of: scopeFilter) { _, _ in recomputeFilteredResults() }
+            .onChange(of: results.count) { _, _ in recomputeFilteredResults() }
             .onSubmit(of: .search) {
+                debounceTask?.cancel()
                 Task { await runSearch(reset: true) }
             }
             .fullScreenCover(item: $galleryPresentation) { pres in
@@ -268,6 +293,7 @@ struct GlobalSearchView: View {
                     Task {
                         if let url = await resolveURL(for: node), let base = server.baseURL {
                             let tok = PathUtils.isSameOrigin(url, base) ? appState.token(for: server) : nil
+                            let cryptCtx = appState.cryptContext(for: server, path: fullPath)
                             AudioPlayerManager.shared.play(queue: [
                                 AudioTrackItem(
                                     serverID: server.id,
@@ -275,7 +301,8 @@ struct GlobalSearchView: View {
                                     path: fullPath,
                                     title: obj.name,
                                     url: url,
-                                    sameOriginToken: tok
+                                    sameOriginToken: tok,
+                                    cryptContext: cryptCtx
                                 )
                             ], startIndex: 0)
                         }

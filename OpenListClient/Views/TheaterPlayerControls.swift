@@ -21,6 +21,28 @@ enum VideoGravityMode: String {
     }
 }
 
+enum ScreenBrightnessHelper {
+    @MainActor
+    static var current: CGFloat {
+        activeScreen?.brightness ?? 0.5
+    }
+
+    @MainActor
+    static func set(_ value: CGFloat) {
+        activeScreen?.brightness = min(1.0, max(0.0, value))
+    }
+
+    @MainActor
+    private static var activeScreen: UIScreen? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?.screen
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first?.screen
+    }
+}
+
 /// Hidden MPVolumeView bridge to adjust system volume programmatically via gesture.
 final class SystemVolumeController {
     static let shared = SystemVolumeController()
@@ -290,7 +312,7 @@ struct TheaterPlayerStage: View {
                         )
                 }
             }
-            .onChange(of: isLongPressActive) { active in
+            .onChange(of: isLongPressActive) { _, active in
                 if active {
                     if !isLocked && isPlaying {
                         beginSpeedBoost()
@@ -774,22 +796,11 @@ struct TheaterPlayerStage: View {
     }
 
     private func currentScreenBrightness() -> CGFloat {
-        if let screen = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .first?.screen {
-            return screen.brightness
-        }
-        return UIScreen.main.brightness
+        ScreenBrightnessHelper.current
     }
 
     private func setScreenBrightness(_ value: CGFloat) {
-        if let screen = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .first?.screen {
-            screen.brightness = value
-        } else {
-            UIScreen.main.brightness = value
-        }
+        ScreenBrightnessHelper.set(value)
     }
 
     private func rateLabel(_ rate: Float) -> String {

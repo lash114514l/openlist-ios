@@ -1,5 +1,6 @@
 import UIKit
 import CryptoKit
+import ImageIO
 
 final class DiskImageCache {
     static let shared = DiskImageCache()
@@ -9,10 +10,13 @@ final class DiskImageCache {
     private let cacheDirectory: URL
     private let ioQueue = DispatchQueue(label: "com.openlistclient.diskcache", qos: .utility)
     private let maxDiskBytes: Int64 = 200 * 1024 * 1024 // 200 MB
+    private let trimLock = NSLock()
+    private var writesSinceLastTrim: Int = 0
+    private var lastTrimDate: Date = .distantPast
 
     private init() {
-        memory.countLimit = 300
-        memory.totalCostLimit = 80 * 1024 * 1024
+        memory.countLimit = 350
+        memory.totalCostLimit = 96 * 1024 * 1024
         let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
         cacheDirectory = caches.appendingPathComponent("OpenListThumbCache", isDirectory: true)
         try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
@@ -23,46 +27,46 @@ final class DiskImageCache {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Zero-SHA256 fast memory lookup for smooth 120Hz scrolling.
     func memoryImage(forKey key: String) -> UIImage? {
-        let hashed = keyHash(key)
-        return memory.object(forKey: hashed as NSString)
+        memory.object(forKey: key as NSString)
     }
 
     func image(forKey key: String) -> UIImage? {
-        let hashed = keyHash(key)
-        if let cached = memory.object(forKey: hashed as NSString) {
+        if let cached = memory.object(forKey: key as NSString) {
             return cached
         }
+        let hashed = keyHash(key)
         let url = cacheDirectory.appendingPathComponent("\(hashed).jpg")
         guard let data = try? Data(contentsOf: url),
-              let image = UIImage(data: data) else {
+              let image = Self.eagerDecodedImage(from: data) else {
             return nil
         }
         let cost = Int(image.size.width * image.size.height * 4)
-        memory.setObject(image, forKey: hashed as NSString, cost: cost)
+        memory.setObject(image, forKey: key as NSString, cost: cost)
         return image
     }
 
     func store(_ image: UIImage, forKey key: String) {
-        let hashed = keyHash(key)
         let cost = Int(image.size.width * image.size.height * 4)
-        memory.setObject(image, forKey: hashed as NSString, cost: cost)
-        let url = cacheDirectory.appendingPathComponent("\(hashed).jpg")
+        memory.setObject(image, forKey: key as NSString, cost: cost)
         ioQueue.async { [weak self] in
             guard let self else { return }
+            let hashed = self.keyHash(key)
+            let url = self.cacheDirectory.appendingPathComponent("\(hashed).jpg")
             if let jpeg = image.jpegData(compressionQuality: 0.82) {
                 try? jpeg.write(to: url, options: .atomic)
             }
-            self.trimIfNeeded()
+            self.trimIfNeededThrottled()
         }
     }
 
     func remove(forKey key: String) {
-        let hashed = keyHash(key)
-        memory.removeObject(forKey: hashed as NSString)
-        let url = cacheDirectory.appendingPathComponent("\(hashed).jpg")
+        memory.removeObject(forKey: key as NSString)
         ioQueue.async { [weak self] in
-            try? self?.fileManager.removeItem(at: url)
+            guard let self else { return }
+            let url = self.cacheDirectory.appendingPathComponent("\(self.keyHash(key)).jpg")
+            try? self.fileManager.removeItem(at: url)
         }
     }
 
@@ -90,6 +94,40 @@ final class DiskImageCache {
             guard let self else { return }
             try? self.fileManager.removeItem(at: self.cacheDirectory)
             try? self.fileManager.createDirectory(at: self.cacheDirectory, withIntermediateDirectories: true)
+            self.trimLock.lock()
+            self.writesSinceLastTrim = 0
+            self.lastTrimDate = Date()
+            self.trimLock.unlock()
+        }
+    }
+
+    private static func eagerDecodedImage(from data: Data) -> UIImage? {
+        let cfData = data as CFData
+        guard let source = CGImageSourceCreateWithData(cfData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: false
+        ]
+        guard let cg = CGImageSourceCreateImageAtIndex(source, 0, opts as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        return UIImage(cgImage: cg)
+    }
+
+    private func trimIfNeededThrottled() {
+        let now = Date()
+        trimLock.lock()
+        writesSinceLastTrim += 1
+        let shouldTrim = writesSinceLastTrim >= 20 || now.timeIntervalSince(lastTrimDate) >= 30
+        if shouldTrim {
+            writesSinceLastTrim = 0
+            lastTrimDate = now
+        }
+        trimLock.unlock()
+        if shouldTrim {
+            trimIfNeeded()
         }
     }
 
@@ -116,7 +154,9 @@ final class DiskImageCache {
         for entry in entries {
             try? fileManager.removeItem(at: entry.url)
             total -= entry.size
-            if total <= (maxDiskBytes * 3) / 4 { break }
+            if total <= maxDiskBytes * 3 / 4 {
+                break
+            }
         }
     }
 }

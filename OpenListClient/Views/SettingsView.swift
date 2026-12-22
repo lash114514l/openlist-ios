@@ -206,6 +206,8 @@ struct SettingsView: View {
 
             Section {
                 Toggle("面容 ID / 密码应用锁", isOn: $lockManager.isEnabled)
+                Toggle("允许蜂窝网络离线下载", isOn: $appState.allowsCellularOfflineDownload)
+                Toggle("后台下载完成时通知", isOn: $appState.notifyDownloadComplete)
                 NavigationLink {
                     CryptSettingsView()
                 } label: {

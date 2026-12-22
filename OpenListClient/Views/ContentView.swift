@@ -21,7 +21,7 @@ struct ContentView: View {
             lockManager.syncLockWindow()
             AppLogger.shared.info("App", "ContentView appear servers=\(appState.servers.count) history=\(appState.history.count) favorites=\(appState.favorites.count)")
         }
-        .onChange(of: scenePhase) { newPhase in
+        .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 lockManager.lockIfNeeded()
             } else if newPhase == .active {
@@ -36,39 +36,60 @@ struct ContentView: View {
 
     @ViewBuilder
     private func mainTabView(server: ServerConfig) -> some View {
-        let baseTabs = TabView(selection: $selectedTab) {
-            NavigationStack {
-                BrowserView(server: server, path: PathUtils.normalizePath(server.rootPath))
-            }
-            .id(server.id)
-            .tabItem {
-                Label("浏览", systemImage: "folder.fill")
-            }
-            .tag(0)
+        if #available(iOS 26.0, *) {
+            TabView(selection: $selectedTab) {
+                Tab("浏览", systemImage: "folder.fill", value: 0) {
+                    NavigationStack {
+                        BrowserView(server: server, path: PathUtils.normalizePath(server.rootPath))
+                    }
+                    .id(server.id)
+                }
 
-            NavigationStack {
-                RecentView()
-            }
-            .tabItem {
-                Label("最近", systemImage: "clock.fill")
-            }
-            .tag(1)
+                Tab("最近", systemImage: "clock.fill", value: 1) {
+                    NavigationStack {
+                        RecentView()
+                    }
+                }
 
-            NavigationStack {
-                SettingsView()
-            }
-            .tabItem {
-                Label("设置", systemImage: "gearshape.fill")
-            }
-            .tag(2)
-        }
-        .adaptiveTabBarMinimize()
+                Tab("设置", systemImage: "gearshape.fill", value: 2) {
+                    NavigationStack {
+                        SettingsView()
+                    }
+                }
 
-        if #available(iOS 26.0, *), audioManager.currentTrack != nil {
-            baseTabs.tabViewBottomAccessory {
-                MiniAudioPlayerBar()
+                Tab(value: 3, role: .search) {
+                    GlobalSearchView(server: server, startParent: PathUtils.normalizePath(server.rootPath), showCloseButton: false)
+                }
             }
+            .adaptiveTabBarMinimize()
+            .modifier(OptionalBottomAudioAccessory(show: audioManager.currentTrack != nil))
         } else {
+            let baseTabs = TabView(selection: $selectedTab) {
+                NavigationStack {
+                    BrowserView(server: server, path: PathUtils.normalizePath(server.rootPath))
+                }
+                .id(server.id)
+                .tabItem {
+                    Label("浏览", systemImage: "folder.fill")
+                }
+                .tag(0)
+
+                NavigationStack {
+                    RecentView()
+                }
+                .tabItem {
+                    Label("最近", systemImage: "clock.fill")
+                }
+                .tag(1)
+
+                NavigationStack {
+                    SettingsView()
+                }
+                .tabItem {
+                    Label("设置", systemImage: "gearshape.fill")
+                }
+                .tag(2)
+            }
             ZStack(alignment: .bottom) {
                 baseTabs
                 if audioManager.currentTrack != nil {
@@ -78,6 +99,22 @@ struct ContentView: View {
                         .padding(.bottom, 58)
                 }
             }
+        }
+    }
+}
+
+@available(iOS 26.0, *)
+private struct OptionalBottomAudioAccessory: ViewModifier {
+    let show: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if show {
+            content.tabViewBottomAccessory {
+                MiniAudioPlayerBar()
+            }
+        } else {
+            content
         }
     }
 }

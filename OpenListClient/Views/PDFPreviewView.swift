@@ -145,7 +145,7 @@ struct PDFPreviewView: View {
             .onSubmit(of: .search) {
                 runPDFSearch()
             }
-            .onChange(of: searchText) { newValue in
+            .onChange(of: searchText) { _, newValue in
                 if newValue.trimmingCharacters(in: .whitespaces).isEmpty {
                     searchMatches = []
                     currentSelection = nil
