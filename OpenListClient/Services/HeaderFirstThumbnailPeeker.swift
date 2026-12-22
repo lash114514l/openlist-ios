@@ -676,33 +676,39 @@ enum HeaderFirstThumbnailPeeker {
         maxPixelSize: Int,
         exifOrientation: Int?
     ) -> UIImage? {
-        let oriented = UIImage(
-            cgImage: cgImage,
-            scale: 1.0,
-            orientation: uiImageOrientation(fromEXIF: exifOrientation)
-        )
-        let currentWidth = oriented.size.width
-        let currentHeight = oriented.size.height
-        let maxDim = max(currentWidth, currentHeight)
+        let orientation = uiImageOrientation(fromEXIF: exifOrientation)
+        let srcWidth = cgImage.width
+        let srcHeight = cgImage.height
+        let maxDim = max(srcWidth, srcHeight)
         guard maxDim > 0 else { return nil }
 
-        let targetMax = CGFloat(maxPixelSize)
-        if maxDim <= targetMax && oriented.imageOrientation == .up {
-            return oriented
+        if maxDim <= maxPixelSize {
+            return UIImage(cgImage: cgImage, scale: 1.0, orientation: orientation)
         }
 
-        let scaleFactor = min(1.0, targetMax / maxDim)
-        let targetSize = CGSize(
-            width: max(1, floor(currentWidth * scaleFactor)),
-            height: max(1, floor(currentHeight * scaleFactor))
-        )
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-        return renderer.image { _ in
-            oriented.draw(in: CGRect(origin: .zero, size: targetSize))
+        let scaleFactor = min(1.0, Double(maxPixelSize) / Double(maxDim))
+        let targetWidth = max(1, Int(floor(Double(srcWidth) * scaleFactor)))
+        let targetHeight = max(1, Int(floor(Double(srcHeight) * scaleFactor)))
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return UIImage(cgImage: cgImage, scale: 1.0, orientation: orientation)
         }
+        context.interpolationQuality = .medium
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        guard let scaledCG = context.makeImage() else {
+            return UIImage(cgImage: cgImage, scale: 1.0, orientation: orientation)
+        }
+        return UIImage(cgImage: scaledCG, scale: 1.0, orientation: orientation)
     }
 
     // MARK: - 3. Audio Cover Art Extraction

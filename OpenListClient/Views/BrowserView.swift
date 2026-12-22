@@ -78,6 +78,8 @@ struct BrowserView: View {
     @State private var uploadItems: [PhotosPickerItem] = []
     @State private var uploadStatusText: String?
     @State private var showMediaLibrary: Bool = false
+    @State private var encryptedViewToken = UUID()
+    @State private var isViewVisible: Bool = false
 
     private var isResolvingExternal: Bool { resolvingCount > 0 }
     private var normalizedPath: String { PathUtils.normalizePath(path) }
@@ -501,22 +503,20 @@ struct BrowserView: View {
                 }
             }
             .onAppear {
-                if appState.cryptContext(for: server, path: normalizedPath) != nil {
-                    AppLockManager.shared.isViewingEncryptedContent = true
-                }
+                isViewVisible = true
+                syncEncryptedViewPresence(isVisible: true)
             }
             .onChange(of: path) { _, _ in
-                AppLockManager.shared.isViewingEncryptedContent = (appState.cryptContext(for: server, path: normalizedPath) != nil)
+                syncEncryptedViewPresence(isVisible: isViewVisible)
             }
             .onChange(of: server.id) { _, _ in
-                AppLockManager.shared.isViewingEncryptedContent = (appState.cryptContext(for: server, path: normalizedPath) != nil)
+                syncEncryptedViewPresence(isVisible: isViewVisible)
             }
             .onDisappear {
+                isViewVisible = false
                 pendingAudioTask?.cancel()
                 pendingAudioTask = nil
-                if appState.cryptContext(for: server, path: normalizedPath) != nil {
-                    AppLockManager.shared.isViewingEncryptedContent = false
-                }
+                syncEncryptedViewPresence(isVisible: false)
             }
             .onChange(of: searchText) { _, _ in recomputeFilteredItems() }
             .onChange(of: filter) { _, _ in recomputeFilteredItems() }
@@ -527,11 +527,16 @@ struct BrowserView: View {
                 let oldForServer = oldProfiles.filter { $0.serverID == server.id }
                 let newForServer = newProfiles.filter { $0.serverID == server.id }
                 guard oldForServer != newForServer else { return }
-                AppLockManager.shared.isViewingEncryptedContent = (appState.cryptContext(for: server, path: normalizedPath) != nil)
+                syncEncryptedViewPresence(isVisible: isViewVisible)
                 Task {
                     await loadDirectory(forceRefresh: false)
                 }
             }
+    }
+
+    private func syncEncryptedViewPresence(isVisible: Bool) {
+        let isEncrypted = isVisible && (appState.cryptContext(for: server, path: normalizedPath) != nil)
+        AppLockManager.shared.setEncryptedContentActive(isEncrypted, token: encryptedViewToken)
     }
 
     private func applySheets<V: View>(to view: V) -> some View {

@@ -688,8 +688,13 @@ actor CryptFileSession {
 
                 var fetchEnd = subEnd
                 if updateSequentialCursor && isSmallStreamRead && isLastMissingRange && subEnd == range.1 {
-                    let isSequential = (lastFetchedEndBlock != nil && subStart == lastFetchedEndBlock! + 1)
-                        || (lastFetchedEndBlock != nil && subStart > lastFetchedEndBlock! && subStart <= lastFetchedEndBlock! + 2)
+                    let isSequential: Bool
+                    if let lastEnd = lastFetchedEndBlock {
+                        let gap = subStart > lastEnd ? subStart - lastEnd : 0
+                        isSequential = (gap == 1 || gap == 2)
+                    } else {
+                        isSequential = false
+                    }
                     if isSequential {
                         sequentialStreak = min(4, sequentialStreak + 1)
                     } else {

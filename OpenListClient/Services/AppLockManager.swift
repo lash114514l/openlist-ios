@@ -43,7 +43,19 @@ final class AppLockManager: ObservableObject {
             UserDefaults.standard.set(protectSwitcherSnapshotInCrypt, forKey: AppStorageKeys.protectSwitcherSnapshotInCrypt)
         }
     }
-    @Published var isViewingEncryptedContent: Bool = false
+    private var activeEncryptedViewTokens: Set<UUID> = []
+
+    var isViewingEncryptedContent: Bool {
+        !activeEncryptedViewTokens.isEmpty
+    }
+
+    func setEncryptedContentActive(_ active: Bool, token: UUID) {
+        if active {
+            activeEncryptedViewTokens.insert(token)
+        } else {
+            activeEncryptedViewTokens.remove(token)
+        }
+    }
 
     private var lockWindow: UIWindow?
     private var isAuthenticating: Bool = false
