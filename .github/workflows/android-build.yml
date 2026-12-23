@@ -87,19 +87,73 @@ jobs:
           echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
           echo "Resolved version: v${VERSION} (versionCode=${VERSION_CODE})"
 
+      - name: Configure release signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP}/openlist-release.p12"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_PATH}"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEY_ALIAS=${ANDROID_KEY_ALIAS}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD}" >> "${GITHUB_ENV}"
+            echo "SIGNING_MODE=release-secret" >> "${GITHUB_ENV}"
+            echo "Configured persistent release signing keystore from repository secrets."
+          else
+            FALLBACK_PASS="openlist-ci-ephemeral-signing"
+            FALLBACK_ALIAS="openlist-release"
+            keytool -genkeypair -v \
+              -storetype PKCS12 \
+              -keystore "${KEYSTORE_PATH}" \
+              -alias "${FALLBACK_ALIAS}" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "${FALLBACK_PASS}" \
+              -keypass "${FALLBACK_PASS}" \
+              -dname "CN=OpenList Android, OU=Mobile, O=OpenList, C=CN"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEYSTORE_PASSWORD=${FALLBACK_PASS}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEY_ALIAS=${FALLBACK_ALIAS}" >> "${GITHUB_ENV}"
+            echo "ANDROID_KEY_PASSWORD=${FALLBACK_PASS}" >> "${GITHUB_ENV}"
+            echo "SIGNING_MODE=ephemeral-ci" >> "${GITHUB_ENV}"
+            echo "WARNING: Repository signing secrets not configured; generated ephemeral CI keystore so APK remains installable."
+          fi
+
       - name: Assemble Debug and Release APKs
         run: gradle assembleDebug assembleRelease --stacktrace
 
-      - name: Stage and inspect APK artifacts
+      - name: Stage and verify signed APK artifacts
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk \
             "dist/OpenListAndroid-v${ANDROID_VERSION_NAME}-debug.apk"
-          cp app/build/outputs/apk/release/app-release-unsigned.apk \
-            "dist/OpenListAndroid-v${ANDROID_VERSION_NAME}-release-unsigned.apk"
+          cp app/build/outputs/apk/release/app-release.apk \
+            "dist/OpenListAndroid-v${ANDROID_VERSION_NAME}-release.apk"
+          APKSIGNER="$(ls -1d "${ANDROID_HOME}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
+          if [[ -z "${APKSIGNER}" || ! -x "${APKSIGNER}" ]]; then
+            echo "ERROR: apksigner not found under ANDROID_HOME=${ANDROID_HOME:-unset}" >&2
+            exit 1
+          fi
+          echo "Using apksigner: ${APKSIGNER} (signing mode: ${SIGNING_MODE})"
+          for apk in dist/*.apk; do
+            echo "=== Verifying ${apk} ==="
+            "${APKSIGNER}" verify --verbose --print-certs "${apk}"
+          done
           ls -lh dist/
+
+      - name: Clean up temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/openlist-release.p12"
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
