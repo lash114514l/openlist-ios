@@ -658,11 +658,11 @@ fun BrowserScreen(
                             }
                         } else {
                             val directUrl = PathUtils.directFileUrl(
-                                baseUrl = server.baseUrlString,
+                                serverBase = server.normalizedBaseUrl ?: server.baseUrlString,
                                 path = fullPath,
                                 sign = audioObj.sign,
                             )
-                            if (directUrl != null) {
+                            if (directUrl.isNotBlank()) {
                                 AudioTrackItem(
                                     id = "${server.id}|$fullPath",
                                     serverId = server.id,

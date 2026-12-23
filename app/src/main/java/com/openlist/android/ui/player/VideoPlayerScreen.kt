@@ -594,7 +594,7 @@ private fun VideoPlayerContent(
             container.appLockManager.setEncryptedContentActive(resolved.isCrypt, cryptLockToken)
 
             // Discover external subtitles (.srt / .vtt) from related files
-            val parentDir = PathUtils.parentDirectory(currentPath)
+            val parentDir = PathUtils.parentPath(currentPath)
             val discoveredSubs = resolved.relatedFiles
                 .filter { rel ->
                     !rel.isDir && PathUtils.fileExtension(rel.name) in setOf("srt", "vtt")
@@ -946,14 +946,19 @@ private fun VideoPlayerContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     TheaterGlassCircleButton(
-                        icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "返回",
+                        size = 38.dp,
                         onClick = {
                             saveWatchProgress(forceImmediate = true)
                             onDismiss()
                         },
-                        size = 38.dp,
-                    )
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = currentObj.name,
@@ -1093,7 +1098,7 @@ private fun VideoPlayerContent(
                 }
 
                 // 5s dismissible Auto-Resume floating pill
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = resumeBannerSeconds != null && !isInPiPMode && errorMessage == null,
                     enter = fadeIn() + slideInVertically { it / 2 },
                     exit = fadeOut() + slideOutVertically { it / 2 },
@@ -1330,13 +1335,13 @@ private fun VideoPlayerContent(
                         RelatedFilesCard(
                             related = relatedFiles,
                             serverBase = serverBase,
-                            parentDir = PathUtils.parentDirectory(currentPath),
+                            parentDir = PathUtils.parentPath(currentPath),
                             isCryptDirectory = resolvedSource?.isCrypt == true,
                             onCopyRelatedLink = { rel ->
                                 if (resolvedSource?.isCrypt == true) {
                                     scope.launch { snackbarHostState.showSnackbar("加密目录文件不支持复制外部直链") }
                                 } else {
-                                    val relPath = PathUtils.join(PathUtils.parentDirectory(currentPath), rel.name)
+                                    val relPath = PathUtils.join(PathUtils.parentPath(currentPath), rel.name)
                                     val url = PathUtils.directFileUrl(serverBase, relPath, sign = rel.sign)
                                     copyDirectLink(url, "文件直链")
                                 }
