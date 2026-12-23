@@ -1414,7 +1414,7 @@ internal fun TheaterGlassCircleButton(
         chromaticAberration = true,
         onClick = if (enabled) onClick else null,
         modifier = Modifier.alpha(if (enabled) 1f else 0.45f),
-        content = content,
+        content = { content() },
     )
 }
 
