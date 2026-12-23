@@ -1105,7 +1105,7 @@ fun PadFloatingToolbar(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = horizontalPadding, top = 12.dp, bottom = 10.dp)
+                .padding(start = horizontalPadding, end = horizontalPadding, top = 12.dp, bottom = 10.dp)
                 .heightIn(min = 44.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
