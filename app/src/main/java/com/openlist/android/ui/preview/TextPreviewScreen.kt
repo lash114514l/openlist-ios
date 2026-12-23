@@ -209,10 +209,7 @@ internal fun TextPreviewScreen(
     // Off-main-thread JSON formatting & line splitting so multi-MB files never block UI
     val formattedTextState by produceState(
         initialValue = rawText to emptyList<String>(),
-        key1 = rawText,
-        key2 = isJsonFile,
-        key3 = prettyJson,
-        key4 = isTruncated,
+        keys = arrayOf(rawText, isJsonFile, prettyJson, isTruncated),
     ) {
         value = withContext(Dispatchers.Default) {
             val formatted = if (isJsonFile && prettyJson && !isTruncated &&
@@ -647,7 +644,7 @@ internal fun TextPreviewScreen(
                 }
 
                 // Floating Liquid Glass bottom reader toolbar
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = !isLoading && errorMessage == null && !isBinary,
                     enter = slideInVertically { it } + fadeIn(),
                     exit = slideOutVertically { it } + fadeOut(),

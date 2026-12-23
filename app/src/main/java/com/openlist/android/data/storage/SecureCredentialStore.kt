@@ -238,7 +238,7 @@ class AndroidSecureCredentialStore(
         }
     }
 
-    override suspend fun remove(key: String) = withContext(Dispatchers.IO) {
+    override suspend fun remove(key: String): Unit = withContext(Dispatchers.IO) {
         cache[key] = OptionalValue.Absent
         val prefKey = stringPreferencesKey(key)
         try {
@@ -250,9 +250,10 @@ class AndroidSecureCredentialStore(
         } catch (e: Exception) {
             AppLogger.w("SecureStore", "Failed to remove credential key=$key: ${e.message}")
         }
+        Unit
     }
 
-    override suspend fun removeAll(keys: Collection<String>) = withContext(Dispatchers.IO) {
+    override suspend fun removeAll(keys: Collection<String>): Unit = withContext(Dispatchers.IO) {
         if (keys.isEmpty()) return@withContext
         for (key in keys) {
             cache[key] = OptionalValue.Absent
@@ -268,9 +269,10 @@ class AndroidSecureCredentialStore(
         } catch (e: Exception) {
             AppLogger.w("SecureStore", "Failed to remove credential batch: ${e.message}")
         }
+        Unit
     }
 
-    override suspend fun clear() = withContext(Dispatchers.IO) {
+    override suspend fun clear(): Unit = withContext(Dispatchers.IO) {
         cache.clear()
         try {
             dataStore.edit { prefs ->
@@ -281,6 +283,7 @@ class AndroidSecureCredentialStore(
         } catch (e: Exception) {
             AppLogger.w("SecureStore", "Failed to clear credential store: ${e.message}")
         }
+        Unit
     }
 
     private sealed interface DecryptOutcome {

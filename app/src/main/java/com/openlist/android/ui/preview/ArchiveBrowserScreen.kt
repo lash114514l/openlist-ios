@@ -980,7 +980,7 @@ internal fun ArchiveBrowserScreen(
                 }
 
                 // Extraction overlay when extracting a single file from a local ZIP
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = isExtractingInner,
                     enter = fadeIn(),
                     exit = fadeOut(),

@@ -394,7 +394,7 @@ internal fun WebPreviewScreen(
                         }
 
                         // Floating Liquid Glass loading progress pill
-                        AnimatedVisibility(
+                        androidx.compose.animation.AnimatedVisibility(
                             visible = webLoadProgress in 1..99,
                             enter = fadeIn(),
                             exit = fadeOut(),
