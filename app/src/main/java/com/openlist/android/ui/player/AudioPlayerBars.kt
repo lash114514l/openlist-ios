@@ -285,8 +285,8 @@ fun ExpandedAudioPlayerSheet(
                 // Sleek iPadOS horizontal two-column layout centered within 680dp
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
                         .widthIn(max = 680.dp)
+                        .fillMaxWidth()
                         .padding(horizontal = 24.dp, vertical = 14.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {

@@ -583,7 +583,7 @@ private fun ImageGalleryContent(
             }
 
             // Top Glass Toolbar
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = showChrome && !isDraggingToDismiss,
                 enter = fadeIn() + slideInVertically { -it / 2 },
                 exit = fadeOut() + slideOutVertically { -it / 2 },
@@ -694,7 +694,7 @@ private fun ImageGalleryContent(
             }
 
             // Bottom Glass Toolbar + Filmstrip
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = showChrome && !isDraggingToDismiss,
                 enter = fadeIn() + slideInVertically { it / 2 },
                 exit = fadeOut() + slideOutVertically { it / 2 },
@@ -719,8 +719,8 @@ private fun ImageGalleryContent(
                     Column(
                         modifier = if (layoutInfo.isTabletOrWide) {
                             Modifier
-                                .fillMaxWidth()
                                 .widthIn(max = 760.dp)
+                                .fillMaxWidth()
                         } else {
                             Modifier.fillMaxWidth()
                         },
