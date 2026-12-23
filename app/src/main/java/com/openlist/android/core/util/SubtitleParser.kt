@@ -1,0 +1,222 @@
+package com.openlist.android.core.util
+
+import java.util.Locale
+
+data class SubtitleCue(
+    val startSeconds: Double,
+    val endSeconds: Double,
+    val text: String,
+)
+
+data class SubtitleTrack(
+    val cues: List<SubtitleCue>,
+    val prefixMaxEnd: DoubleArray,
+) {
+    val isEmpty: Boolean
+        get() = cues.isEmpty()
+
+    fun activeCue(atSeconds: Double): String? = SubtitleParser.activeCue(this, atSeconds)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SubtitleTrack) return false
+        return cues == other.cues && prefixMaxEnd.contentEquals(other.prefixMaxEnd)
+    }
+
+    override fun hashCode(): Int {
+        var result = cues.hashCode()
+        result = 31 * result + prefixMaxEnd.contentHashCode()
+        return result
+    }
+
+    companion object {
+        val EMPTY = SubtitleTrack(emptyList(), DoubleArray(0))
+    }
+}
+
+object SubtitleParser {
+    private val htmlTagRegex = Regex("<[^>]+>")
+    private val assOverrideRegex = Regex("\\{\\\\[^}]*\\}")
+    private val whitespaceSplitRegex = Regex("\\s+")
+
+    fun parse(bytes: ByteArray): SubtitleTrack {
+        val decoded = TextEncodingDetector.decode(bytes)
+        if (decoded.isBinary) return SubtitleTrack.EMPTY
+        return parse(decoded.text)
+    }
+
+    fun parse(raw: String): SubtitleTrack {
+        if (raw.isEmpty()) return SubtitleTrack.EMPTY
+
+        val normalized = raw
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .replace("\uFEFF", "")
+
+        val lines = normalized.split('\n')
+        val rawCues = ArrayList<SubtitleCue>()
+        var currentStart: Double? = null
+        var currentEnd: Double? = null
+        val currentTextLines = ArrayList<String>()
+        var skippingMetadataBlock = false
+
+        fun flushCurrentCue() {
+            val start = currentStart
+            val end = currentEnd
+            if (start == null || end == null) {
+                currentTextLines.clear()
+                return
+            }
+            val cleanedLines = currentTextLines
+                .map { stripTags(it) }
+                .filter { it.isNotEmpty() }
+            if (cleanedLines.isNotEmpty()) {
+                rawCues.add(
+                    SubtitleCue(
+                        startSeconds = start,
+                        endSeconds = end,
+                        text = cleanedLines.joinToString("\n"),
+                    ),
+                )
+            }
+            currentStart = null
+            currentEnd = null
+            currentTextLines.clear()
+        }
+
+        for (line in lines) {
+            val trimmed = line.trim { it == ' ' || it == '\t' }
+            if (trimmed.isEmpty()) {
+                skippingMetadataBlock = false
+                flushCurrentCue()
+                continue
+            }
+            if (skippingMetadataBlock) {
+                continue
+            }
+            val upper = trimmed.uppercase(Locale.ROOT)
+            if (currentStart == null && (
+                    upper.startsWith("WEBVTT") ||
+                        upper.startsWith("NOTE") ||
+                        upper.startsWith("STYLE") ||
+                        upper.startsWith("REGION")
+                    )
+            ) {
+                skippingMetadataBlock = true
+                continue
+            }
+            if (trimmed.contains("-->")) {
+                val range = parseTimeRange(trimmed)
+                if (range != null) {
+                    // Handle SRT cues missing a blank-line separator by stripping trailing numeric sequence index.
+                    if (currentStart != null && currentTextLines.isNotEmpty()) {
+                        val last = currentTextLines.last()
+                        if (last.isNotEmpty() && last.all { it in '0'..'9' }) {
+                            currentTextLines.removeAt(currentTextLines.lastIndex)
+                        }
+                    }
+                    flushCurrentCue()
+                    currentStart = range.first
+                    currentEnd = range.second
+                    continue
+                }
+            }
+            if (currentStart != null) {
+                currentTextLines.add(trimmed)
+            }
+        }
+        flushCurrentCue()
+
+        if (rawCues.isEmpty()) return SubtitleTrack.EMPTY
+
+        val sorted = rawCues.sortedBy { it.startSeconds }
+        val prefixMaxEnd = DoubleArray(sorted.size)
+        var runningMax = Double.NEGATIVE_INFINITY
+        for (i in sorted.indices) {
+            val end = sorted[i].endSeconds
+            if (end > runningMax) runningMax = end
+            prefixMaxEnd[i] = runningMax
+        }
+        return SubtitleTrack(cues = sorted, prefixMaxEnd = prefixMaxEnd)
+    }
+
+    fun activeCue(track: SubtitleTrack, atSeconds: Double): String? {
+        val cues = track.cues
+        if (cues.isEmpty() || !atSeconds.isFinite()) return null
+
+        // Binary search to first cue whose startSeconds > atSeconds, then scan backwards using prefixMaxEnd.
+        var low = 0
+        var high = cues.size
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            if (cues[mid].startSeconds <= atSeconds) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        if (low == 0) return null
+
+        val matches = ArrayList<String>()
+        var idx = low - 1
+        while (idx >= 0) {
+            if (track.prefixMaxEnd[idx] < atSeconds) {
+                break
+            }
+            val cue = cues[idx]
+            if (cue.startSeconds <= atSeconds && atSeconds <= cue.endSeconds) {
+                matches.add(cue.text)
+            }
+            idx--
+        }
+        if (matches.isEmpty()) return null
+        return matches.asReversed().joinToString("\n")
+    }
+
+    private fun parseTimeRange(line: String): Pair<Double, Double>? {
+        val arrowIdx = line.indexOf("-->")
+        if (arrowIdx < 0) return null
+        // Reject lines with multiple arrows
+        if (line.indexOf("-->", startIndex = arrowIdx + 3) >= 0) return null
+        val startStr = line.substring(0, arrowIdx).trim()
+        val endRaw = line.substring(arrowIdx + 3).trim()
+        val endStr = endRaw.split(whitespaceSplitRegex).firstOrNull { it.isNotEmpty() } ?: return null
+        val start = parseTimestamp(startStr) ?: return null
+        val end = parseTimestamp(endStr) ?: return null
+        if (!start.isFinite() || !end.isFinite() || end <= start) return null
+        return start to end
+    }
+
+    private fun parseTimestamp(raw: String): Double? {
+        val cleaned = raw.replace(',', '.').trim()
+        val parts = cleaned.split(':')
+        return when (parts.size) {
+            3 -> {
+                val h = parts[0].toDoubleOrNull() ?: return null
+                val m = parts[1].toDoubleOrNull() ?: return null
+                val s = parts[2].toDoubleOrNull() ?: return null
+                h * 3600.0 + m * 60.0 + s
+            }
+            2 -> {
+                val m = parts[0].toDoubleOrNull() ?: return null
+                val s = parts[1].toDoubleOrNull() ?: return null
+                m * 60.0 + s
+            }
+            else -> null
+        }
+    }
+
+    private fun stripTags(input: String): String {
+        var result = htmlTagRegex.replace(input, "")
+        result = assOverrideRegex.replace(result, "")
+        result = result
+            .replace("&nbsp;", " ")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+        return result.trim()
+    }
+}

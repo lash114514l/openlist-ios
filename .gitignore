@@ -1,0 +1,42 @@
+# Gradle
+.gradle/
+build/
+app/build/
+*/build/
+
+# Local configuration
+local.properties
+
+# IDE / JetBrains
+.idea/
+*.iml
+*.ipr
+*.iws
+.kotlin/
+
+# Signing & secrets
+*.keystore
+*.jks
+*.p12
+*.pem
+
+# Build outputs
+*.apk
+*.aab
+*.ap_
+dist/
+
+# Native / C++
+.cxx/
+.externalNativeBuild/
+
+# Captures & logs
+captures/
+*.hprof
+*.log
+
+# OS & Python cache
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

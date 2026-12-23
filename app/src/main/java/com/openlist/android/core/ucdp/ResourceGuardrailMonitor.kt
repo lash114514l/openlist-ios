@@ -1,0 +1,240 @@
+package com.openlist.android.core.ucdp
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.PowerManager
+import android.os.StatFs
+import com.openlist.android.core.util.AppLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Immutable snapshot of device power, thermal, network, and disk-headroom guardrails
+ * governing UCDP prefetching, gallery peeking, and ephemeral cache sizing.
+ */
+data class ResourcePolicySnapshot(
+    val isLowPowerMode: Boolean = false,
+    val isThermallyThrottled: Boolean = false,
+    val isConstrainedNetwork: Boolean = false,
+    val isExpensiveNetwork: Boolean = false,
+    val isOffline: Boolean = false,
+    val availableOpportunisticBytes: Long = DEFAULT_OPPORTUNISTIC_BYTES,
+) {
+    val isThrottled: Boolean
+        get() = isLowPowerMode || isThermallyThrottled || isConstrainedNetwork
+
+    val allowOpportunisticPrefetch: Boolean
+        get() = !isOffline &&
+            !isThrottled &&
+            (availableOpportunisticBytes <= 0L || availableOpportunisticBytes >= MIN_PREFETCH_HEADROOM_BYTES)
+
+    val allowAggressiveGalleryPeeking: Boolean
+        get() = !isOffline && !isThrottled
+
+    val recommendedReadAheadBlocks: Int
+        get() = when {
+            isThrottled -> 4
+            isExpensiveNetwork -> 16
+            else -> 32
+        }
+
+    val recommendedPeekConcurrency: Int
+        get() = when {
+            isThrottled -> 1
+            isExpensiveNetwork -> 2
+            else -> 3
+        }
+
+    val recommendedEphemeralCacheCapBytes: Long
+        get() = when {
+            availableOpportunisticBytes <= 0L -> 512L * 1024L * 1024L
+            availableOpportunisticBytes < 512L * 1024L * 1024L -> 128L * 1024L * 1024L
+            availableOpportunisticBytes < 2L * 1024L * 1024L * 1024L -> 256L * 1024L * 1024L
+            else -> 1024L * 1024L * 1024L
+        }
+
+    val summaryLabel: String
+        get() = when {
+            isOffline -> "离线模式"
+            isThrottled -> "省电/温控限流（预读 256 KiB）"
+            isExpensiveNetwork -> "流量计费模式（预读 1 MiB）"
+            else -> "正常（预读 2 MiB · 3 并发）"
+        }
+
+    companion object {
+        const val DEFAULT_OPPORTUNISTIC_BYTES: Long = 2L * 1024L * 1024L * 1024L
+        const val MIN_PREFETCH_HEADROOM_BYTES: Long = 256L * 1024L * 1024L
+    }
+}
+
+/**
+ * Observes Android power, thermal, connectivity, and free-disk guardrails without ever blocking
+ * the caller thread on `StatFs`. Fully usable on plain JVM when [context] is `null`.
+ */
+class ResourceGuardrailMonitor(
+    private val context: Context? = null,
+    private val diskProbeDir: File? = null,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _policy = MutableStateFlow(ResourcePolicySnapshot())
+    val policy: StateFlow<ResourcePolicySnapshot> = _policy.asStateFlow()
+
+    private val cachedAvailableBytes = AtomicLong(ResourcePolicySnapshot.DEFAULT_OPPORTUNISTIC_BYTES)
+    private val lastDiskProbeMs = AtomicLong(0L)
+    private val diskProbeInFlight = AtomicBoolean(false)
+    private val testOverrideActive = AtomicBoolean(false)
+
+    init {
+        if (context != null || diskProbeDir != null) {
+            refreshNow()
+        }
+    }
+
+    /**
+     * Returns the latest [ResourcePolicySnapshot] immediately without blocking on disk I/O.
+     * Triggers an asynchronous off-main-thread disk-space refresh when cached disk data is
+     * older than 15 seconds.
+     */
+    fun currentPolicy(): ResourcePolicySnapshot {
+        if (!testOverrideActive.get()) {
+            maybeScheduleAsyncDiskProbe(force = false)
+        }
+        return _policy.value
+    }
+
+    /**
+     * Refreshes power, thermal, and network states immediately and triggers an asynchronous
+     * `StatFs` probe off the main thread.
+     */
+    fun refreshNow() {
+        testOverrideActive.set(false)
+        val appContext = context?.applicationContext ?: context
+
+        var isLowPower = false
+        var isThermal = false
+        var isConstrained = false
+        var isExpensive = false
+        var isOffline = false
+
+        if (appContext != null) {
+            runCatching {
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm != null) {
+                    isLowPower = pm.isPowerSaveMode
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        isThermal = pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+                    }
+                }
+            }.onFailure { ex ->
+                AppLogger.d("Guardrail", "PowerManager probe unavailable: ${ex.message}")
+            }
+
+            runCatching {
+                val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                if (cm != null) {
+                    val activeNetwork = cm.activeNetwork
+                    val caps = if (activeNetwork != null) cm.getNetworkCapabilities(activeNetwork) else null
+                    isOffline = activeNetwork == null ||
+                        caps == null ||
+                        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+
+                    val bgRestricted =
+                        cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+                    val congested = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                        caps != null &&
+                        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
+                    isConstrained = bgRestricted || congested
+
+                    val metered = cm.isActiveNetworkMetered ||
+                        (caps != null && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+                    isExpensive = !isOffline && metered
+                }
+            }.onFailure { ex ->
+                AppLogger.d("Guardrail", "ConnectivityManager probe unavailable: ${ex.message}")
+            }
+        }
+
+        _policy.value = ResourcePolicySnapshot(
+            isLowPowerMode = isLowPower,
+            isThermallyThrottled = isThermal,
+            isConstrainedNetwork = isConstrained,
+            isExpensiveNetwork = isExpensive,
+            isOffline = isOffline,
+            availableOpportunisticBytes = cachedAvailableBytes.get(),
+        )
+
+        maybeScheduleAsyncDiskProbe(force = true)
+    }
+
+    /**
+     * Injects a deterministic [ResourcePolicySnapshot] for unit tests and suppresses
+     * background disk-probe overwrites until [refreshNow] is called.
+     */
+    fun updateSnapshotForTest(snapshot: ResourcePolicySnapshot) {
+        testOverrideActive.set(true)
+        cachedAvailableBytes.set(snapshot.availableOpportunisticBytes)
+        lastDiskProbeMs.set(System.currentTimeMillis())
+        _policy.value = snapshot
+    }
+
+    private fun resolveProbeDir(): File? {
+        if (diskProbeDir != null) return diskProbeDir
+        val appContext = context?.applicationContext ?: context ?: return null
+        return runCatching { appContext.cacheDir ?: appContext.filesDir }.getOrNull()
+    }
+
+    private fun maybeScheduleAsyncDiskProbe(force: Boolean) {
+        val dir = resolveProbeDir() ?: return
+        val now = System.currentTimeMillis()
+        val last = lastDiskProbeMs.get()
+        if (!force && last > 0L && (now - last) <= DISK_PROBE_STALE_MS) {
+            return
+        }
+        if (!diskProbeInFlight.compareAndSet(false, true)) {
+            return
+        }
+        scope.launch {
+            try {
+                val available = probeAvailableBytes(dir)
+                if (available >= 0L) {
+                    cachedAvailableBytes.set(available)
+                    lastDiskProbeMs.set(System.currentTimeMillis())
+                    if (!testOverrideActive.get()) {
+                        val current = _policy.value
+                        if (current.availableOpportunisticBytes != available) {
+                            _policy.value = current.copy(availableOpportunisticBytes = available)
+                        }
+                    }
+                }
+            } finally {
+                diskProbeInFlight.set(false)
+            }
+        }
+    }
+
+    private fun probeAvailableBytes(dir: File): Long {
+        val target = if (dir.exists()) dir else (dir.parentFile ?: dir)
+        val statFsBytes = runCatching { StatFs(target.path).availableBytes }.getOrDefault(-1L)
+        if (statFsBytes > 0L) {
+            return statFsBytes
+        }
+        return runCatching {
+            val usable = target.usableSpace
+            if (usable > 0L) usable else -1L
+        }.getOrDefault(-1L)
+    }
+
+    companion object {
+        const val DISK_PROBE_STALE_MS: Long = 15_000L
+    }
+}
