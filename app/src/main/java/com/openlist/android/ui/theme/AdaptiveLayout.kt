@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -61,8 +62,8 @@ data class WindowLayoutInfo(
     val contentHorizontalPadding: Dp
         get() = when (widthTier) {
             WindowWidthTier.COMPACT -> 14.dp
-            WindowWidthTier.MEDIUM -> 22.dp
-            WindowWidthTier.EXPANDED -> 28.dp
+            WindowWidthTier.MEDIUM -> 20.dp
+            WindowWidthTier.EXPANDED -> 24.dp
         }
 
     val readableFormMaxWidth: Dp
@@ -81,6 +82,19 @@ data class WindowLayoutInfo(
 }
 
 val LocalWindowLayoutInfo = compositionLocalOf { WindowLayoutInfo() }
+
+/**
+ * Shared iPadOS 26 persistent sidebar visibility & toggle contract exposed by the root shell
+ * so detail screens and [PadFloatingToolbar] can display a collapse/expand toggle seamlessly.
+ */
+@Immutable
+data class PadSidebarState(
+    val hasPersistentSidebar: Boolean = false,
+    val isSidebarExpanded: Boolean = true,
+    val onToggleSidebar: () -> Unit = {},
+)
+
+val LocalPadSidebarState = staticCompositionLocalOf { PadSidebarState() }
 
 /**
  * Pure JVM-testable responsive sizing math shared by Browser, MediaLibrary, Recent, Search, Video, and PDF views.

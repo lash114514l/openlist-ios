@@ -42,13 +42,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -85,6 +89,7 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.openlist.android.BuildConfig
 import com.openlist.android.R
 import com.openlist.android.core.model.FavoriteItem
 import com.openlist.android.core.model.OpenListObject
@@ -110,22 +115,31 @@ import com.openlist.android.ui.theme.GlassFloatingBar
 import com.openlist.android.ui.theme.LocalAmbientBackdrop
 import com.openlist.android.ui.theme.LocalContentBackdrop
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalPadSidebarState
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.PadSidebarState
 import com.openlist.android.ui.theme.ProvideWindowLayoutInfo
 import com.openlist.android.ui.theme.WindowWidthTier
 import com.openlist.android.ui.theme.liquidGlass
 import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.launch
 import java.io.File
+import java.net.URI
 
-private enum class RootTab(val label: String, val icon: ImageVector) {
-    BROWSE("浏览", Icons.Rounded.Folder),
-    RECENT("最近", Icons.Rounded.History),
-    SETTINGS("设置", Icons.Rounded.Settings),
-    SEARCH("搜索", Icons.Rounded.Search),
+private enum class RootTab(
+    val label: String,
+    val sidebarLabel: String,
+    val icon: ImageVector,
+) {
+    BROWSE("浏览", "全部文件", Icons.Rounded.Folder),
+    RECENT("最近", "最近使用", Icons.Rounded.History),
+    SETTINGS("设置", "设置", Icons.Rounded.Settings),
+    SEARCH("搜索", "全局搜索", Icons.Rounded.Search),
+    MEDIA("媒体库", "媒体库", Icons.Rounded.VideoLibrary),
 }
 
 private val PrimaryCompactTabs = listOf(RootTab.BROWSE, RootTab.RECENT, RootTab.SETTINGS)
+private val PadBrowseTabs = listOf(RootTab.BROWSE, RootTab.MEDIA, RootTab.RECENT, RootTab.SEARCH)
 
 private data class VideoOverlayState(
     val server: ServerConfig,
@@ -170,6 +184,7 @@ fun OpenListRootApp(
         val activeServer by container.appState.activeServer.collectAsState()
         val servers by container.appState.servers.collectAsState()
         val favorites by container.appState.favorites.collectAsState()
+        val settings by container.appState.settings.collectAsState()
         val navResetNonce by container.appState.navResetNonce.collectAsState()
 
         val isLocked by container.appLockManager.isLocked.collectAsState()
@@ -178,6 +193,7 @@ fun OpenListRootApp(
         val currentAudioTrack by container.audioPlayerManager.currentTrack.collectAsState()
 
         var selectedTab by remember { mutableIntStateOf(0) }
+        var padSidebarExpanded by remember { mutableStateOf(true) }
         // Keyed by target serverId so cross-server folder jumps survive navResetNonce increments cleanly
         var pendingBrowseTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
 
@@ -192,6 +208,22 @@ fun OpenListRootApp(
         var filePreviewOverlay by remember { mutableStateOf<FilePreviewOverlayState?>(null) }
         var imageGalleryOverlay by remember { mutableStateOf<ImageGalleryOverlayState?>(null) }
         var videoOverlay by remember { mutableStateOf<VideoOverlayState?>(null) }
+
+        val padSidebarState = remember(layoutInfo.useNavigationSidebar, padSidebarExpanded) {
+            PadSidebarState(
+                hasPersistentSidebar = layoutInfo.useNavigationSidebar,
+                isSidebarExpanded = padSidebarExpanded,
+                onToggleSidebar = { padSidebarExpanded = !padSidebarExpanded },
+            )
+        }
+
+        // Preserve Media Library view cleanly if a tablet window resizes down to compact width
+        LaunchedEffect(layoutInfo.isCompact) {
+            if (layoutInfo.isCompact && selectedTab == RootTab.MEDIA.ordinal) {
+                selectedTab = RootTab.BROWSE.ordinal
+                showMediaLibrary = true
+            }
+        }
 
         // Clear expanded audio sheet state if playback stops/finishes externally
         LaunchedEffect(currentAudioTrack) {
@@ -240,6 +272,7 @@ fun OpenListRootApp(
                 CompositionLocalProvider(
                     LocalAmbientBackdrop provides ambientBackdrop,
                     LocalContentBackdrop provides null,
+                    LocalPadSidebarState provides padSidebarState,
                 ) {
                     val currentServer = activeServer
                     when {
@@ -294,6 +327,7 @@ fun OpenListRootApp(
                                     pendingBrowsePath = pendingBrowsePath,
                                     onConsumeExternalNavigate = { pendingBrowseTarget = null },
                                     bottomContentPadding = bottomContentPadding,
+                                    onReturnToBrowse = { selectedTab = RootTab.BROWSE.ordinal },
                                     onNavigateToFolder = { targetServer, folderPath ->
                                         pendingBrowseTarget = targetServer.id to folderPath
                                         selectedTab = RootTab.BROWSE.ordinal
@@ -324,6 +358,25 @@ fun OpenListRootApp(
                                             localFile = localFile,
                                         )
                                     },
+                                    onOpenMediaVideo = { path, obj, directUrl ->
+                                        videoOverlay = VideoOverlayState(
+                                            server = currentServer,
+                                            initialPath = path,
+                                            initialObject = obj,
+                                            playlist = listOf(path to obj),
+                                            localFile = null,
+                                            directUrlOverride = directUrl,
+                                        )
+                                    },
+                                    onOpenMediaImages = { images, index, directUrls ->
+                                        imageGalleryOverlay = ImageGalleryOverlayState(
+                                            server = currentServer,
+                                            images = images,
+                                            initialIndex = index,
+                                            localFile = null,
+                                            directUrlOverrides = directUrls,
+                                        )
+                                    },
                                     onOpenFilePreview = { targetServer, path, obj, localFile ->
                                         filePreviewOverlay = FilePreviewOverlayState(
                                             server = targetServer,
@@ -336,7 +389,11 @@ fun OpenListRootApp(
                                         scopedSearchPath = currentPath
                                     },
                                     onOpenMediaLibrary = {
-                                        showMediaLibrary = true
+                                        if (layoutInfo.isTabletOrWide) {
+                                            selectedTab = RootTab.MEDIA.ordinal
+                                        } else {
+                                            showMediaLibrary = true
+                                        }
                                     },
                                     onOpenServerSetup = { editing ->
                                         serverSetupModal = ServerSetupModalState(editingServer = editing)
@@ -350,11 +407,27 @@ fun OpenListRootApp(
                                 )
                             }
 
-                            val startChromePadding = when (layoutInfo.widthTier) {
+                            val targetStartChromePadding = when (layoutInfo.widthTier) {
                                 WindowWidthTier.COMPACT -> 0.dp
-                                WindowWidthTier.MEDIUM -> 96.dp
-                                WindowWidthTier.EXPANDED -> 262.dp
+                                WindowWidthTier.MEDIUM -> 84.dp
+                                WindowWidthTier.EXPANDED -> if (padSidebarExpanded) 256.dp else 0.dp
                             }
+                            val startChromePadding by animateDpAsState(
+                                targetValue = targetStartChromePadding,
+                                animationSpec = spring(
+                                    stiffness = Spring.StiffnessMediumLow,
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                ),
+                                label = "pad_start_chrome_padding",
+                            )
+                            val sidebarRevealProgress by animateFloatAsState(
+                                targetValue = if (padSidebarExpanded) 1f else 0f,
+                                animationSpec = spring(
+                                    stiffness = Spring.StiffnessMediumLow,
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                ),
+                                label = "pad_sidebar_reveal",
+                            )
 
                             // Adaptive root navigation shell:
                             // Layer 1 (captured into rootContentBackdrop): AmbientGlassBackground + active tab content
@@ -369,6 +442,7 @@ fun OpenListRootApp(
                                     CompositionLocalProvider(
                                         LocalAmbientBackdrop provides ambientBackdrop,
                                         LocalContentBackdrop provides null,
+                                        LocalPadSidebarState provides padSidebarState,
                                     ) {
                                         AmbientGlassBackground(
                                             modifier = Modifier.layerBackdrop(ambientBackdrop),
@@ -376,7 +450,7 @@ fun OpenListRootApp(
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxSize()
-                                                .padding(start = startChromePadding),
+                                                .padding(start = startChromePadding.coerceAtLeast(0.dp)),
                                         ) {
                                             renderActiveTab()
                                         }
@@ -388,6 +462,7 @@ fun OpenListRootApp(
                                 CompositionLocalProvider(
                                     LocalContentBackdrop provides rootContentBackdrop,
                                     LocalAmbientBackdrop provides ambientBackdrop,
+                                    LocalPadSidebarState provides padSidebarState,
                                 ) {
                                     when (layoutInfo.widthTier) {
                                         WindowWidthTier.COMPACT -> {
@@ -442,25 +517,35 @@ fun OpenListRootApp(
                                                     .take(6)
                                             }
 
-                                            PadGlassSidebar(
-                                                selectedIndex = selectedTab,
-                                                onSelectTab = { selectedTab = it },
-                                                activeServer = currentServer,
-                                                servers = servers,
-                                                onSelectServer = { srvId ->
-                                                    scope.launch { container.appState.selectServer(srvId) }
-                                                },
-                                                onAddServer = {
-                                                    serverSetupModal = ServerSetupModalState(editingServer = null)
-                                                },
-                                                favoriteFolders = serverFolderFavorites,
-                                                onOpenFavoriteFolder = { folderPath ->
-                                                    pendingBrowseTarget = currentServer.id to folderPath
-                                                    selectedTab = RootTab.BROWSE.ordinal
-                                                },
-                                                backdrop = rootContentBackdrop,
-                                                modifier = Modifier.align(Alignment.CenterStart),
-                                            )
+                                            if (padSidebarExpanded || sidebarRevealProgress > 0.01f) {
+                                                val sidebarOffsetX = (-264.dp) * (1f - sidebarRevealProgress)
+                                                PadGlassSidebar(
+                                                    selectedIndex = selectedTab,
+                                                    onSelectTab = { selectedTab = it },
+                                                    activeServer = currentServer,
+                                                    servers = servers,
+                                                    onSelectServer = { srvId ->
+                                                        scope.launch { container.appState.selectServer(srvId) }
+                                                    },
+                                                    onAddServer = {
+                                                        serverSetupModal = ServerSetupModalState(editingServer = null)
+                                                    },
+                                                    favoriteFolders = serverFolderFavorites,
+                                                    onOpenFavoriteFolder = { folderPath ->
+                                                        pendingBrowseTarget = currentServer.id to folderPath
+                                                        selectedTab = RootTab.BROWSE.ordinal
+                                                    },
+                                                    onCollapseSidebar = { padSidebarExpanded = false },
+                                                    appLockEnabled = settings.appLockEnabled,
+                                                    backdrop = rootContentBackdrop,
+                                                    modifier = Modifier
+                                                        .align(Alignment.CenterStart)
+                                                        .offset(x = sidebarOffsetX)
+                                                        .graphicsLayer {
+                                                            alpha = sidebarRevealProgress.coerceIn(0f, 1f)
+                                                        },
+                                                )
+                                            }
 
                                             if (currentAudioTrack != null) {
                                                 MiniAudioPlayerBar(
@@ -469,7 +554,7 @@ fun OpenListRootApp(
                                                     modifier = Modifier
                                                         .align(Alignment.BottomEnd)
                                                         .navigationBarsPadding()
-                                                        .padding(end = 22.dp, bottom = 18.dp)
+                                                        .padding(end = 24.dp, bottom = 18.dp)
                                                         .widthIn(max = 420.dp),
                                                 )
                                             }
@@ -788,10 +873,13 @@ private fun RootTabContent(
     pendingBrowsePath: String?,
     onConsumeExternalNavigate: () -> Unit,
     bottomContentPadding: Dp,
+    onReturnToBrowse: () -> Unit,
     onNavigateToFolder: (ServerConfig, String) -> Unit,
     onNavigateCurrentServerFolder: (String) -> Unit,
     onOpenVideo: (ServerConfig, String, OpenListObject, List<Pair<String, OpenListObject>>, File?) -> Unit,
     onOpenImages: (ServerConfig, List<Pair<String, OpenListObject>>, Int, File?) -> Unit,
+    onOpenMediaVideo: (path: String, obj: OpenListObject, directUrl: String?) -> Unit,
+    onOpenMediaImages: (images: List<Pair<String, OpenListObject>>, index: Int, directUrls: Map<String, String>) -> Unit,
     onOpenFilePreview: (ServerConfig, String, OpenListObject, File?) -> Unit,
     onOpenSearch: (String) -> Unit,
     onOpenMediaLibrary: () -> Unit,
@@ -861,6 +949,16 @@ private fun RootTabContent(
                 onOpenFilePreview = { path, obj, localFile ->
                     onOpenFilePreview(server, path, obj, localFile)
                 },
+            )
+        }
+
+        RootTab.MEDIA -> {
+            MediaLibraryScreen(
+                container = container,
+                server = server,
+                onBack = onReturnToBrowse,
+                onOpenVideo = onOpenMediaVideo,
+                onOpenImages = onOpenMediaImages,
             )
         }
     }
@@ -1109,7 +1207,7 @@ private fun PadGlassNavigationRail(
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(start = 10.dp, top = 8.dp, bottom = 8.dp)
-            .width(80.dp)
+            .width(74.dp)
             .fillMaxHeight()
             .liquidGlass(
                 shape = panelShape,
@@ -1127,17 +1225,16 @@ private fun PadGlassNavigationRail(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 8.dp, vertical = 14.dp),
+                .padding(horizontal = 7.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val brandShape = RoundedCornerShape(11.dp)
+            val brandShape = RoundedCornerShape(10.dp)
             Image(
                 painter = painterResource(id = R.drawable.brand_icon),
                 contentDescription = "OpenList",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(38.dp)
+                    .size(36.dp)
                     .shadow(
                         elevation = 6.dp,
                         shape = brandShape,
@@ -1148,85 +1245,121 @@ private fun PadGlassNavigationRail(
                     .border(width = 0.75.dp, brush = rimBrush, shape = brandShape),
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
-            RootTab.entries.forEachIndexed { idx, tab ->
-                val selected = idx == selectedIndex
-                val capsuleShape = RoundedCornerShape(16.dp)
-                val interactionSource = remember { MutableInteractionSource() }
-                val pressed by interactionSource.collectIsPressedAsState()
-                val scale by animateFloatAsState(
-                    targetValue = if (pressed) 0.94f else 1f,
-                    animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.72f),
-                    label = "rail_scale_$idx",
-                )
-                val tint by animateColorAsState(
-                    targetValue = if (selected) colors.accent else colors.secondaryLabel,
-                    label = "rail_tint_$idx",
-                )
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                        }
-                        .then(
-                            if (selected) {
-                                Modifier.shadow(
-                                    elevation = if (colors.isDark) 4.dp else 3.dp,
-                                    shape = capsuleShape,
-                                    clip = false,
-                                    ambientColor = colors.glassShadow,
-                                    spotColor = colors.glassShadow,
-                                )
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .clip(capsuleShape)
-                        .background(
-                            if (selected) colors.glassActivePill else Color.Transparent,
-                        )
-                        .then(
-                            if (selected) {
-                                Modifier
-                                    .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.08f))
-                                    .border(width = 0.75.dp, brush = rimBrush, shape = capsuleShape)
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .clickable(
-                            interactionSource = interactionSource,
-                            indication = null,
-                            onClick = { onSelect(idx) },
-                        )
-                        .padding(vertical = 10.dp, horizontal = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Icon(
-                        imageVector = tab.icon,
-                        contentDescription = tab.label,
-                        tint = tint,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Text(
-                        text = tab.label,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        ),
-                        color = tint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PadBrowseTabs.forEach { tab ->
+                    PadRailItem(
+                        tab = tab,
+                        selected = tab.ordinal == selectedIndex,
+                        onClick = { onSelect(tab.ordinal) },
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.separator.copy(alpha = 0.55f),
+                modifier = Modifier.padding(horizontal = 6.dp),
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+
+            PadRailItem(
+                tab = RootTab.SETTINGS,
+                selected = RootTab.SETTINGS.ordinal == selectedIndex,
+                onClick = { onSelect(RootTab.SETTINGS.ordinal) },
+            )
         }
+    }
+}
+
+@Composable
+private fun PadRailItem(
+    tab: RootTab,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val rimBrush = rememberGlassRimBrush(colors)
+    val capsuleShape = RoundedCornerShape(15.dp)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.94f else 1f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.72f),
+        label = "rail_scale_${tab.name}",
+    )
+    val tint by animateColorAsState(
+        targetValue = if (selected) colors.accent else colors.secondaryLabel,
+        label = "rail_tint_${tab.name}",
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .then(
+                if (selected) {
+                    Modifier.shadow(
+                        elevation = if (colors.isDark) 4.dp else 3.dp,
+                        shape = capsuleShape,
+                        clip = false,
+                        ambientColor = colors.glassShadow,
+                        spotColor = colors.glassShadow,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .clip(capsuleShape)
+            .background(
+                if (selected) colors.glassActivePill else Color.Transparent,
+            )
+            .then(
+                if (selected) {
+                    Modifier
+                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.08f))
+                        .border(width = 0.75.dp, brush = rimBrush, shape = capsuleShape)
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(vertical = 9.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = tab.icon,
+            contentDescription = tab.label,
+            tint = tint,
+            modifier = Modifier.size(21.dp),
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = tab.label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1240,18 +1373,23 @@ private fun PadGlassSidebar(
     onAddServer: () -> Unit,
     favoriteFolders: List<FavoriteItem>,
     onOpenFavoriteFolder: (String) -> Unit,
+    onCollapseSidebar: () -> Unit,
+    appLockEnabled: Boolean,
     backdrop: Backdrop? = LocalContentBackdrop.current,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalOpenListColors.current
     val rimBrush = rememberGlassRimBrush(colors)
     val panelShape = RoundedCornerShape(24.dp)
+    val activeHostSubtitle = remember(activeServer.id, activeServer.baseUrlString, activeServer.name, activeServer.siteTitle) {
+        activeServer.hostLabel()
+    }
 
     Box(
         modifier = modifier
             .statusBarsPadding()
             .navigationBarsPadding()
-            .padding(start = 10.dp, top = 8.dp, bottom = 8.dp)
+            .padding(start = 12.dp, top = 8.dp, bottom = 8.dp)
             .width(244.dp)
             .fillMaxHeight()
             .liquidGlass(
@@ -1270,26 +1408,25 @@ private fun PadGlassSidebar(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 16.dp),
+                .padding(horizontal = 12.dp, vertical = 14.dp),
         ) {
-            // Brand Header
+            // Brand Header with online host indicator & collapse toggle (zero OpenList/OpenList duplication)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                val brandShape = RoundedCornerShape(11.dp)
+                val brandShape = RoundedCornerShape(10.dp)
                 Image(
                     painter = painterResource(id = R.drawable.brand_icon),
                     contentDescription = "OpenList",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(34.dp)
                         .shadow(
-                            elevation = 6.dp,
+                            elevation = 5.dp,
                             shape = brandShape,
                             ambientColor = colors.accent.copy(alpha = 0.25f),
                             spotColor = colors.accent.copy(alpha = 0.25f),
@@ -1297,245 +1434,498 @@ private fun PadGlassSidebar(
                         .clip(brandShape)
                         .border(width = 0.75.dp, brush = rimBrush, shape = brandShape),
                 )
-                Column(modifier = Modifier.weight(1f)) {
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     Text(
                         text = "OpenList",
                         style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.2).sp,
                         ),
                         color = colors.label,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = activeServer.displayName,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.secondaryLabel,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            // Primary Navigation section with iPadOS 26 Liquid Glass active pill
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                RootTab.entries.forEachIndexed { idx, tab ->
-                    val selected = idx == selectedIndex
-                    val pillShape = RoundedCornerShape(14.dp)
-                    val interactionSource = remember { MutableInteractionSource() }
-                    val pressed by interactionSource.collectIsPressedAsState()
-                    val scale by animateFloatAsState(
-                        targetValue = if (pressed) 0.97f else 1f,
-                        animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.74f),
-                        label = "sidebar_scale_$idx",
-                    )
-                    val tint by animateColorAsState(
-                        targetValue = if (selected) colors.accent else colors.secondaryLabel,
-                        label = "sidebar_tint_$idx",
-                    )
-
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .graphicsLayer {
-                                scaleX = scale
-                                scaleY = scale
-                            }
-                            .then(
-                                if (selected) {
-                                    Modifier.shadow(
-                                        elevation = if (colors.isDark) 4.dp else 3.dp,
-                                        shape = pillShape,
-                                        clip = false,
-                                        ambientColor = colors.glassShadow,
-                                        spotColor = colors.glassShadow,
-                                    )
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .clip(pillShape)
-                            .background(
-                                if (selected) colors.glassActivePill else Color.Transparent,
-                            )
-                            .then(
-                                if (selected) {
-                                    Modifier
-                                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.08f))
-                                        .border(width = 0.75.dp, brush = rimBrush, shape = pillShape)
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .clickable(
-                                interactionSource = interactionSource,
-                                indication = null,
-                                onClick = { onSelectTab(idx) },
-                            )
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Icon(
-                            imageVector = tab.icon,
-                            contentDescription = tab.label,
-                            tint = tint,
-                            modifier = Modifier.size(20.dp),
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(colors.success),
                         )
                         Text(
-                            text = tab.label,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 14.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            text = activeHostSubtitle,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
                             ),
-                            color = if (selected) colors.accent else colors.label,
+                            color = colors.secondaryLabel,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(16.dp))
-            HorizontalDivider(
-                thickness = 0.5.dp,
-                color = colors.separator.copy(alpha = 0.65f),
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // Servers quick-switch section
-            Text(
-                text = "服务器",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.4.sp,
-                ),
-                color = colors.tertiaryLabel,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            )
-
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                servers.forEach { srv ->
-                    val isActive = srv.id == activeServer.id
-                    val rowShape = RoundedCornerShape(11.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(rowShape)
-                            .background(
-                                if (isActive) colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.09f)
-                                else Color.Transparent,
-                            )
-                            .clickable { onSelectServer(srv.id) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Dns,
-                            contentDescription = null,
-                            tint = if (isActive) colors.accent else colors.secondaryLabel,
-                            modifier = Modifier.size(17.dp),
-                        )
-                        Text(
-                            text = srv.displayName,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                            ),
-                            color = if (isActive) colors.label else colors.secondaryLabel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (isActive) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = "当前服务器",
-                                tint = colors.accent,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-                }
-
-                // Compact "添加服务器" row
-                Row(
+                // Subtle collapse-sidebar toggle button
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(11.dp))
-                        .clickable(onClick = onAddServer)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (colors.isDark) Color.White.copy(alpha = 0.08f)
+                            else Color.Black.copy(alpha = 0.05f),
+                        )
+                        .border(
+                            width = 0.5.dp,
+                            color = colors.separator.copy(alpha = 0.65f),
+                            shape = CircleShape,
+                        )
+                        .clickable(onClick = onCollapseSidebar),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = "添加服务器",
-                        tint = colors.accent,
+                        imageVector = Icons.Rounded.ChevronLeft,
+                        contentDescription = "收起侧边栏",
+                        tint = colors.secondaryLabel,
                         modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = "添加服务器",
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontWeight = FontWeight.Medium,
-                        ),
-                        color = colors.accent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            // Favorite Folders quick-jump section
-            if (favoriteFolders.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(14.dp))
-                HorizontalDivider(
-                    thickness = 0.5.dp,
-                    color = colors.separator.copy(alpha = 0.65f),
-                )
-                Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
+            // Scrollable middle body: Browse -> Servers -> Personal Favorites
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                // Section 1: Browse
                 Text(
-                    text = "收藏目录",
+                    text = "浏览",
                     style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.4.sp,
+                        letterSpacing = 0.5.sp,
                     ),
                     color = colors.tertiaryLabel,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                 )
 
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    PadBrowseTabs.forEach { tab ->
+                        SidebarNavItemRow(
+                            label = tab.sidebarLabel,
+                            icon = tab.icon,
+                            selected = tab.ordinal == selectedIndex,
+                            onClick = { onSelectTab(tab.ordinal) },
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Section 2: Servers quick-switch with count badge
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "服务器",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.5.sp,
+                        ),
+                        color = colors.tertiaryLabel,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(
+                                if (colors.isDark) Color.White.copy(alpha = 0.08f)
+                                else Color.Black.copy(alpha = 0.06f),
+                            )
+                            .padding(horizontal = 7.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "${servers.size}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = colors.tertiaryLabel,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    favoriteFolders.forEach { fav ->
+                    servers.forEach { srv ->
+                        val isActive = srv.id == activeServer.id
+                        val rowShape = RoundedCornerShape(11.dp)
+                        val hostCaption = remember(srv.id, srv.baseUrlString, srv.name, srv.siteTitle, srv.authMode) {
+                            val host = srv.hostLabel()
+                            if (!host.equals(srv.displayName, ignoreCase = true)) host
+                            else srv.authMode.displayName
+                        }
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(11.dp))
-                                .clickable { onOpenFavoriteFolder(fav.path) }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .heightIn(min = 38.dp)
+                                .clip(rowShape)
+                                .background(
+                                    if (isActive) colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.09f)
+                                    else Color.Transparent,
+                                )
+                                .clickable { onSelectServer(srv.id) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.FolderOpen,
+                                imageVector = Icons.Rounded.Dns,
                                 contentDescription = null,
-                                tint = colors.accent.copy(alpha = 0.9f),
-                                modifier = Modifier.size(17.dp),
+                                tint = if (isActive) colors.accent else colors.secondaryLabel,
+                                modifier = Modifier.size(16.dp),
                             )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = srv.displayName,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = 13.5.sp,
+                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                    ),
+                                    color = if (isActive) colors.label else colors.secondaryLabel,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = hostCaption,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                    color = colors.tertiaryLabel,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (isActive) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "当前服务器",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    // Compact subtle "+ 添加服务器" action row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 36.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .clickable(onClick = onAddServer)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "添加服务器",
+                            tint = colors.accent,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Text(
+                            text = "添加服务器",
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            color = colors.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Section 3: Personal Favorites (always populated with rows or subtle discovery hint)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "个人收藏",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.5.sp,
+                        ),
+                        color = colors.tertiaryLabel,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (favoriteFolders.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(
+                                    if (colors.isDark) Color.White.copy(alpha = 0.08f)
+                                    else Color.Black.copy(alpha = 0.06f),
+                                )
+                                .padding(horizontal = 7.dp, vertical = 1.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Text(
-                                text = fav.name.ifBlank { fav.path },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.label,
+                                text = "${favoriteFolders.size}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = colors.tertiaryLabel,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
                             )
                         }
+                    }
+                }
+
+                if (favoriteFolders.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        favoriteFolders.forEach { fav ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 36.dp)
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .clickable { onOpenFavoriteFolder(fav.path) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Star,
+                                    contentDescription = null,
+                                    tint = colors.warning,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = fav.name.ifBlank { fav.path },
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                                    color = colors.label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    val hintShape = RoundedCornerShape(12.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp, vertical = 2.dp)
+                            .clip(hintShape)
+                            .background(
+                                if (colors.isDark) Color.White.copy(alpha = 0.04f)
+                                else Color.Black.copy(alpha = 0.03f),
+                            )
+                            .border(
+                                width = 0.5.dp,
+                                color = colors.separator.copy(alpha = 0.45f),
+                                shape = hintShape,
+                            )
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkBorder,
+                            contentDescription = null,
+                            tint = colors.tertiaryLabel,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "长按文件夹可添加到收藏",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                            ),
+                            color = colors.tertiaryLabel,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            // Pinned Bottom Footer: Settings + Compact App Version & Privacy Lock Indicator
+            Spacer(modifier = Modifier.height(8.dp))
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.separator.copy(alpha = 0.65f),
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            SidebarNavItemRow(
+                label = RootTab.SETTINGS.sidebarLabel,
+                icon = RootTab.SETTINGS.icon,
+                selected = selectedIndex == RootTab.SETTINGS.ordinal,
+                onClick = { onSelectTab(RootTab.SETTINGS.ordinal) },
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "OpenList v${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = colors.tertiaryLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                if (appLockEnabled) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "应用锁已开启",
+                            tint = colors.success,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = "隐私锁",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            color = colors.tertiaryLabel,
+                            maxLines = 1,
+                        )
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SidebarNavItemRow(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val rimBrush = rememberGlassRimBrush(colors)
+    val pillShape = RoundedCornerShape(13.dp)
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.97f else 1f,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.74f),
+        label = "sidebar_scale_$label",
+    )
+    val tint by animateColorAsState(
+        targetValue = if (selected) colors.accent else colors.secondaryLabel,
+        label = "sidebar_tint_$label",
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .then(
+                if (selected) {
+                    Modifier.shadow(
+                        elevation = if (colors.isDark) 4.dp else 3.dp,
+                        shape = pillShape,
+                        clip = false,
+                        ambientColor = colors.glassShadow,
+                        spotColor = colors.glassShadow,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .clip(pillShape)
+            .background(
+                if (selected) colors.glassActivePill else Color.Transparent,
+            )
+            .then(
+                if (selected) {
+                    Modifier
+                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.08f))
+                        .border(width = 0.75.dp, brush = rimBrush, shape = pillShape)
+                } else {
+                    Modifier
+                },
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(19.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = if (selected) colors.accent else colors.label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private fun ServerConfig.hostLabel(): String {
+    val rawUrl = normalizedBaseUrl ?: baseUrlString
+    val uri = runCatching { URI(rawUrl) }.getOrNull()
+    val host = uri?.host?.takeIf { it.isNotBlank() }
+    if (host != null) {
+        val port = uri.port
+        return if (port > 0 && port != 80 && port != 443) "$host:$port" else host
+    }
+    return displayName.takeIf { !it.equals("OpenList", ignoreCase = true) } ?: "已连接"
 }

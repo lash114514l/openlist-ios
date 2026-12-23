@@ -10,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -75,6 +76,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -112,7 +114,10 @@ import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSettingsRow
 import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalPadSidebarState
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.PadFloatingToolbar
+import com.openlist.android.ui.theme.PadSidebarState
 import com.openlist.android.ui.theme.ReadableContentContainer
 import com.openlist.android.ui.theme.WindowWidthTier
 import com.openlist.android.ui.theme.liquidGlass
@@ -489,7 +494,7 @@ fun SettingsScreen(
         }
     }
 
-    val privacySection: @Composable () -> Unit = {
+    val privacySection: @Composable (useInnerTwoPane: Boolean) -> Unit = { useInnerTwoPane ->
         IosGroupedSection(title = "隐私、加密盘与离线存储") {
             SettingsSwitchRow(
                 icon = Icons.Rounded.Fingerprint,
@@ -573,7 +578,7 @@ fun SettingsScreen(
                         contentColor = if (enabledCryptCount > 0) colors.success else colors.secondaryLabel,
                     )
                 },
-                onClick = if (layoutInfo.useTwoPaneDetailLayout) {
+                onClick = if (useInnerTwoPane) {
                     { selectedCategory = SettingsCategory.CRYPT }
                 } else {
                     onOpenCryptSettings
@@ -721,73 +726,234 @@ fun SettingsScreen(
 
     val density = LocalDensity.current
 
-    if (layoutInfo.useTwoPaneDetailLayout) {
-        val currentActiveServer = activeServer
-        Row(modifier = Modifier.fillMaxSize()) {
-            // Left Category List (iPadOS 26 Liquid Glass Settings sidebar)
-            var sidebarHeaderHeightPx by remember { mutableIntStateOf(0) }
-            val sidebarTopPadding = with(density) { sidebarHeaderHeightPx.toDp() }
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        // Avoid 3-column squeeze when PadGlassSidebar (256dp) leaves < 680dp for Settings detail pane
+        val useInnerTwoPane = layoutInfo.isTabletOrWide && maxWidth >= 680.dp
+
+        if (useInnerTwoPane) {
+            val currentActiveServer = activeServer
+            Row(modifier = Modifier.fillMaxSize()) {
+                // Left Category List (iPadOS 26 Liquid Glass Settings sidebar)
+                var sidebarHeaderHeightPx by remember { mutableIntStateOf(0) }
+                val sidebarTopPadding = with(density) { sidebarHeaderHeightPx.toDp() }
+                LiquidGlassBackdropHost(
+                    modifier = Modifier
+                        .width(272.dp)
+                        .fillMaxHeight(),
+                    content = {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            AmbientGlassBackground()
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(colors.glassClearSurface.copy(alpha = if (colors.isDark) 0.28f else 0.34f)),
+                            )
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(
+                                    start = 12.dp,
+                                    end = 12.dp,
+                                    top = if (sidebarTopPadding > 0.dp) sidebarTopPadding + 8.dp else 88.dp,
+                                    bottom = bottomBarClearance,
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                items(
+                                    count = SettingsCategory.entries.size,
+                                    key = { SettingsCategory.entries[it].name },
+                                ) { idx ->
+                                    val category = SettingsCategory.entries[idx]
+                                    val iconTint = when (category) {
+                                        SettingsCategory.SERVERS -> colors.accent
+                                        SettingsCategory.PLAYBACK -> colors.teal
+                                        SettingsCategory.PREVIEW -> colors.success
+                                        SettingsCategory.PRIVACY -> colors.purple
+                                        SettingsCategory.CRYPT -> colors.brandAccent
+                                        SettingsCategory.DIAGNOSTICS -> colors.warning
+                                    }
+                                    val subtitle = when (category) {
+                                        SettingsCategory.SERVERS -> when {
+                                            currentActiveServer != null && servers.size > 1 ->
+                                                "${currentActiveServer.displayName} · ${servers.size} 个"
+                                            currentActiveServer != null -> currentActiveServer.displayName
+                                            servers.isNotEmpty() -> "${servers.size} 个服务器"
+                                            else -> "未配置"
+                                        }
+                                        else -> null
+                                    }
+                                    val badge = when (category) {
+                                        SettingsCategory.CRYPT -> "$enabledCryptCount"
+                                        else -> null
+                                    }
+                                    val badgeActive = category == SettingsCategory.CRYPT && enabledCryptCount > 0
+
+                                    SettingsCategoryRow(
+                                        title = category.title,
+                                        subtitle = subtitle,
+                                        icon = category.icon,
+                                        iconTint = iconTint,
+                                        badge = badge,
+                                        badgeActive = badgeActive,
+                                        selected = selectedCategory == category,
+                                        onClick = { selectedCategory = category },
+                                    )
+                                }
+
+                                item {
+                                    Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                                }
+                            }
+                        }
+                    },
+                    overlay = {
+                        PadFloatingToolbar(
+                            title = "设置",
+                            horizontalPadding = 16.dp,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .onSizeChanged { sidebarHeaderHeightPx = it.height },
+                        )
+                    },
+                )
+
+                // Specular glass pane separator
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(0.5.dp)
+                        .background(colors.separator),
+                )
+
+                // Right Detail Pane (clear root sidebar state so toggle renders only once in left Settings header)
+                CompositionLocalProvider(
+                    LocalPadSidebarState provides PadSidebarState(hasPersistentSidebar = false),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    ) {
+                        if (selectedCategory == SettingsCategory.CRYPT) {
+                            CryptSettingsScreen(
+                                container = container,
+                                onBack = {},
+                                showBackButton = false,
+                            )
+                        } else {
+                            var detailHeaderHeightPx by remember { mutableIntStateOf(0) }
+                            val detailTopPadding = with(density) { detailHeaderHeightPx.toDp() }
+                            LiquidGlassBackdropHost(
+                                modifier = Modifier.fillMaxSize(),
+                                content = {
+                                    Box(modifier = Modifier.fillMaxSize()) {
+                                        AmbientGlassBackground()
+                                        LazyColumn(
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentPadding = PaddingValues(
+                                                start = layoutInfo.contentHorizontalPadding,
+                                                end = layoutInfo.contentHorizontalPadding,
+                                                top = if (detailTopPadding > 0.dp) detailTopPadding + 14.dp else 94.dp,
+                                                bottom = bottomBarClearance,
+                                            ),
+                                            verticalArrangement = Arrangement.spacedBy(20.dp),
+                                        ) {
+                                            item(key = "detail_${selectedCategory.name}") {
+                                                ReadableContentContainer(maxWidth = 680.dp) {
+                                                    when (selectedCategory) {
+                                                        SettingsCategory.SERVERS -> serversSection()
+                                                        SettingsCategory.PLAYBACK -> playbackSection()
+                                                        SettingsCategory.PREVIEW -> previewSection()
+                                                        SettingsCategory.PRIVACY -> privacySection(true)
+                                                        SettingsCategory.DIAGNOSTICS -> aboutSection()
+                                                        SettingsCategory.CRYPT -> Unit
+                                                    }
+                                                }
+                                            }
+
+                                            item {
+                                                Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                                            }
+                                        }
+                                    }
+                                },
+                                overlay = {
+                                    PadFloatingToolbar(
+                                        title = selectedCategory.title,
+                                        horizontalPadding = layoutInfo.contentHorizontalPadding,
+                                        modifier = Modifier
+                                            .align(Alignment.TopCenter)
+                                            .onSizeChanged { detailHeaderHeightPx = it.height },
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
+            val sectionMaxWidth = if (layoutInfo.isTabletOrWide) 680.dp else Dp.Unspecified
+            var headerHeightPx by remember { mutableIntStateOf(0) }
+            val topPadding = with(density) { headerHeightPx.toDp() }
+
             LiquidGlassBackdropHost(
-                modifier = Modifier
-                    .width(284.dp)
-                    .fillMaxHeight(),
+                modifier = Modifier.fillMaxSize(),
                 content = {
                     Box(modifier = Modifier.fillMaxSize()) {
                         AmbientGlassBackground()
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(colors.glassClearSurface.copy(alpha = if (colors.isDark) 0.28f else 0.34f)),
-                        )
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(
-                                start = 12.dp,
-                                end = 12.dp,
-                                top = if (sidebarTopPadding > 0.dp) sidebarTopPadding + 10.dp else 96.dp,
+                                start = horizontalPad,
+                                end = horizontalPad,
+                                top = if (topPadding > 0.dp) topPadding + 14.dp else 96.dp,
                                 bottom = bottomBarClearance,
                             ),
-                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (layoutInfo.isTabletOrWide) 20.dp else 22.dp),
                         ) {
-                            items(
-                                count = SettingsCategory.entries.size,
-                                key = { SettingsCategory.entries[it].name },
-                            ) { idx ->
-                                val category = SettingsCategory.entries[idx]
-                                val iconTint = when (category) {
-                                    SettingsCategory.SERVERS -> colors.accent
-                                    SettingsCategory.PLAYBACK -> colors.teal
-                                    SettingsCategory.PREVIEW -> colors.success
-                                    SettingsCategory.PRIVACY -> colors.purple
-                                    SettingsCategory.CRYPT -> colors.brandAccent
-                                    SettingsCategory.DIAGNOSTICS -> colors.warning
+                            // Section 1: 服务器管理
+                            item(key = "section_servers") {
+                                if (sectionMaxWidth != Dp.Unspecified) {
+                                    ReadableContentContainer(maxWidth = sectionMaxWidth) { serversSection() }
+                                } else {
+                                    serversSection()
                                 }
-                                val subtitle = when (category) {
-                                    SettingsCategory.SERVERS -> when {
-                                        currentActiveServer != null && servers.size > 1 ->
-                                            "${currentActiveServer.displayName} · ${servers.size} 个"
-                                        currentActiveServer != null -> currentActiveServer.displayName
-                                        servers.isNotEmpty() -> "${servers.size} 个服务器"
-                                        else -> "未配置"
-                                    }
-                                    else -> null
-                                }
-                                val badge = when (category) {
-                                    SettingsCategory.CRYPT -> "$enabledCryptCount"
-                                    else -> null
-                                }
-                                val badgeActive = category == SettingsCategory.CRYPT && enabledCryptCount > 0
+                            }
 
-                                SettingsCategoryRow(
-                                    title = category.title,
-                                    subtitle = subtitle,
-                                    icon = category.icon,
-                                    iconTint = iconTint,
-                                    badge = badge,
-                                    badgeActive = badgeActive,
-                                    selected = selectedCategory == category,
-                                    onClick = { selectedCategory = category },
-                                )
+                            // Section 2: 播放与画廊
+                            item(key = "section_playback") {
+                                if (sectionMaxWidth != Dp.Unspecified) {
+                                    ReadableContentContainer(maxWidth = sectionMaxWidth) { playbackSection() }
+                                } else {
+                                    playbackSection()
+                                }
+                            }
+
+                            // Section 3: 视频封面与预览
+                            item(key = "section_preview") {
+                                if (sectionMaxWidth != Dp.Unspecified) {
+                                    ReadableContentContainer(maxWidth = sectionMaxWidth) { previewSection() }
+                                } else {
+                                    previewSection()
+                                }
+                            }
+
+                            // Section 4: 隐私、加密盘与离线存储
+                            item(key = "section_privacy_crypt_offline") {
+                                if (sectionMaxWidth != Dp.Unspecified) {
+                                    ReadableContentContainer(maxWidth = sectionMaxWidth) { privacySection(false) }
+                                } else {
+                                    privacySection(false)
+                                }
+                            }
+
+                            // Section 5: 诊断与关于
+                            item(key = "section_about") {
+                                if (sectionMaxWidth != Dp.Unspecified) {
+                                    ReadableContentContainer(maxWidth = sectionMaxWidth) { aboutSection() }
+                                } else {
+                                    aboutSection()
+                                }
                             }
 
                             item {
@@ -797,168 +963,27 @@ fun SettingsScreen(
                     }
                 },
                 overlay = {
-                    GlassTopBar(
-                        title = "设置",
-                        centerTitle = false,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .onSizeChanged { sidebarHeaderHeightPx = it.height },
-                    )
+                    if (layoutInfo.isTabletOrWide) {
+                        PadFloatingToolbar(
+                            title = "设置",
+                            subtitle = activeServer?.displayName,
+                            horizontalPadding = layoutInfo.contentHorizontalPadding,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .onSizeChanged { headerHeightPx = it.height },
+                        )
+                    } else {
+                        GlassTopBar(
+                            title = "设置",
+                            centerTitle = false,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .onSizeChanged { headerHeightPx = it.height },
+                        )
+                    }
                 },
             )
-
-            // Specular glass pane separator
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .width(0.6.dp)
-                    .background(colors.separator),
-            )
-
-            // Right Detail Pane
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-            ) {
-                if (selectedCategory == SettingsCategory.CRYPT) {
-                    CryptSettingsScreen(
-                        container = container,
-                        onBack = {},
-                        showBackButton = false,
-                    )
-                } else {
-                    var detailHeaderHeightPx by remember { mutableIntStateOf(0) }
-                    val detailTopPadding = with(density) { detailHeaderHeightPx.toDp() }
-                    LiquidGlassBackdropHost(
-                        modifier = Modifier.fillMaxSize(),
-                        content = {
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                AmbientGlassBackground()
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(
-                                        start = layoutInfo.contentHorizontalPadding,
-                                        end = layoutInfo.contentHorizontalPadding,
-                                        top = if (detailTopPadding > 0.dp) detailTopPadding + 16.dp else 104.dp,
-                                        bottom = bottomBarClearance,
-                                    ),
-                                    verticalArrangement = Arrangement.spacedBy(22.dp),
-                                ) {
-                                    item(key = "detail_${selectedCategory.name}") {
-                                        ReadableContentContainer(maxWidth = 680.dp) {
-                                            when (selectedCategory) {
-                                                SettingsCategory.SERVERS -> serversSection()
-                                                SettingsCategory.PLAYBACK -> playbackSection()
-                                                SettingsCategory.PREVIEW -> previewSection()
-                                                SettingsCategory.PRIVACY -> privacySection()
-                                                SettingsCategory.DIAGNOSTICS -> aboutSection()
-                                                SettingsCategory.CRYPT -> Unit
-                                            }
-                                        }
-                                    }
-
-                                    item {
-                                        Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
-                                    }
-                                }
-                            }
-                        },
-                        overlay = {
-                            GlassTopBar(
-                                title = selectedCategory.title,
-                                centerTitle = false,
-                                modifier = Modifier
-                                    .align(Alignment.TopCenter)
-                                    .onSizeChanged { detailHeaderHeightPx = it.height },
-                            )
-                        },
-                    )
-                }
-            }
         }
-    } else {
-        val horizontalPad = if (layoutInfo.isMedium) layoutInfo.contentHorizontalPadding else 16.dp
-        val sectionMaxWidth = if (layoutInfo.isMedium) 680.dp else Dp.Unspecified
-        var headerHeightPx by remember { mutableIntStateOf(0) }
-        val topPadding = with(density) { headerHeightPx.toDp() }
-
-        LiquidGlassBackdropHost(
-            modifier = Modifier.fillMaxSize(),
-            content = {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    AmbientGlassBackground()
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(
-                            start = horizontalPad,
-                            end = horizontalPad,
-                            top = if (topPadding > 0.dp) topPadding + 14.dp else 100.dp,
-                            bottom = bottomBarClearance,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(22.dp),
-                    ) {
-                        // Section 1: 服务器管理
-                        item(key = "section_servers") {
-                            if (sectionMaxWidth != Dp.Unspecified) {
-                                ReadableContentContainer(maxWidth = sectionMaxWidth) { serversSection() }
-                            } else {
-                                serversSection()
-                            }
-                        }
-
-                        // Section 2: 播放与画廊
-                        item(key = "section_playback") {
-                            if (sectionMaxWidth != Dp.Unspecified) {
-                                ReadableContentContainer(maxWidth = sectionMaxWidth) { playbackSection() }
-                            } else {
-                                playbackSection()
-                            }
-                        }
-
-                        // Section 3: 视频封面与预览
-                        item(key = "section_preview") {
-                            if (sectionMaxWidth != Dp.Unspecified) {
-                                ReadableContentContainer(maxWidth = sectionMaxWidth) { previewSection() }
-                            } else {
-                                previewSection()
-                            }
-                        }
-
-                        // Section 4: 隐私、加密盘与离线存储
-                        item(key = "section_privacy_crypt_offline") {
-                            if (sectionMaxWidth != Dp.Unspecified) {
-                                ReadableContentContainer(maxWidth = sectionMaxWidth) { privacySection() }
-                            } else {
-                                privacySection()
-                            }
-                        }
-
-                        // Section 5: 诊断与关于
-                        item(key = "section_about") {
-                            if (sectionMaxWidth != Dp.Unspecified) {
-                                ReadableContentContainer(maxWidth = sectionMaxWidth) { aboutSection() }
-                            } else {
-                                aboutSection()
-                            }
-                        }
-
-                        item {
-                            Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
-                        }
-                    }
-                }
-            },
-            overlay = {
-                GlassTopBar(
-                    title = "设置",
-                    centerTitle = false,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .onSizeChanged { headerHeightPx = it.height },
-                )
-            },
-        )
     }
 
     // Picker Dialogs

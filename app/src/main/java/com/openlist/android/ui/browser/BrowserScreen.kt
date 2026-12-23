@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -60,6 +61,7 @@ import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.ArrowBackIosNew
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Campaign
@@ -82,6 +84,8 @@ import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -95,6 +99,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -132,10 +137,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -179,7 +191,10 @@ import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalPadSidebarState
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.PadFloatingToolbar
+import com.openlist.android.ui.theme.PadSidebarToggleButton
 import com.openlist.android.ui.theme.liquidGlass
 import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.CancellationException
@@ -347,6 +362,110 @@ private fun sortObjects(
     return items.sortedWith(comparator)
 }
 
+private fun fileTypeLabel(obj: OpenListObject): String = when {
+    obj.isFolder -> "文件夹"
+    obj.isVideo -> "视频"
+    obj.isImage -> "图片"
+    obj.isAudio -> "音频"
+    obj.isDocumentLike -> "文档"
+    obj.isArchive -> "压缩包"
+    else -> "文件"
+}
+
+private fun sanitizeProviderName(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    return when (trimmed.lowercase(Locale.ROOT)) {
+        "unknown", "none", "null", "n/a" -> null
+        else -> trimmed
+    }
+}
+
+private fun Modifier.groupedTableCardBorder(
+    isTopCap: Boolean,
+    isBottomCap: Boolean,
+    cornerRadius: Dp = 16.dp,
+    borderColor: Color,
+    strokeWidth: Dp = 0.75.dp,
+): Modifier = this.drawWithContent {
+    drawContent()
+    val w = size.width
+    val h = size.height
+    if (w <= 0f || h <= 0f) return@drawWithContent
+    val sw = strokeWidth.toPx()
+    val half = sw / 2f
+    val r = cornerRadius.toPx().coerceAtMost(((minOf(w, h) - sw).coerceAtLeast(0f)) / 2f)
+    val stroke = Stroke(width = sw)
+
+    when {
+        isTopCap && isBottomCap -> {
+            drawRoundRect(
+                color = borderColor,
+                topLeft = Offset(half, half),
+                size = Size((w - sw).coerceAtLeast(0f), (h - sw).coerceAtLeast(0f)),
+                cornerRadius = CornerRadius(r, r),
+                style = stroke,
+            )
+        }
+        isTopCap -> {
+            val path = Path().apply {
+                moveTo(half, h)
+                lineTo(half, half + r)
+                arcTo(
+                    rect = Rect(half, half, half + 2f * r, half + 2f * r),
+                    startAngleDegrees = 180f,
+                    sweepAngleDegrees = 90f,
+                    forceMoveTo = false,
+                )
+                lineTo(w - half - r, half)
+                arcTo(
+                    rect = Rect(w - half - 2f * r, half, w - half, half + 2f * r),
+                    startAngleDegrees = 270f,
+                    sweepAngleDegrees = 90f,
+                    forceMoveTo = false,
+                )
+                lineTo(w - half, h)
+            }
+            drawPath(path = path, color = borderColor, style = stroke)
+        }
+        isBottomCap -> {
+            val path = Path().apply {
+                moveTo(half, 0f)
+                lineTo(half, h - half - r)
+                arcTo(
+                    rect = Rect(half, h - half - 2f * r, half + 2f * r, h - half),
+                    startAngleDegrees = 180f,
+                    sweepAngleDegrees = -90f,
+                    forceMoveTo = false,
+                )
+                lineTo(w - half - r, h - half)
+                arcTo(
+                    rect = Rect(w - half - 2f * r, h - half - 2f * r, w - half, h - half),
+                    startAngleDegrees = 90f,
+                    sweepAngleDegrees = -90f,
+                    forceMoveTo = false,
+                )
+                lineTo(w - half, 0f)
+            }
+            drawPath(path = path, color = borderColor, style = stroke)
+        }
+        else -> {
+            drawLine(
+                color = borderColor,
+                start = Offset(half, 0f),
+                end = Offset(half, h),
+                strokeWidth = sw,
+            )
+            drawLine(
+                color = borderColor,
+                start = Offset(w - half, 0f),
+                end = Offset(w - half, h),
+                strokeWidth = sw,
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun BrowserScreen(
@@ -364,6 +483,7 @@ fun BrowserScreen(
 ) {
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
+    val sidebarState = LocalPadSidebarState.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -669,6 +789,11 @@ fun BrowserScreen(
             source.count { matchesBrowserFilter(it, filter) }
         }
     }
+
+    val activeCategoryCount = remember(filterCounts) {
+        BrowserFilter.entries.count { it != BrowserFilter.ALL && (filterCounts[it] ?: 0) > 0 }
+    }
+    val showCategoryFilterStrip = activeCategoryCount > 1 || selectedFilter != BrowserFilter.ALL
 
     val displayedObjects = remember(
         rawObjects,
@@ -1047,7 +1172,7 @@ fun BrowserScreen(
     // Pinch gesture accumulator for grid column switching (2 <-> 3 <-> 4)
     var pinchAccumulator by remember { mutableFloatStateOf(1f) }
     val density = LocalDensity.current
-    var headerHeightDp by remember { mutableStateOf(158.dp) }
+    var headerHeightDp by remember { mutableStateOf(if (layoutInfo.isTabletOrWide) 84.dp else 158.dp) }
     val pullRefreshState = rememberPullToRefreshState()
 
     LiquidGlassBackdropHost(
@@ -1209,7 +1334,11 @@ fun BrowserScreen(
                                 userColumns = settings.gridColumnCount,
                                 compactWall = compact,
                             )
-                            val gridSpacing = if (compact) 4.dp else 12.dp
+                            val gridSpacing = when {
+                                compact -> 4.dp
+                                layoutInfo.isTabletOrWide -> 16.dp
+                                else -> 12.dp
+                            }
                             val horizontalPad = if (compact) 4.dp else layoutInfo.contentHorizontalPadding
 
                             LazyVerticalGrid(
@@ -1218,7 +1347,7 @@ fun BrowserScreen(
                                     start = horizontalPad,
                                     end = horizontalPad,
                                     top = headerHeightDp + 6.dp,
-                                    bottom = effectiveBottomPadding + if (isSelecting) 76.dp else 0.dp,
+                                    bottom = effectiveBottomPadding + if (isSelecting && !layoutInfo.isTabletOrWide) 76.dp else 0.dp,
                                 ),
                                 horizontalArrangement = Arrangement.spacedBy(gridSpacing),
                                 verticalArrangement = Arrangement.spacedBy(gridSpacing),
@@ -1285,6 +1414,7 @@ fun BrowserScreen(
                                         isSelecting = isSelecting,
                                         isSelected = isSelected,
                                         isCompactWall = compact,
+                                        isTabletOrWide = layoutInfo.isTabletOrWide,
                                         siblingCoverPath = siblingCover,
                                         thumbRefreshNonce = thumbRefreshNonce,
                                         onClick = {
@@ -1327,20 +1457,16 @@ fun BrowserScreen(
                             }
                         }
                         else -> {
-                            // iOS Inset-Grouped Translucent Liquid Glass List
-                            val listHorizontalPad = if (availableWidthDp >= 720) {
-                                layoutInfo.contentHorizontalPadding
-                            } else {
-                                14.dp
-                            }
-                            val showWideColumns = availableWidthDp >= 820
+                            // Phone: iOS Inset-Grouped Glass List | Pad: macOS Finder / iPadOS 26 Files Table
+                            val listHorizontalPad = layoutInfo.contentHorizontalPadding
+                            val showWideColumns = layoutInfo.isTabletOrWide && availableWidthDp >= 640
 
                             LazyColumn(
                                 contentPadding = PaddingValues(
                                     start = listHorizontalPad,
                                     end = listHorizontalPad,
                                     top = headerHeightDp + 6.dp,
-                                    bottom = effectiveBottomPadding + if (isSelecting) 76.dp else 0.dp,
+                                    bottom = effectiveBottomPadding + if (isSelecting && !layoutInfo.isTabletOrWide) 76.dp else 0.dp,
                                 ),
                                 modifier = Modifier.fillMaxSize(),
                             ) {
@@ -1360,39 +1486,23 @@ fun BrowserScreen(
 
                                 if (showWideColumns) {
                                     item(key = "list_column_header") {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 14.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        ) {
-                                            if (isSelecting) {
-                                                Spacer(modifier = Modifier.width(22.dp))
-                                            }
-                                            Spacer(modifier = Modifier.width(72.dp))
-                                            Text(
-                                                text = "名称",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                color = colors.tertiaryLabel,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            Text(
-                                                text = "大小",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                color = colors.tertiaryLabel,
-                                                textAlign = TextAlign.End,
-                                                modifier = Modifier.width(88.dp),
-                                            )
-                                            Text(
-                                                text = "修改时间",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                color = colors.tertiaryLabel,
-                                                textAlign = TextAlign.End,
-                                                modifier = Modifier.width(148.dp),
-                                            )
-                                            Spacer(modifier = Modifier.width(56.dp))
-                                        }
+                                        PadTableColumnHeader(
+                                            isSelecting = isSelecting,
+                                            sortField = settings.sortField,
+                                            sortAscending = settings.sortAscending,
+                                            onSelectSort = { clickedField ->
+                                                container.appState.updateSettings { current ->
+                                                    if (current.sortField == clickedField) {
+                                                        current.copy(sortAscending = !current.sortAscending)
+                                                    } else {
+                                                        current.copy(
+                                                            sortField = clickedField,
+                                                            sortAscending = clickedField == SortField.NAME,
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                        )
                                     }
                                 }
 
@@ -1422,6 +1532,8 @@ fun BrowserScreen(
                                         siblingCoverPath = siblingCover,
                                         thumbRefreshNonce = thumbRefreshNonce,
                                         showWideColumns = showWideColumns,
+                                        isPadTableStyle = layoutInfo.isTabletOrWide,
+                                        hasIntegratedHeader = showWideColumns,
                                         isFirst = isFirst,
                                         isLast = isLast,
                                         onClick = {
@@ -1468,6 +1580,261 @@ fun BrowserScreen(
             }
         },
         overlay = {
+            val selectedObjects = remember(displayedObjects, selectedIds) {
+                displayedObjects.filter { it.id in selectedIds }
+            }
+            val hasSelectedFiles = remember(selectedObjects) { selectedObjects.any { !it.isFolder } }
+
+            // Shared menu composables so Pad and Phone preserve identical functionality with zero drift
+            @Composable
+            fun SortDropdownMenuContent() {
+                DropdownMenu(
+                    expanded = showSortMenu,
+                    onDismissRequest = { showSortMenu = false },
+                    containerColor = colors.glassCapsuleSurface,
+                ) {
+                    for (field in SortField.entries) {
+                        DropdownMenuItem(
+                            text = {
+                                val mark = if (settings.sortField == field) "✓ " else ""
+                                Text("${mark}按${field.label}排序")
+                            },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = null) },
+                            onClick = {
+                                showSortMenu = false
+                                container.appState.updateSettings { it.copy(sortField = field) }
+                            },
+                        )
+                    }
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text(if (settings.sortAscending) "当前：升序 ↑" else "当前：降序 ↓") },
+                        leadingIcon = {
+                            Icon(
+                                if (settings.sortAscending) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
+                                contentDescription = null,
+                            )
+                        },
+                        onClick = {
+                            showSortMenu = false
+                            container.appState.updateSettings { it.copy(sortAscending = !it.sortAscending) }
+                        },
+                    )
+                }
+            }
+
+            @Composable
+            fun AddDropdownMenuContent() {
+                DropdownMenu(
+                    expanded = showAddMenu,
+                    onDismissRequest = { showAddMenu = false },
+                    containerColor = colors.glassCapsuleSurface,
+                ) {
+                    if (!isRawCryptRemoteDir) {
+                        DropdownMenuItem(
+                            text = { Text("上传文件") },
+                            leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
+                            onClick = {
+                                showAddMenu = false
+                                documentUploadLauncher.launch(arrayOf("*/*"))
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("上传照片/视频") },
+                            leadingIcon = { Icon(Icons.Rounded.CloudUpload, contentDescription = null) },
+                            onClick = {
+                                showAddMenu = false
+                                mediaUploadLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                                )
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("新建文件夹") },
+                        leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
+                        onClick = {
+                            showAddMenu = false
+                            newFolderName = ""
+                            newFolderError = null
+                            showCreateFolderDialog = true
+                        },
+                    )
+                }
+            }
+
+            @Composable
+            fun OverflowDropdownMenuContent(includePadQuickShortcuts: Boolean) {
+                DropdownMenu(
+                    expanded = showOverflowMenu,
+                    onDismissRequest = { showOverflowMenu = false },
+                    containerColor = colors.glassCapsuleSurface,
+                ) {
+                    if (includePadQuickShortcuts) {
+                        if (server.allowMediaLibrary) {
+                            DropdownMenuItem(
+                                text = { Text("媒体库") },
+                                leadingIcon = { Icon(Icons.Rounded.VideoLibrary, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenMediaLibrary()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("全局搜索") },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenSearch(currentPath)
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(if (showInlineFilter) "隐藏目录筛选" else "筛选当前目录") },
+                        leadingIcon = { Icon(Icons.Rounded.FilterList, contentDescription = null) },
+                        onClick = {
+                            showOverflowMenu = false
+                            showInlineFilter = !showInlineFilter
+                            if (!showInlineFilter) filterQuery = ""
+                        },
+                    )
+                    if (canWrite) {
+                        DropdownMenuItem(
+                            text = { Text("新建文件夹") },
+                            leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
+                            onClick = {
+                                showOverflowMenu = false
+                                newFolderName = ""
+                                newFolderError = null
+                                showCreateFolderDialog = true
+                            },
+                        )
+                        if (!isRawCryptRemoteDir) {
+                            DropdownMenuItem(
+                                text = { Text("上传文件") },
+                                leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    documentUploadLauncher.launch(arrayOf("*/*"))
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("上传照片/视频") },
+                                leadingIcon = { Icon(Icons.Rounded.CloudUpload, contentDescription = null) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    mediaUploadLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(if (settings.pairSiblingVideoCovers) "✓ 同名封面配对" else "同名封面配对")
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
+                        onClick = {
+                            showOverflowMenu = false
+                            container.appState.updateSettings {
+                                it.copy(pairSiblingVideoCovers = !it.pairSiblingVideoCovers)
+                            }
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("多选批量操作") },
+                        leadingIcon = { Icon(Icons.Rounded.SelectAll, contentDescription = null) },
+                        onClick = {
+                            showOverflowMenu = false
+                            isSelecting = true
+                            selectedIds = emptySet()
+                        },
+                    )
+                    HorizontalDivider()
+                    for (cols in listOf(2, 3, 4)) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (settings.gridColumnCount == cols) "✓ 网格列数：$cols 列" else "网格列数：$cols 列",
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.GridView, contentDescription = null) },
+                            onClick = {
+                                showOverflowMenu = false
+                                container.appState.updateSettings {
+                                    it.copy(
+                                        layoutMode = BrowserLayoutMode.GRID,
+                                        gridColumnCount = cols,
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(if (settings.compactMediaWall) "✓ 紧凑媒体墙" else "紧凑媒体墙")
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.ViewModule, contentDescription = null) },
+                        onClick = {
+                            showOverflowMenu = false
+                            container.appState.updateSettings {
+                                it.copy(
+                                    layoutMode = BrowserLayoutMode.GRID,
+                                    compactMediaWall = !it.compactMediaWall,
+                                )
+                            }
+                        },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text(if (isCurrentDirFavorite) "取消收藏当前目录" else "收藏当前目录") },
+                        leadingIcon = {
+                            Icon(
+                                if (isCurrentDirFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = null,
+                                tint = colors.warning,
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            scope.launch {
+                                val folderObj = OpenListObject(
+                                    name = currentFolderTitle,
+                                    isDir = true,
+                                    type = 1,
+                                )
+                                val nowFav = container.appState.toggleFavorite(server, currentPath, folderObj)
+                                snackbarHostState.showSnackbar(if (nowFav) "已收藏目录" else "已取消收藏目录")
+                            }
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("刷新并重建封面缓存") },
+                        leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                        onClick = {
+                            showOverflowMenu = false
+                            for (obj in rawObjects) {
+                                val p = PathUtils.join(currentPath, obj.wireName)
+                                container.thumbnailLoader.evict(server.id, p, obj)
+                            }
+                            thumbRefreshNonce++
+                            forceServerRefresh = true
+                            reloadNonce++
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("切换服务器") },
+                        leadingIcon = { Icon(Icons.Rounded.Dns, contentDescription = null) },
+                        onClick = {
+                            showOverflowMenu = false
+                            showServerSwitcherDialog = true
+                        },
+                    )
+                }
+            }
+
             // Apple iOS 26 / iPadOS 26 Floating Liquid Glass Header Stack (live GPU refraction over scrolling files)
             Column(
                 modifier = Modifier
@@ -1477,523 +1844,709 @@ fun BrowserScreen(
                         headerHeightDp = with(density) { size.height.toDp() }
                     },
             ) {
-                if (isSelecting) {
-                    GlassTopBar(
-                        title = "已选 ${selectedIds.size} 项",
-                        centerTitle = true,
-                        leading = {
-                            GlassPill(
-                                onClick = {
-                                    isSelecting = false
-                                    selectedIds = emptySet()
-                                },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    text = "取消",
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    ),
-                                    color = colors.accent,
-                                )
-                            }
-                        },
-                        trailing = {
-                            GlassPill(
-                                chromaticAberration = true,
-                                onClick = {
-                                    val allIds = displayedObjects.map { it.id }.toSet()
-                                    selectedIds = if (selectedIds.size == allIds.size && allIds.isNotEmpty()) {
-                                        emptySet()
-                                    } else {
-                                        allIds
-                                    }
-                                },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    text = if (selectedIds.size == displayedObjects.size && displayedObjects.isNotEmpty()) "全不选" else "全选",
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    color = colors.accent,
-                                )
-                            }
-                        },
-                    )
-                } else {
-                    GlassTopBar(
-                        title = currentFolderTitle,
-                        subtitle = if (isCryptDir) {
-                            if (isRawCryptRemoteDir) "Crypt 已解密" else "Crypt 挂载"
-                        } else {
-                            null
-                        },
-                        centerTitle = true,
-                        leading = {
-                            if (canGoUp) {
-                                GlassCircle(
-                                    size = 36.dp,
-                                    onClick = { navigateUp() },
+                if (layoutInfo.isTabletOrWide) {
+                    // iPadOS 26: Single frameless PadFloatingToolbar (zero boxed header / divider seam / duplicate pills)
+                    if (isSelecting) {
+                        PadFloatingToolbar(
+                            title = "已选择 ${selectedIds.size} 项",
+                            subtitle = if (displayedObjects.isNotEmpty()) "共 ${displayedObjects.size} 项" else null,
+                            leading = {
+                                if (sidebarState.hasPersistentSidebar && !sidebarState.isSidebarExpanded) {
+                                    PadSidebarToggleButton()
+                                }
+                                GlassPill(
+                                    onClick = {
+                                        isSelecting = false
+                                        selectedIds = emptySet()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                        contentDescription = "返回上级",
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(18.dp),
+                                    Text(
+                                        text = "取消",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        color = colors.accent,
                                     )
                                 }
-                            } else {
-                                GlassCircle(
-                                    size = 36.dp,
-                                    onClick = { showServerSwitcherDialog = true },
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Dns,
-                                        contentDescription = "切换服务器",
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(17.dp),
-                                    )
-                                }
-                            }
-                        },
-                        trailing = {
-                            Box {
-                                GlassCircle(
-                                    size = 36.dp,
-                                    onClick = { showOverflowMenu = true },
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MoreHoriz,
-                                        contentDescription = "更多操作",
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = showOverflowMenu,
-                                    onDismissRequest = { showOverflowMenu = false },
-                                    containerColor = colors.glassCapsuleSurface,
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text(if (showInlineFilter) "隐藏目录筛选" else "筛选当前目录") },
-                                        leadingIcon = { Icon(Icons.Rounded.FilterList, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            showInlineFilter = !showInlineFilter
-                                            if (!showInlineFilter) filterQuery = ""
-                                        },
-                                    )
-                                    if (canWrite) {
-                                        DropdownMenuItem(
-                                            text = { Text("新建文件夹") },
-                                            leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
-                                            onClick = {
-                                                showOverflowMenu = false
-                                                newFolderName = ""
-                                                newFolderError = null
-                                                showCreateFolderDialog = true
-                                            },
-                                        )
-                                        if (!isRawCryptRemoteDir) {
-                                            DropdownMenuItem(
-                                                text = { Text("上传文件") },
-                                                leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
-                                                onClick = {
-                                                    showOverflowMenu = false
-                                                    documentUploadLauncher.launch(arrayOf("*/*"))
-                                                },
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("上传照片/视频") },
-                                                leadingIcon = { Icon(Icons.Rounded.CloudUpload, contentDescription = null) },
-                                                onClick = {
-                                                    showOverflowMenu = false
-                                                    mediaUploadLauncher.launch(
-                                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
-                                                    )
-                                                },
-                                            )
+                            },
+                            trailing = {
+                                GlassPill(
+                                    chromaticAberration = false,
+                                    onClick = {
+                                        val allIds = displayedObjects.map { it.id }.toSet()
+                                        selectedIds = if (selectedIds.size == allIds.size && allIds.isNotEmpty()) {
+                                            emptySet()
+                                        } else {
+                                            allIds
                                         }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = if (selectedIds.size == displayedObjects.size && displayedObjects.isNotEmpty()) "全不选" else "全选",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = colors.accent,
+                                    )
+                                }
+                                GlassCapsule(
+                                    chromaticAberration = true,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    if (isBatchBusy) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = colors.accent,
+                                        )
                                     }
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(if (settings.pairSiblingVideoCovers) "✓ 同名封面配对" else "同名封面配对")
-                                        },
-                                        leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
+                                    BatchBarAction(
+                                        icon = Icons.Rounded.Star,
+                                        label = "收藏",
+                                        tint = colors.warning,
+                                        enabled = !isBatchBusy && selectedObjects.isNotEmpty(),
                                         onClick = {
-                                            showOverflowMenu = false
-                                            container.appState.updateSettings {
-                                                it.copy(pairSiblingVideoCovers = !it.pairSiblingVideoCovers)
+                                            scope.launch {
+                                                isBatchBusy = true
+                                                try {
+                                                    for (obj in selectedObjects) {
+                                                        val p = PathUtils.join(currentPath, obj.wireName)
+                                                        if (!container.appState.isFavorite(server.id, obj.isFolder, p)) {
+                                                            container.appState.toggleFavorite(server, p, obj)
+                                                        }
+                                                    }
+                                                    isSelecting = false
+                                                    selectedIds = emptySet()
+                                                    snackbarHostState.showSnackbar("已收藏所选 ${selectedObjects.size} 项")
+                                                } finally {
+                                                    isBatchBusy = false
+                                                }
                                             }
                                         },
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("多选批量操作") },
-                                        leadingIcon = { Icon(Icons.Rounded.SelectAll, contentDescription = null) },
+                                    BatchBarAction(
+                                        icon = Icons.Rounded.Download,
+                                        label = "离线",
+                                        tint = colors.teal,
+                                        enabled = !isBatchBusy && hasSelectedFiles,
                                         onClick = {
-                                            showOverflowMenu = false
-                                            isSelecting = true
+                                            val files = selectedObjects.filter { !it.isFolder }
+                                            for (fileObj in files) {
+                                                enqueueOfflineDownload(fileObj, showToast = false)
+                                            }
+                                            isSelecting = false
+                                            selectedIds = emptySet()
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("已加入 ${files.size} 个离线下载任务")
+                                            }
+                                        },
+                                    )
+                                    BatchBarAction(
+                                        icon = Icons.Rounded.Link,
+                                        label = "直链",
+                                        tint = colors.accent,
+                                        enabled = !isBatchBusy && hasSelectedFiles,
+                                        onClick = {
+                                            copyDirectLinks(selectedObjects)
+                                            isSelecting = false
                                             selectedIds = emptySet()
                                         },
                                     )
-                                    HorizontalDivider()
-                                    for (cols in listOf(2, 3, 4)) {
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    if (settings.gridColumnCount == cols) "✓ 网格列数：$cols 列" else "网格列数：$cols 列",
-                                                )
-                                            },
-                                            leadingIcon = { Icon(Icons.Rounded.GridView, contentDescription = null) },
+                                    if (canWrite) {
+                                        BatchBarAction(
+                                            icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                                            label = "移动",
+                                            tint = colors.brandAccent,
+                                            enabled = !isBatchBusy && selectedObjects.isNotEmpty(),
+                                            onClick = { moveTargets = selectedObjects },
+                                        )
+                                        BatchBarAction(
+                                            icon = Icons.Rounded.Delete,
+                                            label = "删除",
+                                            tint = colors.danger,
+                                            enabled = !isBatchBusy && selectedObjects.isNotEmpty(),
                                             onClick = {
-                                                showOverflowMenu = false
-                                                container.appState.updateSettings {
-                                                    it.copy(
-                                                        layoutMode = BrowserLayoutMode.GRID,
-                                                        gridColumnCount = cols,
-                                                    )
-                                                }
+                                                alsoDeleteSiblingCover = true
+                                                deleteTargets = selectedObjects
                                             },
                                         )
                                     }
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(if (settings.compactMediaWall) "✓ 紧凑媒体墙" else "紧凑媒体墙")
-                                        },
-                                        leadingIcon = { Icon(Icons.Rounded.ViewModule, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            container.appState.updateSettings {
-                                                it.copy(
-                                                    layoutMode = BrowserLayoutMode.GRID,
-                                                    compactMediaWall = !it.compactMediaWall,
-                                                )
-                                            }
-                                        },
-                                    )
-                                    HorizontalDivider()
-                                    DropdownMenuItem(
-                                        text = { Text(if (isCurrentDirFavorite) "取消收藏当前目录" else "收藏当前目录") },
-                                        leadingIcon = {
+                                }
+                            },
+                        )
+                    } else {
+                        val rootDisplayLabel = if (server.displayName.equals("OpenList", ignoreCase = true)) {
+                            "全部文件"
+                        } else {
+                            server.displayName
+                        }
+                        val padRootTitle = if (rootPath == "/") rootDisplayLabel else currentFolderTitle
+                        val padRootSubtitle = buildString {
+                            if (!isLoading && displayedObjects.isNotEmpty()) {
+                                append("${displayedObjects.size} 项")
+                            }
+                            if (isCryptDir) {
+                                if (isNotEmpty()) append(" · ")
+                                append(if (isRawCryptRemoteDir) "Crypt 已解密" else "Crypt 挂载")
+                            }
+                        }.ifBlank { null }
+
+                        val padBreadcrumbScroll = rememberScrollState()
+                        LaunchedEffect(currentPath, breadcrumbs.size) {
+                            if (canGoUp) {
+                                padBreadcrumbScroll.animateScrollTo(padBreadcrumbScroll.maxValue)
+                            }
+                        }
+
+                        PadFloatingToolbar(
+                            title = padRootTitle,
+                            subtitle = padRootSubtitle,
+                            leading = when {
+                                canGoUp -> {
+                                    {
+                                        if (sidebarState.hasPersistentSidebar && !sidebarState.isSidebarExpanded) {
+                                            PadSidebarToggleButton()
+                                        }
+                                        GlassCircle(
+                                            size = 36.dp,
+                                            chromaticAberration = false,
+                                            onClick = { navigateUp() },
+                                        ) {
                                             Icon(
-                                                if (isCurrentDirFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                                contentDescription = null,
-                                                tint = colors.warning,
+                                                imageVector = Icons.Rounded.ArrowBackIosNew,
+                                                contentDescription = "返回上级",
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(16.dp),
                                             )
-                                        },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            scope.launch {
-                                                val folderObj = OpenListObject(
-                                                    name = currentFolderTitle,
-                                                    isDir = true,
-                                                    type = 1,
+                                        }
+                                    }
+                                }
+                                layoutInfo.isExpanded -> null
+                                else -> {
+                                    // Medium rail layout has no sidebar server list; keep compact switcher accessible
+                                    {
+                                        GlassPill(
+                                            chromaticAberration = false,
+                                            onClick = { showServerSwitcherDialog = true },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Dns,
+                                                contentDescription = "切换服务器",
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.UnfoldMore,
+                                                contentDescription = null,
+                                                tint = colors.secondaryLabel,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            titleContent = if (canGoUp) {
+                                {
+                                    if (isCryptDir) {
+                                        GlassPill(
+                                            tint = colors.success,
+                                            chromaticAberration = false,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Lock,
+                                                contentDescription = null,
+                                                tint = colors.success,
+                                                modifier = Modifier.size(12.dp),
+                                            )
+                                            Text(
+                                                text = if (isRawCryptRemoteDir) "已解密" else "Crypt",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = colors.success,
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .horizontalScroll(padBreadcrumbScroll),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        breadcrumbs.forEachIndexed { idx, crumb ->
+                                            val isLast = idx == breadcrumbs.lastIndex
+                                            val crumbLabel = if (idx == 0 && rootPath == "/") rootDisplayLabel else crumb.label
+                                            if (isLast) {
+                                                Text(
+                                                    text = crumbLabel,
+                                                    style = MaterialTheme.typography.titleMedium.copy(
+                                                        fontSize = 18.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        letterSpacing = (-0.2).sp,
+                                                    ),
+                                                    color = colors.label,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                                                 )
-                                                val nowFav = container.appState.toggleFavorite(server, currentPath, folderObj)
-                                                snackbarHostState.showSnackbar(if (nowFav) "已收藏目录" else "已取消收藏目录")
+                                            } else {
+                                                Text(
+                                                    text = crumbLabel,
+                                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                                        fontSize = 15.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                    ),
+                                                    color = colors.secondaryLabel,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .clickable { navigateToPath(crumb.path) }
+                                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                                    contentDescription = null,
+                                                    tint = colors.tertiaryLabel,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
                                             }
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("刷新并重建封面缓存") },
-                                        leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            for (obj in rawObjects) {
-                                                val p = PathUtils.join(currentPath, obj.wireName)
-                                                container.thumbnailLoader.evict(server.id, p, obj)
+                                        }
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            trailing = {
+                                GlassCapsule(
+                                    chromaticAberration = true,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                ) {
+                                    // Compact in-folder search toggle
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (showInlineFilter) {
+                                                    colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.14f)
+                                                } else {
+                                                    Color.Transparent
+                                                },
+                                            )
+                                            .clickable {
+                                                showInlineFilter = !showInlineFilter
+                                                if (!showInlineFilter) filterQuery = ""
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Search,
+                                            contentDescription = "搜索当前目录",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+
+                                    // View-mode toggle (Grid / List)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                val nextMode = if (settings.layoutMode == BrowserLayoutMode.GRID) {
+                                                    BrowserLayoutMode.LIST
+                                                } else {
+                                                    BrowserLayoutMode.GRID
+                                                }
+                                                container.appState.updateSettings { it.copy(layoutMode = nextMode) }
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = if (settings.layoutMode == BrowserLayoutMode.GRID) {
+                                                Icons.AutoMirrored.Rounded.ViewList
+                                            } else {
+                                                Icons.Rounded.GridView
+                                            },
+                                            contentDescription = "切换视图",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+
+                                    // Sort trigger
+                                    Box {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .clip(CircleShape)
+                                                .clickable { showSortMenu = true },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.SwapVert,
+                                                contentDescription = "排序",
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        SortDropdownMenuContent()
+                                    }
+
+                                    // Create / Upload trigger
+                                    if (canWrite) {
+                                        Box {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable { showAddMenu = true },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Add,
+                                                    contentDescription = "上传与新建",
+                                                    tint = colors.accent,
+                                                    modifier = Modifier.size(19.dp),
+                                                )
                                             }
-                                            thumbRefreshNonce++
-                                            forceServerRefresh = true
-                                            reloadNonce++
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("切换服务器") },
-                                        leadingIcon = { Icon(Icons.Rounded.Dns, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            showServerSwitcherDialog = true
-                                        },
+                                            AddDropdownMenuContent()
+                                        }
+                                    }
+
+                                    // Overflow menu trigger
+                                    Box {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .clip(CircleShape)
+                                                .clickable { showOverflowMenu = true },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.MoreHoriz,
+                                                contentDescription = "更多操作",
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        OverflowDropdownMenuContent(includePadQuickShortcuts = true)
+                                    }
+                                }
+                            },
+                        )
+                    }
+                } else {
+                    // Phone (COMPACT): Preserve existing iOS 26 GlassTopBar + breadcrumb/action bar 100% intact
+                    if (isSelecting) {
+                        GlassTopBar(
+                            title = "已选 ${selectedIds.size} 项",
+                            centerTitle = true,
+                            leading = {
+                                GlassPill(
+                                    onClick = {
+                                        isSelecting = false
+                                        selectedIds = emptySet()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "取消",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        color = colors.accent,
                                     )
                                 }
-                            }
-                        },
-                    )
-                }
+                            },
+                            trailing = {
+                                GlassPill(
+                                    chromaticAberration = true,
+                                    onClick = {
+                                        val allIds = displayedObjects.map { it.id }.toSet()
+                                        selectedIds = if (selectedIds.size == allIds.size && allIds.isNotEmpty()) {
+                                            emptySet()
+                                        } else {
+                                            allIds
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = if (selectedIds.size == displayedObjects.size && displayedObjects.isNotEmpty()) "全不选" else "全选",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = colors.accent,
+                                    )
+                                }
+                            },
+                        )
+                    } else {
+                        GlassTopBar(
+                            title = currentFolderTitle,
+                            subtitle = if (isCryptDir) {
+                                if (isRawCryptRemoteDir) "Crypt 已解密" else "Crypt 挂载"
+                            } else {
+                                null
+                            },
+                            centerTitle = true,
+                            leading = {
+                                if (canGoUp) {
+                                    GlassCircle(
+                                        size = 36.dp,
+                                        onClick = { navigateUp() },
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                            contentDescription = "返回上级",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                } else {
+                                    GlassCircle(
+                                        size = 36.dp,
+                                        onClick = { showServerSwitcherDialog = true },
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Dns,
+                                            contentDescription = "切换服务器",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    }
+                                }
+                            },
+                            trailing = {
+                                Box {
+                                    GlassCircle(
+                                        size = 36.dp,
+                                        onClick = { showOverflowMenu = true },
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.MoreHoriz,
+                                            contentDescription = "更多操作",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    OverflowDropdownMenuContent(includePadQuickShortcuts = false)
+                                }
+                            },
+                        )
+                    }
 
-                // Floating Liquid Glass Breadcrumb / Server Pill + Quick-Action GlassCapsule Row
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                    // Phone Floating Liquid Glass Breadcrumb / Server Pill + Quick-Action GlassCapsule Row
                     Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .horizontalScroll(rememberScrollState()),
+                            .fillMaxWidth()
+                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (breadcrumbs.size > 1 || isCryptDir) {
-                            if (isCryptDir) {
-                                GlassPill(
-                                    tint = colors.success,
-                                    chromaticAberration = true,
-                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (breadcrumbs.size > 1 || isCryptDir) {
+                                if (isCryptDir) {
+                                    GlassPill(
                                         tint = colors.success,
-                                        modifier = Modifier.size(12.dp),
-                                    )
-                                    Text(
-                                        text = if (isRawCryptRemoteDir) "Crypt 已解密" else "Crypt 挂载",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.success,
-                                    )
-                                }
-                            }
-
-                            breadcrumbs.forEachIndexed { idx, crumb ->
-                                val isLast = idx == breadcrumbs.lastIndex
-                                GlassPill(
-                                    tint = if (isLast) colors.accent else null,
-                                    chromaticAberration = isLast,
-                                    onClick = if (!isLast) {
-                                        { navigateToPath(crumb.path) }
-                                    } else {
-                                        null
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
-                                ) {
-                                    if (idx == 0) {
+                                        chromaticAberration = true,
+                                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp),
+                                    ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.Home,
+                                            imageVector = Icons.Rounded.Lock,
                                             contentDescription = null,
-                                            tint = if (isLast) colors.accent else colors.secondaryLabel,
-                                            modifier = Modifier.size(13.dp),
+                                            tint = colors.success,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                        Text(
+                                            text = if (isRawCryptRemoteDir) "Crypt 已解密" else "Crypt 挂载",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = colors.success,
                                         )
                                     }
+                                }
+
+                                breadcrumbs.forEachIndexed { idx, crumb ->
+                                    val isLast = idx == breadcrumbs.lastIndex
+                                    GlassPill(
+                                        tint = if (isLast) colors.accent else null,
+                                        chromaticAberration = isLast,
+                                        onClick = if (!isLast) {
+                                            { navigateToPath(crumb.path) }
+                                        } else {
+                                            null
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                    ) {
+                                        if (idx == 0) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Home,
+                                                contentDescription = null,
+                                                tint = if (isLast) colors.accent else colors.secondaryLabel,
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = crumb.label,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Medium,
+                                            ),
+                                            color = if (isLast) colors.accent else colors.label,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (!isLast) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = colors.tertiaryLabel,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                }
+                            } else {
+                                GlassPill(
+                                    chromaticAberration = true,
+                                    onClick = { showServerSwitcherDialog = true },
+                                    contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Dns,
+                                        contentDescription = null,
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(14.dp),
+                                    )
                                     Text(
-                                        text = crumb.label,
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Medium,
-                                        ),
-                                        color = if (isLast) colors.accent else colors.label,
+                                        text = server.displayName,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.label,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                }
-                                if (!isLast) {
                                     Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                        contentDescription = null,
-                                        tint = colors.tertiaryLabel,
+                                        imageVector = Icons.Rounded.UnfoldMore,
+                                        contentDescription = "切换服务器",
+                                        tint = colors.secondaryLabel,
                                         modifier = Modifier.size(14.dp),
                                     )
                                 }
                             }
-                        } else {
-                            // Root server switcher floating Liquid Glass pill
-                            GlassPill(
-                                chromaticAberration = true,
-                                onClick = { showServerSwitcherDialog = true },
-                                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Dns,
-                                    contentDescription = null,
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Text(
-                                    text = server.displayName,
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.label,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Icon(
-                                    imageVector = Icons.Rounded.UnfoldMore,
-                                    contentDescription = "切换服务器",
-                                    tint = colors.secondaryLabel,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                            }
                         }
-                    }
 
-                    if (!isSelecting) {
-                        GlassCapsule(
-                            chromaticAberration = true,
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                        ) {
-                            if (server.allowMediaLibrary) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(CircleShape)
-                                        .clickable(onClick = onOpenMediaLibrary),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.VideoLibrary,
-                                        contentDescription = "媒体库",
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(17.dp),
-                                    )
-                                }
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(CircleShape)
-                                    .clickable { onOpenSearch(currentPath) },
-                                contentAlignment = Alignment.Center,
+                        if (!isSelecting) {
+                            GlassCapsule(
+                                chromaticAberration = true,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = "全局搜索",
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(17.dp),
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(CircleShape)
-                                    .clickable {
-                                        val nextMode = if (settings.layoutMode == BrowserLayoutMode.GRID) {
-                                            BrowserLayoutMode.LIST
-                                        } else {
-                                            BrowserLayoutMode.GRID
-                                        }
-                                        container.appState.updateSettings { it.copy(layoutMode = nextMode) }
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = if (settings.layoutMode == BrowserLayoutMode.GRID) {
-                                        Icons.AutoMirrored.Rounded.ViewList
-                                    } else {
-                                        Icons.Rounded.GridView
-                                    },
-                                    contentDescription = "切换视图",
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(17.dp),
-                                )
-                            }
-
-                            // Quick sort menu button
-                            Box {
-                                Box(
-                                    modifier = Modifier
-                                        .size(30.dp)
-                                        .clip(CircleShape)
-                                        .clickable { showSortMenu = true },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.Sort,
-                                        contentDescription = "排序",
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(17.dp),
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = showSortMenu,
-                                    onDismissRequest = { showSortMenu = false },
-                                    containerColor = colors.glassCapsuleSurface,
-                                ) {
-                                    for (field in SortField.entries) {
-                                        DropdownMenuItem(
-                                            text = {
-                                                val mark = if (settings.sortField == field) "✓ " else ""
-                                                Text("${mark}按${field.label}排序")
-                                            },
-                                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = null) },
-                                            onClick = {
-                                                showSortMenu = false
-                                                container.appState.updateSettings { it.copy(sortField = field) }
-                                            },
+                                if (server.allowMediaLibrary) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(CircleShape)
+                                            .clickable(onClick = onOpenMediaLibrary),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.VideoLibrary,
+                                            contentDescription = "媒体库",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(17.dp),
                                         )
                                     }
-                                    HorizontalDivider()
-                                    DropdownMenuItem(
-                                        text = { Text(if (settings.sortAscending) "当前：升序 ↑" else "当前：降序 ↓") },
-                                        leadingIcon = {
-                                            Icon(
-                                                if (settings.sortAscending) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
-                                                contentDescription = null,
-                                            )
-                                        },
-                                        onClick = {
-                                            showSortMenu = false
-                                            container.appState.updateSettings { it.copy(sortAscending = !it.sortAscending) }
-                                        },
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .clickable { onOpenSearch(currentPath) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = "全局搜索",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(17.dp),
                                     )
                                 }
-                            }
 
-                            // Quick Add (Upload File / Upload Media / New Folder) when directory is writable
-                            if (canWrite && !isRawCryptRemoteDir) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            val nextMode = if (settings.layoutMode == BrowserLayoutMode.GRID) {
+                                                BrowserLayoutMode.LIST
+                                            } else {
+                                                BrowserLayoutMode.GRID
+                                            }
+                                            container.appState.updateSettings { it.copy(layoutMode = nextMode) }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = if (settings.layoutMode == BrowserLayoutMode.GRID) {
+                                            Icons.AutoMirrored.Rounded.ViewList
+                                        } else {
+                                            Icons.Rounded.GridView
+                                        },
+                                        contentDescription = "切换视图",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+
                                 Box {
                                     Box(
                                         modifier = Modifier
                                             .size(30.dp)
                                             .clip(CircleShape)
-                                            .clickable { showAddMenu = true },
+                                            .clickable { showSortMenu = true },
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.Add,
-                                            contentDescription = "上传与新建",
+                                            imageVector = Icons.AutoMirrored.Rounded.Sort,
+                                            contentDescription = "排序",
                                             tint = colors.accent,
-                                            modifier = Modifier.size(18.dp),
+                                            modifier = Modifier.size(17.dp),
                                         )
                                     }
-                                    DropdownMenu(
-                                        expanded = showAddMenu,
-                                        onDismissRequest = { showAddMenu = false },
-                                        containerColor = colors.glassCapsuleSurface,
-                                    ) {
-                                        DropdownMenuItem(
-                                            text = { Text("上传文件") },
-                                            leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
-                                            onClick = {
-                                                showAddMenu = false
-                                                documentUploadLauncher.launch(arrayOf("*/*"))
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("上传照片/视频") },
-                                            leadingIcon = { Icon(Icons.Rounded.CloudUpload, contentDescription = null) },
-                                            onClick = {
-                                                showAddMenu = false
-                                                mediaUploadLauncher.launch(
-                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
-                                                )
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("新建文件夹") },
-                                            leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
-                                            onClick = {
-                                                showAddMenu = false
-                                                newFolderName = ""
-                                                newFolderError = null
-                                                showCreateFolderDialog = true
-                                            },
-                                        )
+                                    SortDropdownMenuContent()
+                                }
+
+                                if (canWrite && !isRawCryptRemoteDir) {
+                                    Box {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                .clip(CircleShape)
+                                                .clickable { showAddMenu = true },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Add,
+                                                contentDescription = "上传与新建",
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        AddDropdownMenuContent()
                                     }
                                 }
                             }
@@ -2001,36 +2554,108 @@ fun BrowserScreen(
                     }
                 }
 
-                // Floating Liquid Glass category filter pills with icons & counts
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(BrowserFilter.entries) { filter ->
-                        val count = filterCounts[filter] ?: 0
-                        val selected = selectedFilter == filter
-                        if (filter == BrowserFilter.ALL || count > 0 || selected) {
-                            GlassPill(
-                                tint = if (selected) colors.accent else null,
-                                chromaticAberration = selected,
-                                onClick = { selectedFilter = filter },
-                                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 5.dp),
-                            ) {
+                // Inline Liquid Glass search field smoothly revealed beneath PadFloatingToolbar on Pad
+                if (layoutInfo.isTabletOrWide) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showInlineFilter,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp)
+                                .liquidGlass(
+                                    shape = CircleShape,
+                                    elevated = true,
+                                    chromaticAberration = true,
+                                )
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            BasicTextField(
+                                value = filterQuery,
+                                onValueChange = { filterQuery = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.label),
+                                cursorBrush = SolidColor(colors.accent),
+                                modifier = Modifier.weight(1f),
+                                decorationBox = { inner ->
+                                    if (filterQuery.isEmpty()) {
+                                        Text(
+                                            text = "搜索当前目录文件名…",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.tertiaryLabel,
+                                        )
+                                    }
+                                    inner()
+                                },
+                            )
+                            if (filterQuery.isNotEmpty()) {
                                 Icon(
-                                    imageVector = filterIcon(filter),
-                                    contentDescription = null,
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(14.dp),
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "清除",
+                                    tint = colors.secondaryLabel,
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clickable { filterQuery = "" },
                                 )
-                                Text(
-                                    text = "${filter.label} $count",
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    ),
-                                    color = if (selected) colors.accent else colors.label,
-                                    maxLines = 1,
-                                )
+                            }
+                            Text(
+                                text = "关闭",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.accent,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        filterQuery = ""
+                                        showInlineFilter = false
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Floating Liquid Glass category filter pills (hidden automatically when <= 1 non-empty category)
+                if (showCategoryFilterStrip) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(BrowserFilter.entries) { filter ->
+                            val count = filterCounts[filter] ?: 0
+                            val selected = selectedFilter == filter
+                            if (filter == BrowserFilter.ALL || count > 0 || selected) {
+                                GlassPill(
+                                    tint = if (selected) colors.accent else null,
+                                    chromaticAberration = selected,
+                                    onClick = { selectedFilter = filter },
+                                    contentPadding = PaddingValues(horizontal = 11.dp, vertical = 5.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = filterIcon(filter),
+                                        contentDescription = null,
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = "${filter.label} $count",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        ),
+                                        color = if (selected) colors.accent else colors.label,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                     }
@@ -2081,66 +2706,68 @@ fun BrowserScreen(
                     }
                 }
 
-                // Collapsible inline Liquid Glass filter capsule
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showInlineFilter,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut(),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp)
-                            .liquidGlass(
-                                shape = CircleShape,
-                                elevated = true,
-                                chromaticAberration = true,
-                            )
-                            .padding(horizontal = 14.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                // Phone collapsible inline Liquid Glass filter capsule
+                if (!layoutInfo.isTabletOrWide) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showInlineFilter,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut(),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FilterList,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        BasicTextField(
-                            value = filterQuery,
-                            onValueChange = { filterQuery = it },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.label),
-                            cursorBrush = SolidColor(colors.accent),
-                            modifier = Modifier.weight(1f),
-                            decorationBox = { inner ->
-                                if (filterQuery.isEmpty()) {
-                                    Text(
-                                        text = "筛选当前目录文件名…",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colors.tertiaryLabel,
-                                    )
-                                }
-                                inner()
-                            },
-                        )
-                        if (filterQuery.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp)
+                                .liquidGlass(
+                                    shape = CircleShape,
+                                    elevated = true,
+                                    chromaticAberration = true,
+                                )
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "清除",
-                                tint = colors.secondaryLabel,
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .clickable { filterQuery = "" },
+                                imageVector = Icons.Rounded.FilterList,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp),
                             )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            BasicTextField(
+                                value = filterQuery,
+                                onValueChange = { filterQuery = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.label),
+                                cursorBrush = SolidColor(colors.accent),
+                                modifier = Modifier.weight(1f),
+                                decorationBox = { inner ->
+                                    if (filterQuery.isEmpty()) {
+                                        Text(
+                                            text = "筛选当前目录文件名…",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.tertiaryLabel,
+                                        )
+                                    }
+                                    inner()
+                                },
+                            )
+                            if (filterQuery.isNotEmpty()) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "清除",
+                                    tint = colors.secondaryLabel,
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clickable { filterQuery = "" },
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // Floating Liquid Glass multi-select action bar (GPU lens refraction over scrolling file grid)
+            // Phone Floating Liquid Glass multi-select action bar (Pad embeds batch actions directly in PadFloatingToolbar)
             androidx.compose.animation.AnimatedVisibility(
-                visible = isSelecting,
+                visible = isSelecting && !layoutInfo.isTabletOrWide,
                 enter = fadeIn() + expandVertically(),
                 exit = fadeOut() + shrinkVertically(),
                 modifier = Modifier
@@ -2151,10 +2778,6 @@ fun BrowserScreen(
                         end = layoutInfo.contentHorizontalPadding,
                     ),
             ) {
-                val selectedObjects = remember(displayedObjects, selectedIds) {
-                    displayedObjects.filter { it.id in selectedIds }
-                }
-                val hasFiles = remember(selectedObjects) { selectedObjects.any { !it.isFolder } }
                 GlassFloatingBar(
                     chromaticAberration = true,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
@@ -2213,7 +2836,7 @@ fun BrowserScreen(
                             icon = Icons.Rounded.Download,
                             label = "离线",
                             tint = colors.teal,
-                            enabled = !isBatchBusy && hasFiles,
+                            enabled = !isBatchBusy && hasSelectedFiles,
                             onClick = {
                                 val files = selectedObjects.filter { !it.isFolder }
                                 for (fileObj in files) {
@@ -2230,7 +2853,7 @@ fun BrowserScreen(
                             icon = Icons.Rounded.Link,
                             label = "直链",
                             tint = colors.accent,
-                            enabled = !isBatchBusy && hasFiles,
+                            enabled = !isBatchBusy && hasSelectedFiles,
                             onClick = {
                                 copyDirectLinks(selectedObjects)
                                 isSelecting = false
@@ -2264,7 +2887,7 @@ fun BrowserScreen(
                 hostState = snackbarHostState,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = effectiveBottomPadding + if (isSelecting) 64.dp else 0.dp),
+                    .padding(bottom = effectiveBottomPadding + if (isSelecting && !layoutInfo.isTabletOrWide) 64.dp else 0.dp),
             )
         },
     )
@@ -2955,28 +3578,141 @@ private fun DirectoryFooterPill(
     canWrite: Boolean,
 ) {
     val colors = LocalOpenListColors.current
-    val rimBrush = rememberGlassRimBrush(colors)
+    val cleanProvider = sanitizeProviderName(provider)
     val summary = buildString {
-        append("共 $shownCount 项")
-        if (totalCount > shownCount) append(" / 总计 $totalCount 项")
-        if (provider.isNotEmpty()) append(" · $provider")
+        append("$shownCount 个项目")
+        if (totalCount > shownCount) append(" / 共 $totalCount 个")
+        if (cleanProvider != null) append(" · $cleanProvider")
         if (!canWrite) append(" · 只读")
     }
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 14.dp, bottom = 8.dp),
+            .padding(top = 12.dp, bottom = 24.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = summary,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-            color = colors.secondaryLabel,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Normal,
+                fontFeatureSettings = "tnum",
+            ),
+            color = colors.tertiaryLabel,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun PadTableColumnHeader(
+    isSelecting: Boolean,
+    sortField: SortField,
+    sortAscending: Boolean,
+    onSelectSort: (SortField) -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val topCapShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+    val borderColor = colors.separator.copy(alpha = if (colors.isDark) 0.48f else 0.36f)
+    val headerBg = colors.elevatedSurface.copy(alpha = if (colors.isDark) 0.62f else 0.86f)
+
+    @Composable
+    fun SortableHeaderCell(
+        label: String,
+        field: SortField,
+        alignment: Arrangement.Horizontal,
+        modifier: Modifier = Modifier,
+    ) {
+        val isActive = sortField == field
+        Row(
+            modifier = modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { onSelectSort(field) }
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = alignment,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 12.sp,
+                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                    letterSpacing = 0.1.sp,
+                ),
+                color = if (isActive) colors.label else colors.secondaryLabel,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (isActive) {
+                Icon(
+                    imageVector = if (sortAscending) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (sortAscending) "升序" else "降序",
+                    tint = colors.accent,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(topCapShape)
+            .background(headerBg)
+            .groupedTableCardBorder(
+                isTopCap = true,
+                isBottomCap = false,
+                cornerRadius = 16.dp,
+                borderColor = borderColor,
+                strokeWidth = 0.75.dp,
+            ),
+    ) {
+        Row(
             modifier = Modifier
-                .clip(CircleShape)
-                .background(colors.glassSurface.copy(alpha = 0.72f))
-                .border(0.6.dp, rimBrush, CircleShape)
-                .padding(horizontal = 12.dp, vertical = 5.dp),
+                .fillMaxWidth()
+                .heightIn(min = 38.dp)
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (isSelecting) {
+                Spacer(modifier = Modifier.width(22.dp))
+            }
+            Spacer(modifier = Modifier.width(36.dp))
+            SortableHeaderCell(
+                label = "名称",
+                field = SortField.NAME,
+                alignment = Arrangement.spacedBy(2.dp, Alignment.Start),
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "类型",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 0.1.sp,
+                ),
+                color = colors.secondaryLabel,
+                maxLines = 1,
+                modifier = Modifier.width(84.dp),
+            )
+            SortableHeaderCell(
+                label = "大小",
+                field = SortField.SIZE,
+                alignment = Arrangement.spacedBy(2.dp, Alignment.End),
+                modifier = Modifier.width(96.dp),
+            )
+            SortableHeaderCell(
+                label = "修改时间",
+                field = SortField.MODIFIED,
+                alignment = Arrangement.spacedBy(2.dp, Alignment.End),
+                modifier = Modifier.width(148.dp),
+            )
+            Spacer(modifier = Modifier.width(28.dp))
+        }
+        HorizontalDivider(
+            thickness = 0.5.dp,
+            color = colors.separator.copy(alpha = if (colors.isDark) 0.55f else 0.42f),
         )
     }
 }
@@ -2995,6 +3731,7 @@ private fun BrowserGridCell(
     isSelecting: Boolean,
     isSelected: Boolean,
     isCompactWall: Boolean,
+    isTabletOrWide: Boolean = false,
     siblingCoverPath: String?,
     thumbRefreshNonce: Int,
     onClick: () -> Unit,
@@ -3057,6 +3794,111 @@ private fun BrowserGridCell(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp),
+                )
+            }
+        }
+    } else if (isTabletOrWide) {
+        val cardShape = RoundedCornerShape(16.dp)
+        val borderColor = colors.separator.copy(alpha = if (colors.isDark) 0.44f else 0.30f)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape)
+                .background(
+                    if (isSelected) {
+                        colors.accent.copy(alpha = if (colors.isDark) 0.18f else 0.09f)
+                    } else {
+                        colors.cardBackground.copy(alpha = if (colors.isDark) 0.88f else 0.96f)
+                    },
+                )
+                .then(
+                    if (isSelected) {
+                        selectionBorderMod
+                    } else {
+                        Modifier.border(width = 0.5.dp, color = borderColor, shape = cardShape)
+                    },
+                )
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 10f),
+            ) {
+                FileThumbnailCard(
+                    container = container,
+                    server = server,
+                    path = fullPath,
+                    obj = obj,
+                    cornerRadius = 0.dp,
+                    showBadges = true,
+                    progressRatio = progress,
+                    siblingCoverPath = siblingCoverPath,
+                    isCompactTile = false,
+                    refreshNonce = thumbRefreshNonce,
+                    showBorder = false,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (isFavorite || isOffline || downloadProgress != null) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (isFavorite) {
+                            SmallOverlayBadgeIcon(Icons.Rounded.Star, colors.warning)
+                        }
+                        if (isOffline) {
+                            SmallOverlayBadgeIcon(Icons.Rounded.CloudDone, colors.success)
+                        } else if (downloadProgress != null) {
+                            SmallDownloadProgressBadge(downloadProgress)
+                        }
+                    }
+                }
+                if (isSelecting) {
+                    SelectionCheckboxOverlay(
+                        isSelected = isSelected,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = obj.name,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp,
+                    ),
+                    color = colors.label,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val metaText = if (obj.isFolder) {
+                    if (obj.modifiedEpochMs > 0L) Formatters.formatShortDate(obj.modifiedEpochMs) else "文件夹"
+                } else {
+                    val sizeStr = Formatters.formatBytes(obj.size)
+                    val dateStr = Formatters.formatShortDate(obj.modifiedEpochMs)
+                    if (dateStr.isNotEmpty()) "$sizeStr · $dateStr" else sizeStr
+                }
+                Text(
+                    text = metaText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 12.sp,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = colors.secondaryLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -3171,6 +4013,8 @@ private fun BrowserGroupedListRow(
     siblingCoverPath: String?,
     thumbRefreshNonce: Int,
     showWideColumns: Boolean = false,
+    isPadTableStyle: Boolean = false,
+    hasIntegratedHeader: Boolean = false,
     isFirst: Boolean,
     isLast: Boolean,
     onClick: () -> Unit,
@@ -3178,6 +4022,275 @@ private fun BrowserGroupedListRow(
 ) {
     val colors = LocalOpenListColors.current
     val progress = history?.progressRatio ?: 0.0
+
+    if (isPadTableStyle) {
+        val isTopCap = isFirst && !hasIntegratedHeader
+        val rowShape = RoundedCornerShape(
+            topStart = if (isTopCap) 16.dp else 0.dp,
+            topEnd = if (isTopCap) 16.dp else 0.dp,
+            bottomStart = if (isLast) 16.dp else 0.dp,
+            bottomEnd = if (isLast) 16.dp else 0.dp,
+        )
+        val borderColor = colors.separator.copy(alpha = if (colors.isDark) 0.48f else 0.36f)
+        val rowBg = if (isSelected) {
+            colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.11f)
+        } else {
+            colors.cardBackground.copy(alpha = if (colors.isDark) 0.88f else 0.96f)
+        }
+        val showMediaThumb = !obj.isFolder && (
+            obj.isImage ||
+                obj.isVideo ||
+                obj.thumb.isNotBlank() ||
+                !siblingCoverPath.isNullOrBlank()
+            )
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(rowShape)
+                .background(rowBg)
+                .groupedTableCardBorder(
+                    isTopCap = isTopCap,
+                    isBottomCap = isLast,
+                    cornerRadius = 16.dp,
+                    borderColor = borderColor,
+                    strokeWidth = 0.75.dp,
+                )
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 54.dp)
+                    .padding(horizontal = 16.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (isSelecting) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                        contentDescription = null,
+                        tint = if (isSelected) colors.accent else colors.tertiaryLabel,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+
+                if (showMediaThumb) {
+                    FileThumbnailCard(
+                        container = container,
+                        server = server,
+                        path = fullPath,
+                        obj = obj,
+                        cornerRadius = 9.dp,
+                        showBadges = false,
+                        progressRatio = progress,
+                        siblingCoverPath = siblingCoverPath,
+                        isCompactTile = true,
+                        refreshNonce = thumbRefreshNonce,
+                        showBorder = false,
+                        modifier = Modifier.size(36.dp),
+                    )
+                } else {
+                    FileFormatIconBadge(
+                        obj = obj,
+                        size = 36.dp,
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = obj.name,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 15.sp,
+                                lineHeight = 20.sp,
+                            ),
+                            color = colors.label,
+                            maxLines = if (showWideColumns) 1 else 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (obj.rawName != null) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = "已加密",
+                                tint = colors.success,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                        if (showWideColumns) {
+                            if (isFavorite) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Star,
+                                    contentDescription = "已收藏",
+                                    tint = colors.warning,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            if (isOffline) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudDone,
+                                    contentDescription = "已离线",
+                                    tint = colors.success,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            } else if (downloadProgress != null) {
+                                CircularProgressIndicator(
+                                    progress = { downloadProgress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = colors.accent,
+                                )
+                            }
+                        }
+                    }
+
+                    if (!showWideColumns) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = if (obj.isFolder) "文件夹" else Formatters.formatBytes(obj.size),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 12.sp,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = colors.secondaryLabel,
+                            )
+                            if (obj.modifiedEpochMs > 0L) {
+                                Text(
+                                    text = "· ${Formatters.formatDate(obj.modifiedEpochMs)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 12.sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = colors.tertiaryLabel,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    if (obj.isVideo && progress > 0.01) {
+                        LinearProgressIndicator(
+                            progress = { progress.toFloat().coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(CircleShape),
+                            color = if (progress >= 0.90) colors.success else colors.accent,
+                            trackColor = colors.separator,
+                        )
+                    }
+                }
+
+                if (showWideColumns) {
+                    Text(
+                        text = fileTypeLabel(obj),
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                        color = colors.secondaryLabel,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.width(84.dp),
+                    )
+                    Text(
+                        text = if (obj.isFolder) "—" else Formatters.formatBytes(obj.size),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 13.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = if (obj.isFolder) colors.tertiaryLabel else colors.secondaryLabel,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.width(96.dp),
+                    )
+                    Text(
+                        text = if (obj.modifiedEpochMs > 0L) Formatters.formatDate(obj.modifiedEpochMs) else "—",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 13.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = colors.tertiaryLabel,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.width(148.dp),
+                    )
+                    Box(
+                        modifier = Modifier.width(28.dp),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        if (obj.isFolder) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = colors.tertiaryLabel,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (isFavorite) {
+                            Icon(
+                                imageVector = Icons.Rounded.Star,
+                                contentDescription = "已收藏",
+                                tint = colors.warning,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        if (isOffline) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDone,
+                                contentDescription = "已离线",
+                                tint = colors.success,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        } else if (downloadProgress != null) {
+                            CircularProgressIndicator(
+                                progress = { downloadProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accent,
+                            )
+                        }
+                        if (obj.isFolder) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = colors.tertiaryLabel,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!isLast) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = if (isSelecting) 98.dp else 64.dp),
+                    thickness = 0.5.dp,
+                    color = colors.separator.copy(alpha = if (colors.isDark) 0.50f else 0.38f),
+                )
+            }
+        }
+        return
+    }
+
+    // Phone (COMPACT) layout — preserved intact
     val rowShape = RoundedCornerShape(
         topStart = if (isFirst) 18.dp else 0.dp,
         topEnd = if (isFirst) 18.dp else 0.dp,

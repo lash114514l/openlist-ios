@@ -124,11 +124,11 @@ fun FileFormatIconBadge(
 ) {
     val colors = LocalOpenListColors.current
     val style = rememberFormatStyle(obj)
-    val shape = RoundedCornerShape(size * 0.26f)
+    val shape = RoundedCornerShape(size * 0.25f)
     val rimBrush = Brush.linearGradient(
         colors = listOf(
-            style.color.copy(alpha = if (colors.isDark) 0.42f else 0.30f),
-            style.color.copy(alpha = if (colors.isDark) 0.14f else 0.10f),
+            style.color.copy(alpha = if (colors.isDark) 0.28f else 0.18f),
+            style.color.copy(alpha = if (colors.isDark) 0.10f else 0.06f),
         ),
     )
     Box(
@@ -138,8 +138,8 @@ fun FileFormatIconBadge(
             .background(
                 Brush.linearGradient(
                     listOf(
-                        style.color.copy(alpha = if (colors.isDark) 0.24f else 0.17f),
-                        style.color.copy(alpha = if (colors.isDark) 0.12f else 0.08f),
+                        style.color.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
+                        style.color.copy(alpha = if (colors.isDark) 0.11f else 0.07f),
                     ),
                 ),
             )
@@ -150,7 +150,7 @@ fun FileFormatIconBadge(
             imageVector = style.icon,
             contentDescription = null,
             tint = style.color,
-            modifier = Modifier.size(size * 0.50f),
+            modifier = Modifier.size(size * 0.56f),
         )
     }
 }
@@ -171,6 +171,7 @@ fun FileThumbnailCard(
     isEncrypted: Boolean = obj.rawName != null,
     durationText: String? = null,
     showSizePill: Boolean = false,
+    showBorder: Boolean = true,
 ) {
     val colors = LocalOpenListColors.current
     val settings by container.appState.settings.collectAsState()
@@ -289,7 +290,13 @@ fun FileThumbnailCard(
     Box(
         modifier = modifier
             .clip(shape)
-            .border(width = 0.5.dp, brush = rimBrush, shape = shape),
+            .then(
+                if (showBorder) {
+                    Modifier.border(width = 0.5.dp, brush = rimBrush, shape = shape)
+                } else {
+                    Modifier
+                },
+            ),
     ) {
         ThumbnailPlaceholder(
             obj = obj,
@@ -415,21 +422,38 @@ private fun ThumbnailPlaceholder(
         obj.isFolder -> {
             Box(
                 modifier = modifier.background(
-                    Brush.linearGradient(
+                    Brush.verticalGradient(
                         listOf(
-                            Color(0xFF2980FA).copy(alpha = if (colors.isDark) 0.28f else 0.22f),
-                            Color(0xFF1FC7CC).copy(alpha = if (colors.isDark) 0.16f else 0.12f),
+                            colors.accent.copy(alpha = if (colors.isDark) 0.18f else 0.10f),
+                            colors.accent.copy(alpha = if (colors.isDark) 0.08f else 0.04f),
                         ),
                     ),
                 ),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Folder,
-                    contentDescription = null,
-                    tint = Color(0xFF3894FF),
-                    modifier = Modifier.size(if (isCompactTile) 26.dp else 38.dp),
-                )
+                if (isCompactTile) {
+                    Icon(
+                        imageVector = Icons.Rounded.Folder,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(24.dp),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(58.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(colors.accent.copy(alpha = if (colors.isDark) 0.18f else 0.12f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(36.dp),
+                        )
+                    }
+                }
             }
         }
 

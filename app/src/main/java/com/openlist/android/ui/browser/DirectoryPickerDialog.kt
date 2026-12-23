@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -75,6 +76,8 @@ import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -90,6 +93,8 @@ fun DirectoryPickerDialog(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
+    val isTabletModal = layoutInfo.isTabletOrWide
     val scope = rememberCoroutineScope()
     val normalizedInitial = remember(initialPath) { PathUtils.normalizePath(initialPath) }
     val normalizedRoot = remember(server.rootPath) { PathUtils.normalizePath(server.rootPath) }
@@ -226,352 +231,461 @@ fun DirectoryPickerDialog(
             }
         }
 
-        LiquidGlassBackdropHost(
-            modifier = Modifier.fillMaxSize(),
-            content = {
-                AmbientGlassBackground()
+        val rimBrush = rememberGlassRimBrush(colors)
+        val modalShape = RoundedCornerShape(24.dp)
 
-                val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (isTabletModal) {
+                        Modifier
+                            .background(Color.Black.copy(alpha = if (colors.isDark) 0.48f else 0.24f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onDismiss,
+                            )
+                            .padding(24.dp)
+                    } else {
+                        Modifier
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            LiquidGlassBackdropHost(
+                modifier = if (isTabletModal) {
+                    Modifier
+                        .widthIn(max = 560.dp)
+                        .heightIn(max = 720.dp)
+                        .fillMaxWidth()
+                        .clip(modalShape)
+                        .border(width = 0.75.dp, brush = rimBrush, shape = modalShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        )
+                } else {
+                    Modifier.fillMaxSize()
+                },
+                content = {
+                    AmbientGlassBackground()
+
+                    val navBottom = if (isTabletModal) {
+                        0.dp
+                    } else {
+                        WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                    }
                     Column(
                         modifier = Modifier
-                            .widthIn(max = 680.dp)
-                            .fillMaxWidth()
-                            .padding(
-                                start = 16.dp,
-                                end = 16.dp,
-                                top = headerHeightDp + 12.dp,
-                                bottom = navBottom + 24.dp,
-                            ),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        // Current Path Glass Section
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "当前路径",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
+                        Column(
+                            modifier = Modifier
+                                .widthIn(max = 560.dp)
+                                .fillMaxWidth()
+                                .padding(
+                                    start = if (isTabletModal) 20.dp else 16.dp,
+                                    end = if (isTabletModal) 20.dp else 16.dp,
+                                    top = headerHeightDp + 12.dp,
+                                    bottom = navBottom + 24.dp,
                                 ),
-                                color = colors.secondaryLabel,
-                                modifier = Modifier.padding(horizontal = 14.dp),
-                            )
-                            GlassCard(
-                                modifier = Modifier.fillMaxWidth(),
-                                cornerRadius = 18.dp,
-                            ) {
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            // Current Path Glass Section
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
-                                    text = currentPath,
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.sp,
+                                    text = "当前路径",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
                                     ),
                                     color = colors.secondaryLabel,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                )
-
-                                if (canGoUp) {
-                                    IosHairlineDivider(startIndent = 16.dp)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                currentPath = PathUtils.parentPath(currentPath)
-                                            }
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                            contentDescription = null,
-                                            tint = colors.accent,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = "返回上一级",
-                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                            color = colors.accent,
-                                        )
-                                    }
-                                }
-                            }
-                            if (!destinationHint.isNullOrBlank()) {
-                                Text(
-                                    text = destinationHint,
-                                    style = MaterialTheme.typography.bodySmall.copy(
-                                        fontSize = 12.sp,
-                                        lineHeight = 16.sp,
-                                    ),
-                                    color = if (isBlockingReason) colors.danger else colors.secondaryLabel,
                                     modifier = Modifier.padding(horizontal = 14.dp),
                                 )
-                            }
-                        }
+                                GlassCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    cornerRadius = 18.dp,
+                                ) {
+                                    Text(
+                                        text = currentPath,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.sp,
+                                        ),
+                                        color = colors.secondaryLabel,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                    )
 
-                        // Subdirectories Glass Section
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "子目录",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                ),
-                                color = colors.secondaryLabel,
-                                modifier = Modifier.padding(horizontal = 14.dp),
-                            )
-                            GlassCard(
-                                modifier = Modifier.fillMaxWidth(),
-                                cornerRadius = 18.dp,
-                            ) {
-                                when {
-                                    isLoading -> {
-                                        Box(
+                                    if (canGoUp) {
+                                        IosHairlineDivider(startIndent = 16.dp)
+                                        Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(vertical = 26.dp),
-                                            contentAlignment = Alignment.Center,
+                                                .clickable {
+                                                    currentPath = PathUtils.parentPath(currentPath)
+                                                }
+                                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(24.dp),
-                                                strokeWidth = 2.5.dp,
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                                contentDescription = null,
+                                                tint = colors.accent,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = "返回上一级",
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                                 color = colors.accent,
                                             )
                                         }
                                     }
+                                }
+                                if (!destinationHint.isNullOrBlank()) {
+                                    Text(
+                                        text = destinationHint,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontSize = 12.sp,
+                                            lineHeight = 16.sp,
+                                        ),
+                                        color = if (isBlockingReason) colors.danger else colors.secondaryLabel,
+                                        modifier = Modifier.padding(horizontal = 14.dp),
+                                    )
+                                }
+                            }
 
-                                    errorMessage != null -> {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(16.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Text(
-                                                text = errorMessage.orEmpty(),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = colors.danger,
-                                            )
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                TextButton(onClick = { reloadNonce += 1 }) {
-                                                    Text("重试", color = colors.accent)
-                                                }
-                                                if (errorMessage?.contains("密码") == true) {
-                                                    TextButton(
-                                                        onClick = {
-                                                            passwordInput = container.appState.folderPassword(server.id, currentPath)
-                                                            passwordError = null
-                                                            passwordPromptPath = currentPath
-                                                        },
-                                                    ) {
-                                                        Text("输入密码", color = colors.accent)
+                            // Subdirectories Glass Section
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "子目录",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    color = colors.secondaryLabel,
+                                    modifier = Modifier.padding(horizontal = 14.dp),
+                                )
+                                GlassCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    cornerRadius = 18.dp,
+                                ) {
+                                    when {
+                                        isLoading -> {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 26.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(24.dp),
+                                                    strokeWidth = 2.5.dp,
+                                                    color = colors.accent,
+                                                )
+                                            }
+                                        }
+
+                                        errorMessage != null -> {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(16.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(
+                                                    text = errorMessage.orEmpty(),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = colors.danger,
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    TextButton(onClick = { reloadNonce += 1 }) {
+                                                        Text("重试", color = colors.accent)
+                                                    }
+                                                    if (errorMessage?.contains("密码") == true) {
+                                                        TextButton(
+                                                            onClick = {
+                                                                passwordInput = container.appState.folderPassword(server.id, currentPath)
+                                                                passwordError = null
+                                                                passwordPromptPath = currentPath
+                                                            },
+                                                        ) {
+                                                            Text("输入密码", color = colors.accent)
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
-                                    }
 
-                                    subdirs.isEmpty() -> {
-                                        Text(
-                                            text = "此目录下没有子文件夹",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = colors.secondaryLabel,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                                        )
-                                    }
+                                        subdirs.isEmpty() -> {
+                                            Text(
+                                                text = "此目录下没有子文件夹",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.secondaryLabel,
+                                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                            )
+                                        }
 
-                                    else -> {
-                                        subdirs.forEachIndexed { idx, dirName ->
-                                            val childPath = PathUtils.join(currentPath, dirName)
-                                            val blocked = isExcluded(childPath)
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clickable(enabled = !blocked) {
-                                                        currentPath = childPath
-                                                    }
-                                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                val iconShape = RoundedCornerShape(8.dp)
-                                                val iconTint = if (blocked) colors.tertiaryLabel else colors.accent
-                                                Box(
+                                        else -> {
+                                            subdirs.forEachIndexed { idx, dirName ->
+                                                val childPath = PathUtils.join(currentPath, dirName)
+                                                val blocked = isExcluded(childPath)
+                                                Row(
                                                     modifier = Modifier
-                                                        .size(30.dp)
-                                                        .clip(iconShape)
-                                                        .background(
-                                                            Brush.verticalGradient(
-                                                                listOf(
-                                                                    iconTint.copy(alpha = 0.22f),
-                                                                    iconTint.copy(alpha = 0.10f),
-                                                                ),
-                                                            ),
-                                                        )
-                                                        .border(
-                                                            width = 0.55.dp,
-                                                            color = iconTint.copy(alpha = 0.30f),
-                                                            shape = iconShape,
-                                                        ),
-                                                    contentAlignment = Alignment.Center,
+                                                        .fillMaxWidth()
+                                                        .clickable(enabled = !blocked) {
+                                                            currentPath = childPath
+                                                        }
+                                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
                                                 ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Folder,
-                                                        contentDescription = null,
-                                                        tint = iconTint,
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
-                                                }
-                                                Spacer(modifier = Modifier.width(12.dp))
-                                                Text(
-                                                    text = dirName,
-                                                    style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
-                                                    color = if (blocked) colors.tertiaryLabel else colors.label,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                if (blocked) {
+                                                    val iconShape = RoundedCornerShape(9.dp)
+                                                    val iconTint = if (blocked) colors.tertiaryLabel else colors.accent
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(36.dp)
+                                                            .clip(iconShape)
+                                                            .background(
+                                                                Brush.verticalGradient(
+                                                                    listOf(
+                                                                        iconTint.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
+                                                                        iconTint.copy(alpha = if (colors.isDark) 0.11f else 0.07f),
+                                                                    ),
+                                                                ),
+                                                            )
+                                                            .border(
+                                                                width = 0.5.dp,
+                                                                color = iconTint.copy(alpha = if (colors.isDark) 0.26f else 0.18f),
+                                                                shape = iconShape,
+                                                            ),
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Folder,
+                                                            contentDescription = null,
+                                                            tint = iconTint,
+                                                            modifier = Modifier.size(20.dp),
+                                                        )
+                                                    }
+                                                    Spacer(modifier = Modifier.width(12.dp))
                                                     Text(
-                                                        text = "待移动项",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = colors.secondaryLabel,
+                                                        text = dirName,
+                                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                                            fontSize = 15.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        ),
+                                                        color = if (blocked) colors.tertiaryLabel else colors.label,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f),
                                                     )
-                                                } else {
-                                                    Icon(
-                                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                                        contentDescription = null,
-                                                        tint = colors.tertiaryLabel,
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
+                                                    if (blocked) {
+                                                        Text(
+                                                            text = "待移动项",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = colors.secondaryLabel,
+                                                        )
+                                                    } else {
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                                            contentDescription = null,
+                                                            tint = colors.tertiaryLabel,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                    }
                                                 }
-                                            }
-                                            if (idx < subdirs.lastIndex) {
-                                                IosHairlineDivider(startIndent = 58.dp)
+                                                if (idx < subdirs.lastIndex) {
+                                                    IosHairlineDivider(startIndent = 64.dp)
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
+
+                            Spacer(modifier = Modifier.height(16.dp))
                         }
-
-                        Spacer(modifier = Modifier.height(16.dp))
                     }
-                }
-            },
-            overlay = {
-                // Floating Liquid Glass top bar + breadcrumb capsules
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .onSizeChanged { size ->
-                            headerHeightDp = with(density) { size.height.toDp() }
-                        },
-                ) {
-                    GlassTopBar(
-                        title = title,
-                        centerTitle = true,
-                        leading = {
-                            GlassPill(
-                                onClick = onDismiss,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    text = "取消",
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    ),
-                                    color = colors.accent,
-                                )
-                            }
-                        },
-                        trailing = {
-                            GlassPill(
-                                tint = if (canMoveHere) colors.accent else null,
-                                chromaticAberration = canMoveHere,
-                                onClick = if (canMoveHere) {
-                                    {
-                                        onSelect(currentPath)
-                                        onDismiss()
-                                    }
-                                } else {
-                                    null
-                                },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    text = "移动到此处",
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    color = if (canMoveHere) colors.accent else colors.tertiaryLabel,
-                                )
-                            }
-                        },
-                    )
-
-                    Box(
+                },
+                overlay = {
+                    // Floating Liquid Glass top bar + breadcrumb capsules
+                    Column(
                         modifier = Modifier
+                            .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
+                            .onSizeChanged { size ->
+                                headerHeightDp = with(density) { size.height.toDp() }
+                            },
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .widthIn(max = 680.dp)
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            breadcrumbs.forEachIndexed { idx, (label, crumbPath) ->
-                                val isCurrent = idx == breadcrumbs.lastIndex
-                                val isAboveRoot = normalizedRoot != "/" &&
-                                    crumbPath != normalizedRoot &&
-                                    !crumbPath.startsWith("$normalizedRoot/")
+                        if (isTabletModal) {
+                            // Compact frameless iPadOS modal header without redundant statusBarsPadding
+                            val topScrim = Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.00f to colors.groupedBackground.copy(alpha = if (colors.isDark) 0.84f else 0.78f),
+                                    0.75f to colors.groupedBackground.copy(alpha = 0.42f),
+                                    1.00f to Color.Transparent,
+                                ),
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(topScrim)
+                                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
                                 GlassPill(
-                                    tint = if (isCurrent) colors.accent else null,
-                                    chromaticAberration = isCurrent,
-                                    onClick = if (!isCurrent && !isAboveRoot) {
-                                        { currentPath = crumbPath }
+                                    onClick = onDismiss,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "取消",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        color = colors.accent,
+                                    )
+                                }
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                GlassPill(
+                                    tint = if (canMoveHere) colors.accent else null,
+                                    chromaticAberration = canMoveHere,
+                                    onClick = if (canMoveHere) {
+                                        {
+                                            onSelect(currentPath)
+                                            onDismiss()
+                                        }
                                     } else {
                                         null
                                     },
-                                    contentPadding = PaddingValues(horizontal = 11.dp, vertical = 5.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 ) {
                                     Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                                        text = "移动到此处",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
                                         ),
-                                        color = when {
-                                            isCurrent -> colors.accent
-                                            isAboveRoot -> colors.tertiaryLabel
-                                            else -> colors.label
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                        color = if (canMoveHere) colors.accent else colors.tertiaryLabel,
                                     )
                                 }
-                                if (idx < breadcrumbs.lastIndex) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                        contentDescription = null,
-                                        tint = colors.tertiaryLabel,
-                                        modifier = Modifier.size(14.dp),
-                                    )
+                            }
+                        } else {
+                            GlassTopBar(
+                                title = title,
+                                centerTitle = true,
+                                leading = {
+                                    GlassPill(
+                                        onClick = onDismiss,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = "取消",
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            ),
+                                            color = colors.accent,
+                                        )
+                                    }
+                                },
+                                trailing = {
+                                    GlassPill(
+                                        tint = if (canMoveHere) colors.accent else null,
+                                        chromaticAberration = canMoveHere,
+                                        onClick = if (canMoveHere) {
+                                            {
+                                                onSelect(currentPath)
+                                                onDismiss()
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = "移动到此处",
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = if (canMoveHere) colors.accent else colors.tertiaryLabel,
+                                        )
+                                    }
+                                },
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    horizontal = if (isTabletModal) 20.dp else 16.dp,
+                                    vertical = 6.dp,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .widthIn(max = 560.dp)
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                breadcrumbs.forEachIndexed { idx, (label, crumbPath) ->
+                                    val isCurrent = idx == breadcrumbs.lastIndex
+                                    val isAboveRoot = normalizedRoot != "/" &&
+                                        crumbPath != normalizedRoot &&
+                                        !crumbPath.startsWith("$normalizedRoot/")
+                                    GlassPill(
+                                        tint = if (isCurrent) colors.accent else null,
+                                        chromaticAberration = isCurrent,
+                                        onClick = if (!isCurrent && !isAboveRoot) {
+                                            { currentPath = crumbPath }
+                                        } else {
+                                            null
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                                            ),
+                                            color = when {
+                                                isCurrent -> colors.accent
+                                                isAboveRoot -> colors.tertiaryLabel
+                                                else -> colors.label
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (idx < breadcrumbs.lastIndex) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = colors.tertiaryLabel,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
                 // In-overlay Liquid Glass password prompt modal (live GPU refraction over picker list)
                 passwordPromptPath?.let { targetPath ->
@@ -718,7 +832,8 @@ fun DirectoryPickerDialog(
                         }
                     }
                 }
-            },
-        )
+                },
+            )
+        }
     }
 }

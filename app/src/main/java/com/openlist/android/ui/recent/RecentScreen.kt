@@ -99,6 +99,7 @@ import com.openlist.android.ui.theme.IosSegmentedControl
 import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.PadFloatingToolbar
 import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -288,7 +289,9 @@ fun RecentScreen(
     }
 
     val density = LocalDensity.current
-    var headerHeightDp by remember { mutableStateOf(124.dp) }
+    var headerHeightDp by remember(layoutInfo.isTabletOrWide) {
+        mutableStateOf(if (layoutInfo.isTabletOrWide) 78.dp else 124.dp)
+    }
 
     LiquidGlassBackdropHost(
         modifier = Modifier.fillMaxSize(),
@@ -378,19 +381,39 @@ fun RecentScreen(
             }
         },
         overlay = {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .onSizeChanged { size ->
-                        headerHeightDp = with(density) { size.height.toDp() }
+            val offlineBadgeCount = activeDownloads.size + pausedDownloads.size
+            val offlineLabel = if (offlineBadgeCount > 0) "离线 ($offlineBadgeCount)" else "离线"
+            val segmentItems = listOf("历史", "收藏", offlineLabel)
+
+            if (layoutInfo.isTabletOrWide) {
+                val padSubtitle = when (selectedSegment) {
+                    0 -> if (history.isNotEmpty()) "共 ${history.size} 条观看记录" else "继续观看与浏览历史"
+                    1 -> if (favorites.isNotEmpty()) "已收藏 ${favorites.size} 项" else "个人收藏"
+                    else -> when {
+                        offlineBadgeCount > 0 -> "已离线 ${offlineRecords.size} 项 · $offlineBadgeCount 进行中"
+                        offlineRecords.isNotEmpty() -> "已离线 ${offlineRecords.size} 项"
+                        else -> "离线缓存"
+                    }
+                }
+                PadFloatingToolbar(
+                    title = "最近",
+                    subtitle = padSubtitle,
+                    horizontalPadding = layoutInfo.contentHorizontalPadding,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .onSizeChanged { size ->
+                            headerHeightDp = with(density) { size.height.toDp() }
+                        },
+                    centerContent = {
+                        IosSegmentedControl(
+                            items = segmentItems,
+                            selectedIndex = selectedSegment,
+                            onSelect = { selectedSegment = it },
+                            modifier = Modifier.width(256.dp),
+                        )
                     },
-            ) {
-                GlassTopBar(
-                    title = "最近与收藏",
-                    centerTitle = false,
-                    trailing = {
-                        if (canClearCurrent) {
+                    trailing = if (canClearCurrent) {
+                        {
                             GlassPill(
                                 tint = colors.danger,
                                 chromaticAberration = true,
@@ -404,29 +427,53 @@ fun RecentScreen(
                                 )
                             }
                         }
+                    } else {
+                        null
                     },
                 )
-
-                Box(
+            } else {
+                Column(
                     modifier = Modifier
+                        .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 8.dp),
-                    contentAlignment = Alignment.Center,
+                        .onSizeChanged { size ->
+                            headerHeightDp = with(density) { size.height.toDp() }
+                        },
                 ) {
-                    val offlineBadgeCount = activeDownloads.size + pausedDownloads.size
-                    val offlineLabel = if (offlineBadgeCount > 0) "离线 ($offlineBadgeCount)" else "离线"
-                    IosSegmentedControl(
-                        items = listOf("历史", "收藏", offlineLabel),
-                        selectedIndex = selectedSegment,
-                        onSelect = { selectedSegment = it },
-                        modifier = if (layoutInfo.isTabletOrWide) {
-                            Modifier
-                                .widthIn(max = 440.dp)
-                                .fillMaxWidth()
-                        } else {
-                            Modifier.fillMaxWidth()
+                    GlassTopBar(
+                        title = "最近与收藏",
+                        centerTitle = false,
+                        trailing = {
+                            if (canClearCurrent) {
+                                GlassPill(
+                                    tint = colors.danger,
+                                    chromaticAberration = true,
+                                    onClick = { showClearConfirm = true },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "清空",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.danger,
+                                    )
+                                }
+                            }
                         },
                     )
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        IosSegmentedControl(
+                            items = segmentItems,
+                            selectedIndex = selectedSegment,
+                            onSelect = { selectedSegment = it },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
 
@@ -509,6 +556,9 @@ private fun HistorySegmentList(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val cols = AdaptiveLayoutMath.cardListColumns(maxWidth.value.roundToInt())
+        val gridSpacing = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp
+        val singleColPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
+        val cardCorner = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp
 
         if (cols >= 2) {
             LazyVerticalGrid(
@@ -520,8 +570,8 @@ private fun HistorySegmentList(
                     top = topContentPadding,
                     bottom = bottomContentPadding,
                 ),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(gridSpacing),
+                verticalArrangement = Arrangement.spacedBy(gridSpacing),
             ) {
                 if (continueWatching.isNotEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }, key = "continue_watching_section") {
@@ -564,7 +614,7 @@ private fun HistorySegmentList(
                     top = topContentPadding,
                     bottom = bottomContentPadding,
                 ),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(if (layoutInfo.isTabletOrWide) 16.dp else 14.dp),
             ) {
                 if (continueWatching.isNotEmpty()) {
                     item(key = "continue_watching_section") {
@@ -572,7 +622,7 @@ private fun HistorySegmentList(
                             container = container,
                             items = continueWatching,
                             serverById = serverById,
-                            horizontalPadding = 16.dp,
+                            horizontalPadding = singleColPad,
                             onOpen = onOpen,
                         )
                     }
@@ -582,14 +632,14 @@ private fun HistorySegmentList(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
+                            .padding(horizontal = singleColPad),
                     ) {
                         SectionLabelRow(
                             title = if (continueWatching.isNotEmpty()) "全部记录 (${history.size})" else "最近记录 (${history.size})",
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         GlassCard(
-                            cornerRadius = 18.dp,
+                            cornerRadius = cardCorner,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             history.forEachIndexed { index, item ->
@@ -624,6 +674,7 @@ private fun ContinueWatchingCarousel(
     horizontalPadding: Dp,
     onOpen: (WatchHistoryItem, ServerConfig?, File?) -> Unit,
 ) {
+    val layoutInfo = LocalWindowLayoutInfo.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Box(modifier = Modifier.padding(horizontal = horizontalPadding)) {
             SectionLabelRow(title = "继续观看")
@@ -631,7 +682,7 @@ private fun ContinueWatchingCarousel(
         Spacer(modifier = Modifier.height(8.dp))
         LazyRow(
             contentPadding = PaddingValues(horizontal = horizontalPadding),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (layoutInfo.isTabletOrWide) 16.dp else 12.dp),
         ) {
             items(items = items, key = { "cw_${it.id}" }) { item ->
                 val matchedServer = serverById[item.serverId]
@@ -658,6 +709,8 @@ private fun ContinueWatchingCard(
     onClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
+    val cardCorner = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp
     val obj = remember(item) { item.toObject() }
     val timestampLabel = remember(item.positionSeconds, item.durationSeconds) {
         if (item.durationSeconds > 1.0) {
@@ -668,7 +721,7 @@ private fun ContinueWatchingCard(
     }
 
     GlassCard(
-        cornerRadius = 18.dp,
+        cornerRadius = cardCorner,
         modifier = Modifier
             .width(228.dp)
             .clickable(onClick = onClick),
@@ -677,7 +730,7 @@ private fun ContinueWatchingCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)),
+                .clip(RoundedCornerShape(topStart = cardCorner, topEnd = cardCorner)),
         ) {
             if (matchedServer != null) {
                 FileThumbnailCard(
@@ -1015,6 +1068,9 @@ private fun FavoritesSegmentList(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val cols = AdaptiveLayoutMath.cardListColumns(maxWidth.value.roundToInt())
+        val gridSpacing = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp
+        val singleColPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
+        val cardCorner = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp
 
         if (cols >= 2) {
             LazyVerticalGrid(
@@ -1026,8 +1082,8 @@ private fun FavoritesSegmentList(
                     top = topContentPadding,
                     bottom = bottomContentPadding,
                 ),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(gridSpacing),
+                verticalArrangement = Arrangement.spacedBy(gridSpacing),
             ) {
                 items(items = favorites, key = { it.id }) { fav ->
                     val matchedServer = serverById[fav.serverId]
@@ -1055,8 +1111,8 @@ private fun FavoritesSegmentList(
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
+                    start = singleColPad,
+                    end = singleColPad,
                     top = topContentPadding,
                     bottom = bottomContentPadding,
                 ),
@@ -1066,7 +1122,7 @@ private fun FavoritesSegmentList(
                         SectionLabelRow(title = "已收藏 (${favorites.size})")
                         Spacer(modifier = Modifier.height(6.dp))
                         GlassCard(
-                            cornerRadius = 18.dp,
+                            cornerRadius = cardCorner,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             favorites.forEachIndexed { index, fav ->

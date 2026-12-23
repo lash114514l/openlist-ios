@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowBackIosNew
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -90,7 +91,10 @@ import com.openlist.android.ui.theme.IosSegmentedControl
 import com.openlist.android.ui.theme.IosSettingsRow
 import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalPadSidebarState
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.PadFloatingToolbar
+import com.openlist.android.ui.theme.PadSidebarToggleButton
 import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -370,7 +374,8 @@ fun CryptSettingsScreen(
     val selectedCapIdx = capOptionsMb.indexOf(settings.ciphertextCacheCapMb).let { if (it >= 0) it else 1 }
 
     val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
-    val readableMaxWidth = if (layoutInfo.isTabletOrWide) 740.dp else Dp.Unspecified
+    val readableMaxWidth = if (layoutInfo.isTabletOrWide) 840.dp else Dp.Unspecified
+    val cardCorner = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp
     val bottomClearance = if (!showBackButton && currentAudioTrack != null) 96.dp else 32.dp
     val topBarHeightDp = with(density) {
         if (topBarHeightPx > 0) topBarHeightPx.toDp() else 92.dp
@@ -397,7 +402,7 @@ fun CryptSettingsScreen(
                         ReadableContentContainer(maxWidth = readableMaxWidth) {
                             GlassCard(
                                 modifier = Modifier.fillMaxWidth(),
-                                cornerRadius = 18.dp,
+                                cornerRadius = cardCorner,
                                 tint = colors.brandAccent,
                             ) {
                                 Column(
@@ -630,7 +635,7 @@ fun CryptSettingsScreen(
                     if (cryptProfiles.isEmpty()) {
                         item(key = "profiles_empty") {
                             ReadableContentContainer(maxWidth = readableMaxWidth) {
-                                GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+                                GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = cardCorner) {
                                     Text(
                                         text = "尚未配置任何本地解密挂载点。可点击上方「从服务端自动导入」或「手动添加」。",
                                         style = MaterialTheme.typography.bodySmall,
@@ -680,45 +685,96 @@ fun CryptSettingsScreen(
             }
         },
         overlay = {
-            GlassTopBar(
-                title = if (showBackButton) "加密直连解密 & UCDP" else "Rclone Crypt 加密直链",
-                centerTitle = showBackButton,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .onSizeChanged { size -> topBarHeightPx = size.height },
-                leading = if (showBackButton) {
-                    {
+            if (layoutInfo.isTabletOrWide) {
+                val sidebarState = LocalPadSidebarState.current
+                PadFloatingToolbar(
+                    title = if (showBackButton) "加密直连解密 & UCDP" else "Rclone Crypt 加密直链",
+                    subtitle = if (cryptProfiles.isNotEmpty()) {
+                        "已配置 ${cryptProfiles.size} 个挂载点 · 本地零中转解密"
+                    } else {
+                        "本地 XSalsa20-Poly1305 / AES-256-EME 解密"
+                    },
+                    horizontalPadding = layoutInfo.contentHorizontalPadding,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .onSizeChanged { size -> topBarHeightPx = size.height },
+                    leading = if (showBackButton) {
+                        {
+                            if (sidebarState.hasPersistentSidebar && !sidebarState.isSidebarExpanded) {
+                                PadSidebarToggleButton()
+                            }
+                            GlassCircle(
+                                size = 36.dp,
+                                clear = true,
+                                onClick = onBack,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowBackIosNew,
+                                    contentDescription = "返回",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    trailing = {
                         GlassCircle(
                             size = 36.dp,
                             clear = true,
-                            onClick = onBack,
+                            onClick = { scope.launch { refreshTelemetry() } },
                         ) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "返回",
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "刷新遥测",
                                 tint = colors.accent,
                                 modifier = Modifier.size(18.dp),
                             )
                         }
-                    }
-                } else {
-                    null
-                },
-                trailing = {
-                    GlassCircle(
-                        size = 34.dp,
-                        clear = true,
-                        onClick = { scope.launch { refreshTelemetry() } },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "刷新遥测",
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                },
-            )
+                    },
+                )
+            } else {
+                GlassTopBar(
+                    title = if (showBackButton) "加密直连解密 & UCDP" else "Rclone Crypt 加密直链",
+                    centerTitle = showBackButton,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .onSizeChanged { size -> topBarHeightPx = size.height },
+                    leading = if (showBackButton) {
+                        {
+                            GlassCircle(
+                                size = 36.dp,
+                                clear = true,
+                                onClick = onBack,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = "返回",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    trailing = {
+                        GlassCircle(
+                            size = 34.dp,
+                            clear = true,
+                            onClick = { scope.launch { refreshTelemetry() } },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "刷新遥测",
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    },
+                )
+            }
         },
     )
 
@@ -805,13 +861,14 @@ private fun CryptProfileCard(
     onDelete: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val modeUnsupported = profile.filenameEncryption.lowercase(Locale.ROOT) !in setOf("standard", "off") ||
         (profile.filenameEncryption.equals("standard", ignoreCase = true) &&
             profile.filenameEncoding.lowercase(Locale.ROOT) !in setOf("base32", "base64"))
 
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 18.dp,
+        cornerRadius = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),

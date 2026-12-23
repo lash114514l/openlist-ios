@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
@@ -117,6 +118,7 @@ import com.openlist.android.ui.theme.IosSegmentedControl
 import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.PadFloatingToolbar
 import com.openlist.android.ui.theme.liquidGlass
 import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.CancellationException
@@ -591,9 +593,9 @@ fun MediaLibraryScreen(
     }
 
     val density = LocalDensity.current
-    var headerHeightDp by remember { mutableStateOf(164.dp) }
-    val showDockedInspector = layoutInfo.useTwoPaneDetailLayout &&
-        (selectedItem != null || selectedScannedItem != null)
+    var headerHeightDp by remember(layoutInfo.isTabletOrWide) {
+        mutableStateOf(if (layoutInfo.isTabletOrWide) 128.dp else 164.dp)
+    }
     val tabLabels = remember { MediaLibraryTab.entries.map { it.label } }
     val onSelectTab: (Int) -> Unit = { idx ->
         val nextTab = MediaLibraryTab.entries[idx]
@@ -609,231 +611,241 @@ fun MediaLibraryScreen(
         }
     }
 
-    LiquidGlassBackdropHost(
-        modifier = Modifier.fillMaxSize(),
-        content = {
-            AmbientGlassBackground()
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val paneWidth = maxWidth
+        val canDockInspector = layoutInfo.useTwoPaneDetailLayout && paneWidth >= 720.dp
+        val showDockedInspector = canDockInspector && (selectedItem != null || selectedScannedItem != null)
+        val inlineTabsInToolbar = layoutInfo.isTabletOrWide && paneWidth >= 560.dp
+        val gridHorizontalSpacing = if (layoutInfo.isTabletOrWide) 16.dp else 10.dp
+        val scannedVerticalSpacing = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp
+        val posterVerticalSpacing = if (layoutInfo.isTabletOrWide) 16.dp else 14.dp
 
-            Row(modifier = Modifier.fillMaxSize()) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                ) {
-                    if (!isServerLibraryTab) {
-                        // Recursive directory scan grid
-                        when {
-                            filteredScannedEntries.isEmpty() && !isScanning -> {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(
-                                            top = headerHeightDp,
-                                            bottom = navBarBottom + 24.dp,
-                                            start = 24.dp,
-                                            end = 24.dp,
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    GlassCard(cornerRadius = 20.dp) {
-                                        Column(
-                                            modifier = Modifier.padding(24.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Text(
-                                                text = "暂无匹配媒体文件",
-                                                style = MaterialTheme.typography.titleSmall,
-                                                color = colors.secondaryLabel,
-                                            )
-                                            TextButton(onClick = { startDirectoryScan() }) {
-                                                Text("重新扫描目录", color = colors.accent, fontWeight = FontWeight.SemiBold)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            else -> {
-                                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                                    val paneWidthDp = maxWidth.value.roundToInt()
-                                    val cols = AdaptiveLayoutMath.mediaLibraryColumns(paneWidthDp)
-                                    LazyVerticalGrid(
-                                        columns = GridCells.Fixed(cols),
-                                        contentPadding = PaddingValues(
-                                            start = layoutInfo.contentHorizontalPadding,
-                                            end = layoutInfo.contentHorizontalPadding,
-                                            top = headerHeightDp + 8.dp,
-                                            bottom = navBarBottom + 36.dp,
-                                        ),
-                                        horizontalArrangement = Arrangement.spacedBy(if (layoutInfo.isTabletOrWide) 14.dp else 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                                        modifier = Modifier.fillMaxSize(),
-                                    ) {
-                                        itemsIndexed(
-                                            items = filteredScannedEntries,
-                                            key = { _, e -> e.id },
-                                        ) { _, entry ->
-                                            ScannedMediaCard(
-                                                container = container,
-                                                server = server,
-                                                entry = entry,
-                                                isSelected = layoutInfo.useTwoPaneDetailLayout && selectedScannedItem?.id == entry.id,
-                                                onClick = {
-                                                    if (layoutInfo.useTwoPaneDetailLayout) {
-                                                        selectedItem = null
-                                                        selectedScannedItem = entry
-                                                    } else {
-                                                        playScannedEntry(entry)
-                                                    }
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        // Server Media Library API poster grid
-                        when {
-                            isLoading && items.isEmpty() -> {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(top = headerHeightDp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    CircularProgressIndicator(color = colors.accent)
-                                }
-                            }
-                            errorMessage != null && items.isEmpty() -> {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(
-                                            top = headerHeightDp,
-                                            bottom = navBarBottom + 24.dp,
-                                            start = 24.dp,
-                                            end = 24.dp,
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    GlassCard(
+        LiquidGlassBackdropHost(
+            modifier = Modifier.fillMaxSize(),
+            content = {
+                AmbientGlassBackground()
+
+                Row(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    ) {
+                        if (!isServerLibraryTab) {
+                            // Recursive directory scan grid
+                            when {
+                                filteredScannedEntries.isEmpty() && !isScanning -> {
+                                    Box(
                                         modifier = Modifier
-                                            .widthIn(max = 440.dp)
-                                            .fillMaxWidth(),
-                                        cornerRadius = 20.dp,
+                                            .fillMaxSize()
+                                            .padding(
+                                                top = headerHeightDp,
+                                                bottom = navBarBottom + 24.dp,
+                                                start = 24.dp,
+                                                end = 24.dp,
+                                            ),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        Column(
-                                            modifier = Modifier.padding(22.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Text(
-                                                text = errorMessage.orEmpty(),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = colors.secondaryLabel,
-                                                textAlign = TextAlign.Center,
-                                            )
-                                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                                TextButton(onClick = { reloadNonce++ }) {
-                                                    Text("重试", color = colors.accent, fontWeight = FontWeight.SemiBold)
-                                                }
+                                        GlassCard(cornerRadius = 20.dp) {
+                                            Column(
+                                                modifier = Modifier.padding(24.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(
+                                                    text = "暂无匹配媒体文件",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = colors.secondaryLabel,
+                                                )
                                                 TextButton(onClick = { startDirectoryScan() }) {
-                                                    Text("改用目录扫描", color = colors.teal, fontWeight = FontWeight.SemiBold)
+                                                    Text("重新扫描目录", color = colors.accent, fontWeight = FontWeight.SemiBold)
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            items.isEmpty() -> {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(
-                                            top = headerHeightDp,
-                                            bottom = navBarBottom + 24.dp,
-                                            start = 24.dp,
-                                            end = 24.dp,
-                                        ),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    GlassCard(cornerRadius = 20.dp) {
-                                        Column(
-                                            modifier = Modifier.padding(24.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                else -> {
+                                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                                        val paneWidthDp = maxWidth.value.roundToInt()
+                                        val cols = AdaptiveLayoutMath.mediaLibraryColumns(paneWidthDp)
+                                        LazyVerticalGrid(
+                                            columns = GridCells.Fixed(cols),
+                                            contentPadding = PaddingValues(
+                                                start = layoutInfo.contentHorizontalPadding,
+                                                end = layoutInfo.contentHorizontalPadding,
+                                                top = headerHeightDp + 8.dp,
+                                                bottom = navBarBottom + 36.dp,
+                                            ),
+                                            horizontalArrangement = Arrangement.spacedBy(gridHorizontalSpacing),
+                                            verticalArrangement = Arrangement.spacedBy(scannedVerticalSpacing),
+                                            modifier = Modifier.fillMaxSize(),
                                         ) {
-                                            Text(
-                                                text = "服务端媒体库暂无内容",
-                                                style = MaterialTheme.typography.titleSmall,
-                                                color = colors.secondaryLabel,
-                                            )
-                                            TextButton(onClick = { startDirectoryScan() }) {
-                                                Text("扫描目录文件", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                                            itemsIndexed(
+                                                items = filteredScannedEntries,
+                                                key = { _, e -> e.id },
+                                            ) { _, entry ->
+                                                ScannedMediaCard(
+                                                    container = container,
+                                                    server = server,
+                                                    entry = entry,
+                                                    isSelected = canDockInspector && selectedScannedItem?.id == entry.id,
+                                                    onClick = {
+                                                        if (canDockInspector) {
+                                                            selectedItem = null
+                                                            selectedScannedItem = entry
+                                                        } else {
+                                                            playScannedEntry(entry)
+                                                        }
+                                                    },
+                                                )
                                             }
                                         }
                                     }
                                 }
                             }
-                            else -> {
-                                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                                    val paneWidthDp = maxWidth.value.roundToInt()
-                                    val cols = AdaptiveLayoutMath.mediaLibraryColumns(paneWidthDp)
-
-                                    LazyVerticalGrid(
-                                        columns = GridCells.Fixed(cols),
-                                        contentPadding = PaddingValues(
-                                            start = layoutInfo.contentHorizontalPadding,
-                                            end = layoutInfo.contentHorizontalPadding,
-                                            top = headerHeightDp + 8.dp,
-                                            bottom = navBarBottom + 36.dp,
-                                        ),
-                                        horizontalArrangement = Arrangement.spacedBy(if (layoutInfo.isTabletOrWide) 14.dp else 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                                        modifier = Modifier.fillMaxSize(),
+                        } else {
+                            // Server Media Library API poster grid
+                            when {
+                                isLoading && items.isEmpty() -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(top = headerHeightDp),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        itemsIndexed(
-                                            items = items,
-                                            key = { _, item -> "${item.mediaType}_${item.id}" },
-                                        ) { index, item ->
-                                            if (index >= items.lastIndex - 6 && hasMore && !isLoadingMore) {
-                                                LaunchedEffect(items.size) { loadNextPage() }
+                                        CircularProgressIndicator(color = colors.accent)
+                                    }
+                                }
+                                errorMessage != null && items.isEmpty() -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(
+                                                top = headerHeightDp,
+                                                bottom = navBarBottom + 24.dp,
+                                                start = 24.dp,
+                                                end = 24.dp,
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        GlassCard(
+                                            modifier = Modifier
+                                                .widthIn(max = 440.dp)
+                                                .fillMaxWidth(),
+                                            cornerRadius = 20.dp,
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(22.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(
+                                                    text = errorMessage.orEmpty(),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = colors.secondaryLabel,
+                                                    textAlign = TextAlign.Center,
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                    TextButton(onClick = { reloadNonce++ }) {
+                                                        Text("重试", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                                                    }
+                                                    TextButton(onClick = { startDirectoryScan() }) {
+                                                        Text("改用目录扫描", color = colors.teal, fontWeight = FontWeight.SemiBold)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                items.isEmpty() -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(
+                                                top = headerHeightDp,
+                                                bottom = navBarBottom + 24.dp,
+                                                start = 24.dp,
+                                                end = 24.dp,
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        GlassCard(cornerRadius = 20.dp) {
+                                            Column(
+                                                modifier = Modifier.padding(24.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(
+                                                    text = "服务端媒体库暂无内容",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = colors.secondaryLabel,
+                                                )
+                                                TextButton(onClick = { startDirectoryScan() }) {
+                                                    Text("扫描目录文件", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                                        val paneWidthDp = maxWidth.value.roundToInt()
+                                        val cols = AdaptiveLayoutMath.mediaLibraryColumns(paneWidthDp)
+
+                                        LazyVerticalGrid(
+                                            columns = GridCells.Fixed(cols),
+                                            contentPadding = PaddingValues(
+                                                start = layoutInfo.contentHorizontalPadding,
+                                                end = layoutInfo.contentHorizontalPadding,
+                                                top = headerHeightDp + 8.dp,
+                                                bottom = navBarBottom + 36.dp,
+                                            ),
+                                            horizontalArrangement = Arrangement.spacedBy(gridHorizontalSpacing),
+                                            verticalArrangement = Arrangement.spacedBy(posterVerticalSpacing),
+                                            modifier = Modifier.fillMaxSize(),
+                                        ) {
+                                            itemsIndexed(
+                                                items = items,
+                                                key = { _, item -> "${item.mediaType}_${item.id}" },
+                                            ) { index, item ->
+                                                if (index >= items.lastIndex - 6 && hasMore && !isLoadingMore) {
+                                                    LaunchedEffect(items.size) { loadNextPage() }
+                                                }
+
+                                                MediaPosterCard(
+                                                    container = container,
+                                                    server = server,
+                                                    item = item,
+                                                    status = mediaStatus,
+                                                    isSelected = canDockInspector && selectedItem?.id == item.id,
+                                                    onClick = {
+                                                        selectedScannedItem = null
+                                                        selectedItem = item
+                                                    },
+                                                )
                                             }
 
-                                            MediaPosterCard(
-                                                container = container,
-                                                server = server,
-                                                item = item,
-                                                status = mediaStatus,
-                                                isSelected = layoutInfo.useTwoPaneDetailLayout && selectedItem?.id == item.id,
-                                                onClick = {
-                                                    selectedScannedItem = null
-                                                    selectedItem = item
-                                                },
-                                            )
-                                        }
-
-                                        if (hasMore || isLoadingMore) {
-                                            item(span = { GridItemSpan(maxLineSpan) }, key = "media_footer") {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(vertical = 12.dp),
-                                                    contentAlignment = Alignment.Center,
-                                                ) {
-                                                    if (isLoadingMore) {
-                                                        CircularProgressIndicator(
-                                                            modifier = Modifier.size(22.dp),
-                                                            strokeWidth = 2.dp,
-                                                            color = colors.accent,
-                                                        )
-                                                    } else {
-                                                        TextButton(onClick = { loadNextPage() }) {
-                                                            Text(
-                                                                text = "加载更多（${items.size}/$totalCount）",
+                                            if (hasMore || isLoadingMore) {
+                                                item(span = { GridItemSpan(maxLineSpan) }, key = "media_footer") {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(vertical = 12.dp),
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        if (isLoadingMore) {
+                                                            CircularProgressIndicator(
+                                                                modifier = Modifier.size(22.dp),
+                                                                strokeWidth = 2.dp,
                                                                 color = colors.accent,
                                                             )
+                                                        } else {
+                                                            TextButton(onClick = { loadNextPage() }) {
+                                                                Text(
+                                                                    text = "加载更多（${items.size}/$totalCount）",
+                                                                    color = colors.accent,
+                                                                )
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -844,259 +856,346 @@ fun MediaLibraryScreen(
                             }
                         }
                     }
-                }
 
-                // Pad docked right Liquid Glass Inspector (padded below floating header)
-                if (showDockedInspector) {
-                    Row(
-                        modifier = Modifier
-                            .width(360.dp)
-                            .fillMaxHeight()
-                            .background(colors.glassSurface)
-                            .padding(top = headerHeightDp),
-                    ) {
-                        Box(
+                    // Pad docked right Liquid Glass Inspector (padded below floating header)
+                    if (showDockedInspector) {
+                        Row(
                             modifier = Modifier
+                                .width(360.dp)
                                 .fillMaxHeight()
-                                .width(0.5.dp)
-                                .background(colors.separator),
-                        )
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
+                                .background(colors.glassSurface)
+                                .padding(top = headerHeightDp),
                         ) {
-                            Row(
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 18.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                    .fillMaxHeight()
+                                    .width(0.5.dp)
+                                    .background(colors.separator),
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
                             ) {
-                                Text(
-                                    text = "媒体详情",
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.label,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                IconButton(
-                                    onClick = {
-                                        selectedItem = null
-                                        selectedScannedItem = null
-                                    },
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 18.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "关闭详情",
-                                        tint = colors.secondaryLabel,
+                                    Text(
+                                        text = "媒体详情",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.label,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            selectedItem = null
+                                            selectedScannedItem = null
+                                        },
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "关闭详情",
+                                            tint = colors.secondaryLabel,
+                                        )
+                                    }
+                                }
+                                IosHairlineDivider(startIndent = 0.dp)
+                                selectedItem?.let { activeItem ->
+                                    MediaItemDetailContent(
+                                        container = container,
+                                        server = server,
+                                        item = activeItem,
+                                        status = mediaStatus,
+                                        isLaunchingPlayback = isLaunchingPlayback,
+                                        onPlay = { epIdx, epLabel -> playMediaItem(activeItem, epIdx, epLabel) },
+                                        onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f),
                                     )
                                 }
-                            }
-                            IosHairlineDivider(startIndent = 0.dp)
-                            selectedItem?.let { activeItem ->
-                                MediaItemDetailContent(
-                                    container = container,
-                                    server = server,
-                                    item = activeItem,
-                                    status = mediaStatus,
-                                    isLaunchingPlayback = isLaunchingPlayback,
-                                    onPlay = { epIdx, epLabel -> playMediaItem(activeItem, epIdx, epLabel) },
-                                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f),
-                                )
-                            }
-                            selectedScannedItem?.let { activeEntry ->
-                                ScannedMediaInspectorContent(
-                                    container = container,
-                                    server = server,
-                                    entry = activeEntry,
-                                    isLaunchingPlayback = isLaunchingPlayback,
-                                    onOpen = { playScannedEntry(activeEntry) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f),
-                                )
+                                selectedScannedItem?.let { activeEntry ->
+                                    ScannedMediaInspectorContent(
+                                        container = container,
+                                        server = server,
+                                        entry = activeEntry,
+                                        isLaunchingPlayback = isLaunchingPlayback,
+                                        onOpen = { playScannedEntry(activeEntry) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f),
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
-        },
-        overlay = {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .onSizeChanged { size ->
-                        headerHeightDp = with(density) { size.height.toDp() }
-                    },
-            ) {
-                GlassTopBar(
-                    title = "媒体库",
-                    centerTitle = true,
-                    leading = {
-                        GlassCircle(
-                            size = 38.dp,
-                            onClick = onBack,
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "返回",
-                                tint = colors.accent,
-                                modifier = Modifier.size(18.dp),
-                            )
+            },
+            overlay = {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .onSizeChanged { size ->
+                            headerHeightDp = with(density) { size.height.toDp() }
+                        },
+                ) {
+                    if (layoutInfo.isTabletOrWide) {
+                        val mediaSubtitle = when {
+                            isScanning -> "正在扫描 ($scannedDirsCount 目录 · ${scannedEntries.size} 项)"
+                            !isServerLibraryTab -> "目录扫描 · ${filteredScannedEntries.size} 项"
+                            totalCount > 0L -> "共 $totalCount 项 · ${server.displayName}"
+                            else -> server.displayName
                         }
-                    },
-                    trailing = {
-                        GlassPill(
-                            tint = if (isScanning) colors.danger else null,
-                            chromaticAberration = true,
-                            onClick = {
-                                if (isScanning) {
-                                    cancelDirectoryScan()
-                                } else {
-                                    startDirectoryScan()
+                        PadFloatingToolbar(
+                            title = "媒体库",
+                            subtitle = mediaSubtitle,
+                            horizontalPadding = layoutInfo.contentHorizontalPadding,
+                            leading = null,
+                            centerContent = if (inlineTabsInToolbar) {
+                                {
+                                    IosSegmentedControl(
+                                        items = tabLabels,
+                                        selectedIndex = selectedTab.ordinal,
+                                        onSelect = onSelectTab,
+                                        modifier = Modifier.width(if (paneWidth >= 760.dp) 292.dp else 252.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            trailing = {
+                                GlassCircle(
+                                    size = 36.dp,
+                                    clear = true,
+                                    onClick = {
+                                        if (isServerLibraryTab) {
+                                            reloadNonce++
+                                        } else {
+                                            startDirectoryScan()
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "刷新媒体库",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                GlassPill(
+                                    tint = if (isScanning) colors.danger else null,
+                                    chromaticAberration = true,
+                                    onClick = {
+                                        if (isScanning) {
+                                            cancelDirectoryScan()
+                                        } else {
+                                            startDirectoryScan()
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isScanning) Icons.Rounded.Stop else Icons.Rounded.FolderCopy,
+                                        contentDescription = null,
+                                        tint = if (isScanning) colors.danger else colors.accent,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = if (isScanning) "停止扫描" else "目录扫描",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (isScanning) colors.danger else colors.accent,
+                                    )
                                 }
                             },
-                            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (isScanning) Icons.Rounded.Stop else Icons.Rounded.FolderCopy,
-                                contentDescription = null,
-                                tint = if (isScanning) colors.danger else colors.accent,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Text(
-                                text = if (isScanning) "停止扫描" else "目录扫描",
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (isScanning) colors.danger else colors.accent,
-                            )
-                        }
-                    },
-                )
+                        )
 
-                if (layoutInfo.isTabletOrWide) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
+                        if (inlineTabsInToolbar) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                MediaLibraryGlassSearchBar(
+                                    keyword = keyword,
+                                    onKeywordChange = { keyword = it },
+                                    tab = selectedTab,
+                                    modifier = Modifier
+                                        .widthIn(max = 460.dp)
+                                        .fillMaxWidth(),
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                IosSegmentedControl(
+                                    items = tabLabels,
+                                    selectedIndex = selectedTab.ordinal,
+                                    onSelect = onSelectTab,
+                                    modifier = Modifier.widthIn(max = 320.dp),
+                                )
+                                MediaLibraryGlassSearchBar(
+                                    keyword = keyword,
+                                    onKeywordChange = { keyword = it },
+                                    tab = selectedTab,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    } else {
+                        GlassTopBar(
+                            title = "媒体库",
+                            centerTitle = true,
+                            leading = {
+                                GlassCircle(
+                                    size = 38.dp,
+                                    onClick = onBack,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "返回",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            },
+                            trailing = {
+                                GlassPill(
+                                    tint = if (isScanning) colors.danger else null,
+                                    chromaticAberration = true,
+                                    onClick = {
+                                        if (isScanning) {
+                                            cancelDirectoryScan()
+                                        } else {
+                                            startDirectoryScan()
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isScanning) Icons.Rounded.Stop else Icons.Rounded.FolderCopy,
+                                        contentDescription = null,
+                                        tint = if (isScanning) colors.danger else colors.accent,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = if (isScanning) "停止扫描" else "目录扫描",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (isScanning) colors.danger else colors.accent,
+                                    )
+                                }
+                            },
+                        )
+
                         IosSegmentedControl(
                             items = tabLabels,
                             selectedIndex = selectedTab.ordinal,
                             onSelect = onSelectTab,
-                            modifier = Modifier.widthIn(max = 380.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
                         )
                         MediaLibraryGlassSearchBar(
                             keyword = keyword,
                             onKeywordChange = { keyword = it },
                             tab = selectedTab,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 4.dp),
                         )
                     }
-                } else {
-                    IosSegmentedControl(
-                        items = tabLabels,
-                        selectedIndex = selectedTab.ordinal,
-                        onSelect = onSelectTab,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                    )
-                    MediaLibraryGlassSearchBar(
-                        keyword = keyword,
-                        onKeywordChange = { keyword = it },
-                        tab = selectedTab,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 4.dp),
-                    )
-                }
 
-                // Live directory scan progress floating glass card
-                androidx.compose.animation.AnimatedVisibility(visible = isScanning) {
-                    GlassCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp),
-                        cornerRadius = 16.dp,
-                        tint = colors.accent,
-                        useBackdrop = true,
-                        elevated = true,
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                    // Live directory scan progress floating glass card
+                    androidx.compose.animation.AnimatedVisibility(visible = isScanning) {
+                        GlassCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp),
+                            cornerRadius = 16.dp,
+                            tint = colors.accent,
+                            useBackdrop = true,
+                            elevated = true,
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                            Column(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text(
-                                    text = "正在扫描媒体目录（已扫描 $scannedDirsCount 个目录，发现 ${scannedEntries.size} 项）",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                                    color = colors.label,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Text(
-                                    text = "取消",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = colors.danger,
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "正在扫描媒体目录（已扫描 $scannedDirsCount 个目录，发现 ${scannedEntries.size} 项）",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = colors.label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = "取消",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.danger,
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable { cancelDirectoryScan() }
+                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                                if (scanCurrentPath.isNotEmpty()) {
+                                    Text(
+                                        text = scanCurrentPath,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.secondaryLabel,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                LinearProgressIndicator(
                                     modifier = Modifier
-                                        .clip(CircleShape)
-                                        .clickable { cancelDirectoryScan() }
-                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                        .fillMaxWidth()
+                                        .height(3.5.dp)
+                                        .clip(CircleShape),
+                                    color = colors.accent,
+                                    trackColor = colors.separator,
                                 )
                             }
-                            if (scanCurrentPath.isNotEmpty()) {
-                                Text(
-                                    text = scanCurrentPath,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.secondaryLabel,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            LinearProgressIndicator(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(3.5.dp)
-                                    .clip(CircleShape),
-                                color = colors.accent,
-                                trackColor = colors.separator,
-                            )
                         }
                     }
                 }
+
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = navBarBottom + 12.dp),
+                )
+            },
+        )
+
+        if (!canDockInspector) {
+            selectedItem?.let { item ->
+                MediaItemDetailSheet(
+                    container = container,
+                    server = server,
+                    item = item,
+                    status = mediaStatus,
+                    isLaunchingPlayback = isLaunchingPlayback,
+                    onDismiss = { selectedItem = null },
+                    onPlay = { epIdx, epLabel -> playMediaItem(item, epIdx, epLabel) },
+                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                )
             }
-
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = navBarBottom + 12.dp),
-            )
-        },
-    )
-
-    if (!layoutInfo.useTwoPaneDetailLayout) {
-        selectedItem?.let { item ->
-            MediaItemDetailSheet(
-                container = container,
-                server = server,
-                item = item,
-                status = mediaStatus,
-                isLaunchingPlayback = isLaunchingPlayback,
-                onDismiss = { selectedItem = null },
-                onPlay = { epIdx, epLabel -> playMediaItem(item, epIdx, epLabel) },
-                onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-            )
         }
     }
 }

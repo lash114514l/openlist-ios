@@ -34,6 +34,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowBackIosNew
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -82,7 +83,10 @@ import com.openlist.android.ui.theme.GlassPill
 import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalPadSidebarState
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.PadFloatingToolbar
+import com.openlist.android.ui.theme.PadSidebarToggleButton
 import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -184,7 +188,12 @@ fun LogViewerScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(top = topChromeDp + 12.dp, bottom = bottomClearance)
+                            .padding(
+                                start = if (layoutInfo.isTabletOrWide) listHorizontalPad else 0.dp,
+                                end = if (layoutInfo.isTabletOrWide) listHorizontalPad else 0.dp,
+                                top = topChromeDp + 12.dp,
+                                bottom = bottomClearance,
+                            )
                             .windowInsetsPadding(WindowInsets.navigationBars),
                     ) {
                         EmptyStateGlassCard(
@@ -244,47 +253,94 @@ fun LogViewerScreen(
                     .onSizeChanged { size -> topChromeHeightPx = size.height },
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                GlassTopBar(
-                    title = "运行日志（${filteredEntries.size}）",
-                    subtitle = if (filteredEntries.size != entries.size) {
-                        "已筛选 ${filteredEntries.size} / ${entries.size} 条"
-                    } else {
-                        "共 ${entries.size} 条脱敏诊断日志"
-                    },
-                    leading = {
-                        GlassCircle(
-                            size = 36.dp,
-                            clear = true,
-                            onClick = onBack,
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "返回",
-                                tint = colors.accent,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    },
-                    trailing = {
-                        GlassCircle(
-                            size = 34.dp,
-                            tint = if (entries.isNotEmpty()) colors.danger else null,
-                            clear = true,
-                            onClick = if (entries.isNotEmpty()) {
-                                { showClearConfirm = true }
-                            } else {
-                                null
-                            },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Delete,
-                                contentDescription = "清空日志",
-                                tint = if (entries.isNotEmpty()) colors.danger else colors.tertiaryLabel,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    },
-                )
+                val logSubtitle = if (filteredEntries.size != entries.size) {
+                    "已筛选 ${filteredEntries.size} / ${entries.size} 条"
+                } else {
+                    "共 ${entries.size} 条脱敏诊断日志"
+                }
+
+                if (layoutInfo.isTabletOrWide) {
+                    val sidebarState = LocalPadSidebarState.current
+                    PadFloatingToolbar(
+                        title = "运行日志（${filteredEntries.size}）",
+                        subtitle = logSubtitle,
+                        horizontalPadding = layoutInfo.contentHorizontalPadding,
+                        leading = {
+                            if (sidebarState.hasPersistentSidebar && !sidebarState.isSidebarExpanded) {
+                                PadSidebarToggleButton()
+                            }
+                            GlassCircle(
+                                size = 36.dp,
+                                clear = true,
+                                onClick = onBack,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ArrowBackIosNew,
+                                    contentDescription = "返回",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        },
+                        trailing = {
+                            GlassCircle(
+                                size = 36.dp,
+                                tint = if (entries.isNotEmpty()) colors.danger else null,
+                                clear = true,
+                                onClick = if (entries.isNotEmpty()) {
+                                    { showClearConfirm = true }
+                                } else {
+                                    null
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = "清空日志",
+                                    tint = if (entries.isNotEmpty()) colors.danger else colors.tertiaryLabel,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        },
+                    )
+                } else {
+                    GlassTopBar(
+                        title = "运行日志（${filteredEntries.size}）",
+                        subtitle = logSubtitle,
+                        leading = {
+                            GlassCircle(
+                                size = 36.dp,
+                                clear = true,
+                                onClick = onBack,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = "返回",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        },
+                        trailing = {
+                            GlassCircle(
+                                size = 34.dp,
+                                tint = if (entries.isNotEmpty()) colors.danger else null,
+                                clear = true,
+                                onClick = if (entries.isNotEmpty()) {
+                                    { showClearConfirm = true }
+                                } else {
+                                    null
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = "清空日志",
+                                    tint = if (entries.isNotEmpty()) colors.danger else colors.tertiaryLabel,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        },
+                    )
+                }
 
                 ReadableContentContainer(maxWidth = readableMaxWidth) {
                     Column(

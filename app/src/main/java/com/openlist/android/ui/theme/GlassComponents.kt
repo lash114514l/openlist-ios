@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.ViewSidebar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -958,6 +959,7 @@ fun GlassTopBar(
     centerTitle: Boolean = true,
     backdrop: Backdrop? = null,
     blurRadius: Dp = 18.dp,
+    showBottomDivider: Boolean = true,
 ) {
     val colors = LocalOpenListColors.current
     val sheenBrush = rememberGlassSheenBrush(colors)
@@ -1045,19 +1047,165 @@ fun GlassTopBar(
             }
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(0.6.dp)
-                .background(
-                    Brush.horizontalGradient(
-                        colors = listOf(
-                            colors.separator.copy(alpha = 0.25f),
-                            colors.glassBorder.copy(alpha = if (colors.isDark) 0.34f else 0.72f),
-                            colors.separator.copy(alpha = 0.25f),
+        if (showBottomDivider) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.6.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                colors.separator.copy(alpha = 0.25f),
+                                colors.glassBorder.copy(alpha = if (colors.isDark) 0.34f else 0.72f),
+                                colors.separator.copy(alpha = 0.25f),
+                            ),
                         ),
                     ),
-                ),
+            )
+        }
+    }
+}
+
+/**
+ * Apple iPadOS 26 frameless floating detail toolbar.
+ *
+ * Renders with NO opaque boxed header and NO horizontal full-width divider seam next to the
+ * floating sidebar—only a feathered top ambient scrim behind status-bar-padded typography and
+ * floating Liquid Glass controls aligned strictly to [WindowLayoutInfo.contentHorizontalPadding].
+ */
+@Composable
+fun PadFloatingToolbar(
+    title: String,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    horizontalPadding: Dp = LocalWindowLayoutInfo.current.contentHorizontalPadding,
+    leading: (@Composable RowScope.() -> Unit)? = null,
+    titleContent: (@Composable RowScope.() -> Unit)? = null,
+    centerContent: (@Composable RowScope.() -> Unit)? = null,
+    trailing: (@Composable RowScope.() -> Unit)? = null,
+) {
+    val colors = LocalOpenListColors.current
+    val sidebarState = LocalPadSidebarState.current
+    val topScrim = remember(colors.groupedBackground, colors.isDark) {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.00f to colors.groupedBackground.copy(alpha = if (colors.isDark) 0.72f else 0.62f),
+                0.65f to colors.groupedBackground.copy(alpha = 0.32f),
+                1.00f to Color.Transparent,
+            ),
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(topScrim),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = horizontalPadding, top = 12.dp, bottom = 10.dp)
+                .heightIn(min = 44.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (leading != null) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    content = leading,
+                )
+            } else if (sidebarState.hasPersistentSidebar && !sidebarState.isSidebarExpanded) {
+                PadSidebarToggleButton()
+            }
+
+            if (titleContent != null) {
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        content = titleContent,
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.3).sp,
+                        ),
+                        color = colors.label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!subtitle.isNullOrBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            color = colors.secondaryLabel,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            if (centerContent != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    content = centerContent,
+                )
+            }
+
+            if (trailing != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    content = trailing,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Circular Liquid Glass sidebar toggle button bound to [LocalPadSidebarState].
+ * Renders only on layouts with a persistent sidebar (`EXPANDED` tablets).
+ */
+@Composable
+fun PadSidebarToggleButton(
+    modifier: Modifier = Modifier,
+    size: Dp = 36.dp,
+) {
+    val sidebarState = LocalPadSidebarState.current
+    if (!sidebarState.hasPersistentSidebar) return
+    val colors = LocalOpenListColors.current
+
+    GlassCircle(
+        modifier = modifier,
+        size = size,
+        clear = false,
+        chromaticAberration = false,
+        onClick = sidebarState.onToggleSidebar,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.ViewSidebar,
+            contentDescription = if (sidebarState.isSidebarExpanded) "收起侧边栏" else "展开侧边栏",
+            tint = if (sidebarState.isSidebarExpanded) colors.secondaryLabel else colors.accent,
+            modifier = Modifier.size((size * 0.50f).coerceIn(16.dp, 22.dp)),
         )
     }
 }
