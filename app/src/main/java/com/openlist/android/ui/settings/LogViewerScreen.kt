@@ -60,6 +60,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -68,6 +69,8 @@ import com.openlist.android.core.util.LogEntry
 import com.openlist.android.core.util.LogLevel
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -78,6 +81,7 @@ fun LogViewerScreen(
     onBack: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -188,81 +192,92 @@ fun LogViewerScreen(
             }
             HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
 
+            val readableMaxWidth = if (layoutInfo.isTabletOrWide) 1040.dp else Dp.Unspecified
+            val filterHorizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 14.dp
+            val listHorizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 12.dp
+
             // Search bar & Level filter chips
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(colors.cardBackground.copy(alpha = 0.88f))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .background(colors.cardBackground.copy(alpha = 0.88f)),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.elevatedSurface)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = null,
-                        tint = colors.secondaryLabel,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (searchQuery.isEmpty()) {
-                            Text(
-                                text = "按模块或关键词过滤日志…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.tertiaryLabel,
-                            )
-                        }
-                        BasicTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.label),
-                            cursorBrush = SolidColor(colors.accent),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    if (searchQuery.isNotEmpty()) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "清除搜索",
-                            tint = colors.secondaryLabel,
+                ReadableContentContainer(maxWidth = readableMaxWidth) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = filterHorizontalPad, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
                             modifier = Modifier
-                                .size(16.dp)
-                                .clickable { searchQuery = "" },
-                        )
-                    }
-                }
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.elevatedSurface)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = colors.secondaryLabel,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(modifier = Modifier.weight(1f)) {
+                                if (searchQuery.isEmpty()) {
+                                    Text(
+                                        text = "按模块或关键词过滤日志…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.tertiaryLabel,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.label),
+                                    cursorBrush = SolidColor(colors.accent),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            if (searchQuery.isNotEmpty()) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "清除搜索",
+                                    tint = colors.secondaryLabel,
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable { searchQuery = "" },
+                                )
+                            }
+                        }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LogFilterChip(
-                        label = "ALL (${entries.size})",
-                        selected = selectedLevel == null,
-                        tint = colors.accent,
-                        onClick = { selectedLevel = null },
-                    )
-                    LogLevel.entries.forEach { level ->
-                        val count = entries.count { it.level == level }
-                        LogFilterChip(
-                            label = "${level.name} ($count)",
-                            selected = selectedLevel == level,
-                            tint = logLevelColor(level, colors),
-                            onClick = {
-                                selectedLevel = if (selectedLevel == level) null else level
-                            },
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            LogFilterChip(
+                                label = "ALL (${entries.size})",
+                                selected = selectedLevel == null,
+                                tint = colors.accent,
+                                onClick = { selectedLevel = null },
+                            )
+                            LogLevel.entries.forEach { level ->
+                                val count = entries.count { it.level == level }
+                                LogFilterChip(
+                                    label = "${level.name} ($count)",
+                                    selected = selectedLevel == level,
+                                    tint = logLevelColor(level, colors),
+                                    onClick = {
+                                        selectedLevel = if (selectedLevel == level) null else level
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -284,17 +299,21 @@ fun LogViewerScreen(
                     )
                 }
             } else {
-                SelectionContainer {
-                    LazyColumn(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .windowInsetsPadding(WindowInsets.navigationBars),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items(filteredEntries, key = { it.id }) { entry ->
-                            LogEntryCard(entry = entry)
+                ReadableContentContainer(
+                    maxWidth = readableMaxWidth,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .windowInsetsPadding(WindowInsets.navigationBars),
+                            contentPadding = PaddingValues(horizontal = listHorizontalPad, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(filteredEntries, key = { it.id }) { entry ->
+                                LogEntryCard(entry = entry)
+                            }
                         }
                     }
                 }

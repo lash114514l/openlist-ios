@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -14,12 +15,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -84,16 +87,18 @@ import com.openlist.android.core.model.ServerConfig
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.PathUtils
 import com.openlist.android.service.AppContainer
+import com.openlist.android.ui.theme.AdaptiveLayoutMath
 import com.openlist.android.ui.theme.AmbientGlassBackground
-import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSegmentedControl
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private const val MEDIA_PAGE_SIZE = 40
 
@@ -107,6 +112,7 @@ fun MediaLibraryScreen(
     onOpenImages: (images: List<Pair<String, OpenListObject>>, index: Int, directUrls: Map<String, String>) -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -257,163 +263,222 @@ fun MediaLibraryScreen(
                     .fillMaxSize()
                     .padding(top = innerPadding.calculateTopPadding()),
             ) {
-                IosSegmentedControl(
-                    items = listOf("视频", "图片"),
-                    selectedIndex = selectedTab,
-                    onSelect = { selectedTab = it },
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                )
+                if (layoutInfo.isTabletOrWide) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        IosSegmentedControl(
+                            items = listOf("视频", "图片"),
+                            selectedIndex = selectedTab,
+                            onSelect = {
+                                selectedTab = it
+                                selectedItem = null
+                            },
+                            modifier = Modifier.widthIn(max = 260.dp),
+                        )
+                        MediaLibrarySearchBar(
+                            keyword = keyword,
+                            onKeywordChange = { keyword = it },
+                            selectedTab = selectedTab,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                } else {
+                    IosSegmentedControl(
+                        items = listOf("视频", "图片"),
+                        selectedIndex = selectedTab,
+                        onSelect = {
+                            selectedTab = it
+                            selectedItem = null
+                        },
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
 
-                // Search bar
+                    MediaLibrarySearchBar(
+                        keyword = keyword,
+                        onKeywordChange = { keyword = it },
+                        selectedTab = selectedTab,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                    )
+                }
+
+                val showDockedInspector = layoutInfo.useTwoPaneDetailLayout && selectedItem != null
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.cardBackground)
-                        .border(0.5.dp, colors.separator, RoundedCornerShape(14.dp))
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .weight(1f),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = null,
-                        tint = colors.secondaryLabel,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    BasicTextField(
-                        value = keyword,
-                        onValueChange = { keyword = it },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.label),
-                        cursorBrush = SolidColor(colors.accent),
-                        modifier = Modifier.weight(1f),
-                        decorationBox = { inner ->
-                            if (keyword.isEmpty()) {
-                                Text(
-                                    text = if (selectedTab == 0) "搜索影片或剧集..." else "搜索媒体库图片...",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.tertiaryLabel,
-                                )
-                            }
-                            inner()
-                        },
-                    )
-                    if (keyword.isNotEmpty()) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "清除",
-                            tint = colors.secondaryLabel,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clickable { keyword = "" },
-                        )
-                    }
-                }
-
-                when {
-                    isLoading && items.isEmpty() -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .weight(1f),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            CircularProgressIndicator(color = colors.accent)
-                        }
-                    }
-                    errorMessage != null && items.isEmpty() -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .weight(1f)
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = errorMessage.orEmpty(),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colors.secondaryLabel,
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                TextButton(onClick = { reloadNonce++ }) {
-                                    Text("重试", color = colors.accent)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    ) {
+                        when {
+                            isLoading && items.isEmpty() -> {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    CircularProgressIndicator(color = colors.accent)
                                 }
                             }
-                        }
-                    }
-                    items.isEmpty() -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .weight(1f),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "媒体库暂无内容",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = colors.secondaryLabel,
-                            )
-                        }
-                    }
-                    else -> {
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(3),
-                            contentPadding = PaddingValues(
-                                start = 14.dp,
-                                end = 14.dp,
-                                top = 8.dp,
-                                bottom = 32.dp,
-                            ),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .weight(1f),
-                        ) {
-                            itemsIndexed(
-                                items = items,
-                                key = { _, item -> "${item.mediaType}_${item.id}" },
-                            ) { index, item ->
-                                if (index >= items.lastIndex - 6 && hasMore && !isLoadingMore) {
-                                    LaunchedEffect(items.size) { loadNextPage() }
+                            errorMessage != null && items.isEmpty() -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(24.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text(
+                                            text = errorMessage.orEmpty(),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = colors.secondaryLabel,
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        TextButton(onClick = { reloadNonce++ }) {
+                                            Text("重试", color = colors.accent)
+                                        }
+                                    }
                                 }
-
-                                MediaPosterCard(
-                                    container = container,
-                                    server = server,
-                                    item = item,
-                                    status = mediaStatus,
-                                    onClick = { selectedItem = item },
-                                )
                             }
+                            items.isEmpty() -> {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "媒体库暂无内容",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.secondaryLabel,
+                                    )
+                                }
+                            }
+                            else -> {
+                                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                                    val paneWidthDp = maxWidth.value.roundToInt()
+                                    val cols = AdaptiveLayoutMath.mediaLibraryColumns(paneWidthDp)
 
-                            if (hasMore || isLoadingMore) {
-                                item(span = { GridItemSpan(3) }, key = "media_footer") {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 12.dp),
-                                        contentAlignment = Alignment.Center,
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Fixed(cols),
+                                        contentPadding = PaddingValues(
+                                            start = layoutInfo.contentHorizontalPadding,
+                                            end = layoutInfo.contentHorizontalPadding,
+                                            top = 8.dp,
+                                            bottom = 32.dp,
+                                        ),
+                                        horizontalArrangement = Arrangement.spacedBy(if (layoutInfo.isTabletOrWide) 14.dp else 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                        modifier = Modifier.fillMaxSize(),
                                     ) {
-                                        if (isLoadingMore) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(22.dp),
-                                                strokeWidth = 2.dp,
-                                                color = colors.accent,
+                                        itemsIndexed(
+                                            items = items,
+                                            key = { _, item -> "${item.mediaType}_${item.id}" },
+                                        ) { index, item ->
+                                            if (index >= items.lastIndex - 6 && hasMore && !isLoadingMore) {
+                                                LaunchedEffect(items.size) { loadNextPage() }
+                                            }
+
+                                            MediaPosterCard(
+                                                container = container,
+                                                server = server,
+                                                item = item,
+                                                status = mediaStatus,
+                                                isSelected = layoutInfo.useTwoPaneDetailLayout && selectedItem?.id == item.id,
+                                                onClick = { selectedItem = item },
                                             )
-                                        } else {
-                                            TextButton(onClick = { loadNextPage() }) {
-                                                Text(
-                                                    text = "加载更多（${items.size}/$totalCount）",
-                                                    color = colors.accent,
-                                                )
+                                        }
+
+                                        if (hasMore || isLoadingMore) {
+                                            item(span = { GridItemSpan(maxLineSpan) }, key = "media_footer") {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(vertical = 12.dp),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    if (isLoadingMore) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(22.dp),
+                                                            strokeWidth = 2.dp,
+                                                            color = colors.accent,
+                                                        )
+                                                    } else {
+                                                        TextButton(onClick = { loadNextPage() }) {
+                                                            Text(
+                                                                text = "加载更多（${items.size}/$totalCount）",
+                                                                color = colors.accent,
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    if (showDockedInspector) {
+                        val activeItem = selectedItem!!
+                        Row(
+                            modifier = Modifier
+                                .width(360.dp)
+                                .fillMaxHeight()
+                                .background(colors.cardBackground.copy(alpha = 0.88f))
+                                .background(colors.glassSurface),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .width(0.5.dp)
+                                    .background(colors.separator),
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 18.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "媒体详情",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.label,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(onClick = { selectedItem = null }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "关闭详情",
+                                            tint = colors.secondaryLabel,
+                                        )
+                                    }
+                                }
+                                IosHairlineDivider(startIndent = 0.dp)
+                                MediaItemDetailContent(
+                                    container = container,
+                                    server = server,
+                                    item = activeItem,
+                                    status = mediaStatus,
+                                    onPlay = { epIdx, epLabel -> playMediaItem(activeItem, epIdx, epLabel) },
+                                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f),
+                                )
                             }
                         }
                     }
@@ -422,16 +487,72 @@ fun MediaLibraryScreen(
         }
     }
 
-    selectedItem?.let { item ->
-        MediaItemDetailSheet(
-            container = container,
-            server = server,
-            item = item,
-            status = mediaStatus,
-            onDismiss = { selectedItem = null },
-            onPlay = { epIdx, epLabel -> playMediaItem(item, epIdx, epLabel) },
-            onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+    if (!layoutInfo.useTwoPaneDetailLayout) {
+        selectedItem?.let { item ->
+            MediaItemDetailSheet(
+                container = container,
+                server = server,
+                item = item,
+                status = mediaStatus,
+                onDismiss = { selectedItem = null },
+                onPlay = { epIdx, epLabel -> playMediaItem(item, epIdx, epLabel) },
+                onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MediaLibrarySearchBar(
+    keyword: String,
+    onKeywordChange: (String) -> Unit,
+    selectedTab: Int,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalOpenListColors.current
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.cardBackground)
+            .border(0.5.dp, colors.separator, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = null,
+            tint = colors.secondaryLabel,
+            modifier = Modifier.size(18.dp),
         )
+        Spacer(modifier = Modifier.width(8.dp))
+        BasicTextField(
+            value = keyword,
+            onValueChange = onKeywordChange,
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.label),
+            cursorBrush = SolidColor(colors.accent),
+            modifier = Modifier.weight(1f),
+            decorationBox = { inner ->
+                if (keyword.isEmpty()) {
+                    Text(
+                        text = if (selectedTab == 0) "搜索影片或剧集..." else "搜索媒体库图片...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.tertiaryLabel,
+                    )
+                }
+                inner()
+            },
+        )
+        if (keyword.isNotEmpty()) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "清除",
+                tint = colors.secondaryLabel,
+                modifier = Modifier
+                    .size(18.dp)
+                    .clickable { onKeywordChange("") },
+            )
+        }
     }
 }
 
@@ -441,6 +562,7 @@ private fun MediaPosterCard(
     server: ServerConfig,
     item: MediaLibraryItem,
     status: MediaLibraryStatus?,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
@@ -456,7 +578,11 @@ private fun MediaPosterCard(
                 .aspectRatio(2f / 3f)
                 .clip(RoundedCornerShape(12.dp))
                 .background(colors.cardBackground)
-                .border(0.5.dp, colors.separator, RoundedCornerShape(12.dp)),
+                .border(
+                    width = if (isSelected) 2.dp else 0.5.dp,
+                    color = if (isSelected) colors.accent else colors.separator,
+                    shape = RoundedCornerShape(12.dp),
+                ),
         ) {
             AuthenticatedPosterImage(
                 container = container,
@@ -582,7 +708,7 @@ private fun AuthenticatedPosterImage(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MediaItemDetailSheet(
     container: AppContainer,
@@ -594,15 +720,49 @@ private fun MediaItemDetailSheet(
     onShowMessage: (String) -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = colors.cardBackground,
+    ) {
+        MediaItemDetailContent(
+            container = container,
+            server = server,
+            item = item,
+            status = status,
+            onPlay = onPlay,
+            onShowMessage = onShowMessage,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MediaItemDetailContent(
+    container: AppContainer,
+    server: ServerConfig,
+    item: MediaLibraryItem,
+    status: MediaLibraryStatus?,
+    onPlay: (episodeIndex: Int, episodeLabel: String?) -> Unit,
+    onShowMessage: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalOpenListColors.current
     val scope = rememberCoroutineScope()
     val episodes = remember(item) { item.parsedEpisodes() }
+    val scrollState = rememberScrollState()
 
     var selectedEpisode by remember(item.id) {
         mutableStateOf<MediaEpisodeInfo?>(episodes.firstOrNull())
     }
     val currentEpIndex = selectedEpisode?.index ?: 0
     var isServerFavorite by remember(item.id, currentEpIndex) { mutableStateOf(false) }
-    var togglingFavorite by remember { mutableStateOf(false) }
+    var togglingFavorite by remember(item.id) { mutableStateOf(false) }
+
+    LaunchedEffect(item.id) {
+        scrollState.scrollTo(0)
+    }
 
     LaunchedEffect(server.id, item.id, currentEpIndex) {
         runCatching {
@@ -612,239 +772,233 @@ private fun MediaItemDetailSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = colors.cardBackground,
+    Column(
+        modifier = modifier
+            .verticalScroll(scrollState)
+            .padding(horizontal = 20.dp, vertical = 14.dp)
+            .padding(bottom = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            AuthenticatedPosterImage(
+                container = container,
+                server = server,
+                item = item,
+                status = status,
+                modifier = Modifier
+                    .width(104.dp)
+                    .aspectRatio(2f / 3f)
+                    .clip(RoundedCornerShape(12.dp)),
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                AuthenticatedPosterImage(
-                    container = container,
-                    server = server,
-                    item = item,
-                    status = status,
-                    modifier = Modifier
-                        .width(104.dp)
-                        .aspectRatio(2f / 3f)
-                        .clip(RoundedCornerShape(12.dp)),
+                Text(
+                    text = item.displayTitle,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = colors.label,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
                 )
 
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = item.displayTitle,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = colors.label,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (item.rating > 0.0) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Star,
-                                    contentDescription = null,
-                                    tint = Color(0xFFFFD60A),
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text(
-                                    text = String.format(Locale.US, "%.1f", item.rating),
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                    color = colors.label,
-                                )
-                            }
-                        }
-                        if (item.displayYear.isNotEmpty()) {
-                            Text(
-                                text = item.displayYear,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.secondaryLabel,
-                            )
-                        }
-                        if (item.fileSize > 0L) {
-                            Text(
-                                text = Formatters.formatBytes(item.fileSize),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.secondaryLabel,
-                            )
-                        }
-                    }
-
-                    if (item.genre.isNotBlank()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            item.genre.split(",", "、", "/", " ")
-                                .map { it.trim() }
-                                .filter { it.isNotEmpty() }
-                                .take(6)
-                                .forEach { tag ->
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = colors.accent.copy(alpha = 0.12f),
-                                    ) {
-                                        Text(
-                                            text = tag,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = colors.accent,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                        )
-                                    }
-                                }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Button(
-                            onClick = {
-                                val ep = selectedEpisode
-                                val epLabel = ep?.let {
-                                    it.title.ifBlank { it.fileName.ifBlank { "${item.displayTitle} E${it.index + 1}" } }
-                                }
-                                onPlay(currentEpIndex, epLabel)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    if (item.rating > 0.0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
+                                imageVector = Icons.Rounded.Star,
                                 contentDescription = null,
-                                modifier = Modifier.size(18.dp),
+                                tint = Color(0xFFFFD60A),
+                                modifier = Modifier.size(15.dp),
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = if (item.mediaType.equals("image", ignoreCase = true)) "查看图片" else "立即播放",
-                                fontWeight = FontWeight.SemiBold,
+                                text = String.format(Locale.US, "%.1f", item.rating),
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = colors.label,
                             )
                         }
+                    }
+                    if (item.displayYear.isNotEmpty()) {
+                        Text(
+                            text = item.displayYear,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.secondaryLabel,
+                        )
+                    }
+                    if (item.fileSize > 0L) {
+                        Text(
+                            text = Formatters.formatBytes(item.fileSize),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.secondaryLabel,
+                        )
+                    }
+                }
 
-                        Surface(
-                            shape = CircleShape,
-                            color = colors.elevatedSurface,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable(enabled = !togglingFavorite) {
-                                    val targetFav = !isServerFavorite
-                                    togglingFavorite = true
-                                    scope.launch {
-                                        runCatching {
-                                            container.appState.api(server).setMediaFavorite(
-                                                itemId = item.id,
-                                                episodeIndex = currentEpIndex,
-                                                favorite = targetFav,
-                                            )
-                                        }.onSuccess {
-                                            isServerFavorite = targetFav
-                                            onShowMessage(if (targetFav) "已添加到服务端收藏" else "已取消服务端收藏")
-                                        }.onFailure { err ->
-                                            onShowMessage("收藏操作失败：${err.message ?: "未知错误"}")
-                                        }
-                                        togglingFavorite = false
-                                    }
-                                },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (isServerFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                    contentDescription = "收藏",
-                                    tint = if (isServerFavorite) colors.warning else colors.secondaryLabel,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = if (isServerFavorite) "已收藏" else "收藏",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.label,
-                                )
+                if (item.genre.isNotBlank()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        item.genre.split(",", "、", "/", " ")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .take(6)
+                            .forEach { tag ->
+                                Surface(
+                                    shape = CircleShape,
+                                    color = colors.accent.copy(alpha = 0.12f),
+                                ) {
+                                    Text(
+                                        text = tag,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.accent,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
                             }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            val ep = selectedEpisode
+                            val epLabel = ep?.let {
+                                it.title.ifBlank { it.fileName.ifBlank { "${item.displayTitle} E${it.index + 1}" } }
+                            }
+                            onPlay(currentEpIndex, epLabel)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (item.mediaType.equals("image", ignoreCase = true)) "查看图片" else "立即播放",
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    Surface(
+                        shape = CircleShape,
+                        color = colors.elevatedSurface,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(enabled = !togglingFavorite) {
+                                val targetFav = !isServerFavorite
+                                togglingFavorite = true
+                                scope.launch {
+                                    runCatching {
+                                        container.appState.api(server).setMediaFavorite(
+                                            itemId = item.id,
+                                            episodeIndex = currentEpIndex,
+                                            favorite = targetFav,
+                                        )
+                                    }.onSuccess {
+                                        isServerFavorite = targetFav
+                                        onShowMessage(if (targetFav) "已添加到服务端收藏" else "已取消服务端收藏")
+                                    }.onFailure { err ->
+                                        onShowMessage("收藏操作失败：${err.message ?: "未知错误"}")
+                                    }
+                                    togglingFavorite = false
+                                }
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isServerFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = "收藏",
+                                tint = if (isServerFavorite) colors.warning else colors.secondaryLabel,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = if (isServerFavorite) "已收藏" else "收藏",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.label,
+                            )
                         }
                     }
                 }
             }
+        }
 
-            val plotText = item.plot.ifBlank { item.description }.trim()
-            if (plotText.isNotEmpty()) {
-                IosHairlineDivider(startIndent = 0.dp)
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "简介",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.label,
-                    )
-                    Text(
-                        text = plotText,
-                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
-                        color = colors.secondaryLabel,
-                    )
-                }
+        val plotText = item.plot.ifBlank { item.description }.trim()
+        if (plotText.isNotEmpty()) {
+            IosHairlineDivider(startIndent = 0.dp)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "简介",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.label,
+                )
+                Text(
+                    text = plotText,
+                    style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                    color = colors.secondaryLabel,
+                )
             }
+        }
 
-            if (episodes.isNotEmpty()) {
-                IosHairlineDivider(startIndent = 0.dp)
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "选集 (${episodes.size})",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.label,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        episodes.forEach { ep ->
-                            val isSelected = selectedEpisode?.id == ep.id
-                            val label = ep.title.ifBlank {
-                                if (ep.season != null) "S${ep.season}E${ep.index + 1}" else "第 ${ep.index + 1} 集"
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (isSelected) colors.accent else colors.elevatedSurface,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        selectedEpisode = ep
-                                        val epLabel = ep.title.ifBlank { ep.fileName.ifBlank { label } }
-                                        onPlay(ep.index, epLabel)
-                                    },
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                    ),
-                                    color = if (isSelected) Color.White else colors.label,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                )
-                            }
+        if (episodes.isNotEmpty()) {
+            IosHairlineDivider(startIndent = 0.dp)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "选集 (${episodes.size})",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.label,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    episodes.forEach { ep ->
+                        val isSelected = selectedEpisode?.id == ep.id
+                        val label = ep.title.ifBlank {
+                            if (ep.season != null) "S${ep.season}E${ep.index + 1}" else "第 ${ep.index + 1} 集"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) colors.accent else colors.elevatedSurface,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    selectedEpisode = ep
+                                    val epLabel = ep.title.ifBlank { ep.fileName.ifBlank { label } }
+                                    onPlay(ep.index, epLabel)
+                                },
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                color = if (isSelected) Color.White else colors.label,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
                         }
                     }
                 }

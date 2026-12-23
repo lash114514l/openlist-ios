@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -89,6 +91,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openlist.android.BuildConfig
@@ -101,6 +104,8 @@ import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSettingsRow
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -114,6 +119,18 @@ private enum class SettingsPickerDialog {
     TEXT_FONT_SIZE,
 }
 
+private enum class SettingsCategory(
+    val title: String,
+    val icon: ImageVector,
+) {
+    SERVERS("服务器管理", Icons.Rounded.Storage),
+    PLAYBACK("播放与画廊", Icons.Rounded.PlayArrow),
+    PREVIEW("视频封面与预览", Icons.Rounded.Image),
+    PRIVACY("隐私、加密与离线", Icons.Rounded.Shield),
+    CRYPT("Rclone Crypt 加密直链", Icons.Rounded.EnhancedEncryption),
+    DIAGNOSTICS("诊断、日志与关于", Icons.Rounded.Info),
+}
+
 @Composable
 fun SettingsScreen(
     container: AppContainer,
@@ -122,6 +139,7 @@ fun SettingsScreen(
     onOpenLogViewer: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -147,6 +165,7 @@ fun SettingsScreen(
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
     var showClearFavoritesConfirm by remember { mutableStateOf(false) }
     var infoAlertMessage by remember { mutableStateOf<String?>(null) }
+    var selectedCategory by remember { mutableStateOf(SettingsCategory.SERVERS) }
 
     suspend fun refreshStorageSizes() {
         thumbCacheBytes = container.diskImageCache.diskUsageBytes()
@@ -182,458 +201,661 @@ fun SettingsScreen(
 
     val enabledCryptCount = remember(cryptProfiles) { cryptProfiles.count { it.isEnabled } }
 
+    val serversSection: @Composable () -> Unit = {
+        IosGroupedSection(title = "服务器管理") {
+            servers.forEach { server ->
+                val isActive = server.id == activeServer?.id
+                val hasProbeResult = serverLatencies.containsKey(server.id)
+                val latencyMs = serverLatencies[server.id]
+
+                ServerRowItem(
+                    server = server,
+                    isActive = isActive,
+                    hasProbeResult = hasProbeResult,
+                    latencyMs = latencyMs,
+                    onSelect = {
+                        scope.launch { container.appState.selectServer(server.id) }
+                    },
+                    onEdit = { onOpenServerSetup(server) },
+                    onDelete = { pendingDeleteServer = server },
+                )
+                IosHairlineDivider(startIndent = 52.dp)
+            }
+
+            IosSettingsRow(
+                icon = Icons.Rounded.Add,
+                iconTint = colors.accent,
+                title = "添加服务器",
+                onClick = { onOpenServerSetup(null) },
+            )
+
+            if (servers.isNotEmpty()) {
+                IosHairlineDivider()
+                IosSettingsRow(
+                    icon = Icons.Rounded.Speed,
+                    iconTint = colors.teal,
+                    title = "检测服务器连通性与延迟",
+                    trailing = if (isProbingServers) {
+                        {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = colors.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    showChevron = !isProbingServers,
+                    onClick = {
+                        if (!isProbingServers) {
+                            scope.launch { probeAllServers() }
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    val playbackSection: @Composable () -> Unit = {
+        IosGroupedSection(
+            title = "播放与画廊",
+            footer = "内置 ExoPlayer 支持硬解、软解回退及 UCDP 加密盘直连流式播放；若需调用第三方播放器，可在上方指定默认应用。",
+        ) {
+            IosSettingsRow(
+                icon = Icons.Rounded.PlayArrow,
+                iconTint = colors.accent,
+                title = "默认播放器",
+                value = settings.preferredPlayer.displayName,
+                onClick = { activePicker = SettingsPickerDialog.EXTERNAL_PLAYER },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.History,
+                iconTint = colors.teal,
+                title = "自动续播上次进度",
+                checked = settings.autoResumePlayback,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(autoResumePlayback = checked) }
+                },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.SkipNext,
+                iconTint = colors.purple,
+                title = "自动连播下一集",
+                checked = settings.autoPlayNext,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(autoPlayNext = checked) }
+                },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.Movie,
+                iconTint = colors.warning,
+                title = "播放失败时自动尝试 HLS 转码",
+                checked = settings.autoTryTranscode,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(autoTryTranscode = checked) }
+                },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.Subtitles,
+                iconTint = colors.success,
+                title = "自动加载同目录 SRT / VTT 字幕",
+                checked = settings.autoLoadSubtitles,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(autoLoadSubtitles = checked) }
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.TextFields,
+                iconTint = colors.accent,
+                title = "字幕字号",
+                value = subtitleScaleLabel(settings.subtitleFontScale),
+                onClick = { activePicker = SettingsPickerDialog.SUBTITLE_SCALE },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.Slideshow,
+                iconTint = colors.purple,
+                title = "幻灯片切换间隔",
+                value = "${settings.slideshowIntervalSeconds.toInt()} 秒",
+                onClick = { activePicker = SettingsPickerDialog.SLIDESHOW_INTERVAL },
+            )
+        }
+    }
+
+    val previewSection: @Composable () -> Unit = {
+        IosGroupedSection(
+            title = "视频封面与预览",
+            footer = "支持 PDF、TXT/代码/JSON/Markdown（含 GB18030 与 512 KB 大文件分片）、HTML/SVG 沙箱预览及压缩包在线浏览与漫画模式。",
+        ) {
+            SettingsSwitchRow(
+                icon = Icons.Rounded.Image,
+                iconTint = colors.success,
+                title = "同名图片自动作为视频封面",
+                checked = settings.pairSiblingVideoCovers,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(pairSiblingVideoCovers = checked) }
+                },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.VideoLibrary,
+                iconTint = colors.accent,
+                title = "无封面时客户端自动抽帧",
+                checked = settings.autoExtractVideoCover,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(autoExtractVideoCover = checked) }
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.Tune,
+                iconTint = colors.teal,
+                title = "本地抽帧位置",
+                value = "${(settings.videoThumbFraction * 100).toInt()}% 处",
+                showChevron = settings.autoExtractVideoCover,
+                onClick = if (settings.autoExtractVideoCover) {
+                    { activePicker = SettingsPickerDialog.VIDEO_THUMB_FRACTION }
+                } else {
+                    null
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.CleaningServices,
+                iconTint = colors.warning,
+                title = "清除封面磁盘缓存",
+                value = Formatters.formatBytes(thumbCacheBytes),
+                showChevron = false,
+                onClick = if (thumbCacheBytes > 0L) {
+                    {
+                        scope.launch {
+                            container.diskImageCache.clearAll()
+                            thumbCacheBytes = container.diskImageCache.diskUsageBytes()
+                            Toast.makeText(context, "已清除封面缓存", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.Code,
+                iconTint = colors.purple,
+                title = "文本 / 代码默认字号",
+                value = "${settings.textPreviewFontSize.toInt()} sp",
+                onClick = { activePicker = SettingsPickerDialog.TEXT_FONT_SIZE },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.WrapText,
+                iconTint = colors.accent,
+                title = "文本默认自动换行",
+                checked = settings.textPreviewWrapLines,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(textPreviewWrapLines = checked) }
+                },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.Javascript,
+                iconTint = colors.warning,
+                title = "HTML / SVG 预览默认启用 JS",
+                checked = settings.allowWebPreviewJs,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(allowWebPreviewJs = checked) }
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.Description,
+                iconTint = colors.danger,
+                title = "清除文档预览缓存",
+                value = Formatters.formatBytes(previewCacheBytes),
+                showChevron = false,
+                onClick = if (previewCacheBytes > 0L) {
+                    {
+                        scope.launch {
+                            container.previewFileCache.clearAll()
+                            previewCacheBytes = container.previewFileCache.diskUsageBytes()
+                            Toast.makeText(context, "已清除文档预览缓存", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
+        }
+    }
+
+    val privacySection: @Composable () -> Unit = {
+        IosGroupedSection(title = "隐私、加密盘与离线存储") {
+            SettingsSwitchRow(
+                icon = Icons.Rounded.Fingerprint,
+                iconTint = colors.accent,
+                title = "应用锁（生物识别 / 密码）",
+                checked = settings.appLockEnabled,
+                onCheckedChange = { enable ->
+                    if (enable) {
+                        if (canAuthenticateDevice(context)) {
+                            container.appState.updateSettings { it.copy(appLockEnabled = true) }
+                        } else {
+                            infoAlertMessage = "当前设备未启用锁屏密码或生物识别，无法开启应用锁。"
+                        }
+                    } else {
+                        container.appState.updateSettings { it.copy(appLockEnabled = false) }
+                        container.appLockManager.syncInitialEnabled(false)
+                    }
+                },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.Shield,
+                iconTint = colors.success,
+                title = "后台切换防截屏与隐私遮罩",
+                subtitle = "浏览加密盘时启用系统 FLAG_SECURE 保护",
+                checked = settings.protectSwitcherSnapshotInCrypt,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(protectSwitcherSnapshotInCrypt = checked) }
+                    container.appLockManager.onAppResumed(
+                        container.appState.settings.value.copy(protectSwitcherSnapshotInCrypt = checked),
+                    )
+                },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.MusicNote,
+                iconTint = colors.purple,
+                title = "锁屏隐藏加密音频标题",
+                checked = settings.redactEncryptedNowPlaying,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(redactEncryptedNowPlaying = checked) }
+                    container.audioPlayerManager.refreshNowPlayingPrivacy()
+                },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.CellTower,
+                iconTint = colors.teal,
+                title = "允许蜂窝网络离线下载",
+                checked = settings.allowsCellularOfflineDownload,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(allowsCellularOfflineDownload = checked) }
+                },
+            )
+            IosHairlineDivider()
+            SettingsSwitchRow(
+                icon = Icons.Rounded.Notifications,
+                iconTint = colors.warning,
+                title = "后台下载完成时通知",
+                checked = settings.notifyDownloadComplete,
+                onCheckedChange = { checked ->
+                    container.appState.updateSettings { it.copy(notifyDownloadComplete = checked) }
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.EnhancedEncryption,
+                iconTint = colors.brandAccent,
+                title = "Rclone Crypt 加密直链配置",
+                subtitle = "本地 XSalsa20-Poly1305 解密与 UCDP 数据面",
+                trailing = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = if (enabledCryptCount > 0) "$enabledCryptCount 个已启用" else "未配置",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (enabledCryptCount > 0) colors.success else colors.secondaryLabel,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (enabledCryptCount > 0) {
+                                        colors.success.copy(alpha = 0.14f)
+                                    } else {
+                                        colors.elevatedSurface
+                                    },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                },
+                onClick = if (layoutInfo.useTwoPaneDetailLayout) {
+                    { selectedCategory = SettingsCategory.CRYPT }
+                } else {
+                    onOpenCryptSettings
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.Storage,
+                iconTint = colors.danger,
+                title = "清空全部离线文件",
+                value = Formatters.formatBytes(offlineBytes),
+                showChevron = false,
+                onClick = if (offlineBytes > 0L || offlineRecords.isNotEmpty()) {
+                    { showClearOfflineConfirm = true }
+                } else {
+                    null
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.History,
+                iconTint = colors.warning,
+                title = "清空最近观看记录",
+                value = if (history.isNotEmpty()) "${history.size} 条" else "空",
+                showChevron = false,
+                onClick = if (history.isNotEmpty()) {
+                    { showClearHistoryConfirm = true }
+                } else {
+                    null
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.Star,
+                iconTint = colors.warning,
+                title = "清空全部收藏",
+                value = if (favorites.isNotEmpty()) "${favorites.size} 项" else "空",
+                showChevron = false,
+                onClick = if (favorites.isNotEmpty()) {
+                    { showClearFavoritesConfirm = true }
+                } else {
+                    null
+                },
+            )
+        }
+    }
+
+    val aboutSection: @Composable () -> Unit = {
+        IosGroupedSection(title = "诊断与关于") {
+            IosSettingsRow(
+                icon = Icons.Rounded.Info,
+                iconTint = colors.accent,
+                title = "版本",
+                value = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                showChevron = false,
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.Security,
+                iconTint = colors.success,
+                title = "节能与网络策略",
+                subtitle = guardrailPolicy.summaryLabel,
+                trailing = {
+                    IconButton(
+                        onClick = { container.guardrailMonitor.refreshNow() },
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "刷新策略",
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.BugReport,
+                iconTint = colors.teal,
+                title = "运行日志查看器",
+                subtitle = "查看脱敏诊断日志并导出反馈",
+                onClick = onOpenLogViewer,
+            )
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         AmbientGlassBackground()
 
-        Column(modifier = Modifier.fillMaxSize()) {
-            // iOS-style Large Navigation Header
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.cardBackground.copy(alpha = 0.88f))
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-            ) {
-                Text(
-                    text = "设置",
-                    style = MaterialTheme.typography.headlineMedium.copy(
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    color = colors.label,
+        if (layoutInfo.useTwoPaneDetailLayout) {
+            val currentActiveServer = activeServer
+            Row(modifier = Modifier.fillMaxSize()) {
+                // Left Category List (iPadOS Settings sidebar)
+                Column(
+                    modifier = Modifier
+                        .width(276.dp)
+                        .fillMaxHeight()
+                        .background(colors.cardBackground.copy(alpha = 0.72f)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                    ) {
+                        Text(
+                            text = "设置",
+                            style = MaterialTheme.typography.headlineMedium.copy(
+                                fontSize = 28.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = colors.label,
+                        )
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(
+                            count = SettingsCategory.entries.size,
+                            key = { SettingsCategory.entries[it].name },
+                        ) { idx ->
+                            val category = SettingsCategory.entries[idx]
+                            val iconTint = when (category) {
+                                SettingsCategory.SERVERS -> colors.accent
+                                SettingsCategory.PLAYBACK -> colors.teal
+                                SettingsCategory.PREVIEW -> colors.success
+                                SettingsCategory.PRIVACY -> colors.purple
+                                SettingsCategory.CRYPT -> colors.brandAccent
+                                SettingsCategory.DIAGNOSTICS -> colors.warning
+                            }
+                            val subtitle = when (category) {
+                                SettingsCategory.SERVERS -> when {
+                                    currentActiveServer != null && servers.size > 1 ->
+                                        "${currentActiveServer.displayName} · ${servers.size} 个"
+                                    currentActiveServer != null -> currentActiveServer.displayName
+                                    servers.isNotEmpty() -> "${servers.size} 个服务器"
+                                    else -> "未配置"
+                                }
+                                else -> null
+                            }
+                            val badge = when (category) {
+                                SettingsCategory.CRYPT -> "$enabledCryptCount"
+                                else -> null
+                            }
+                            val badgeActive = category == SettingsCategory.CRYPT && enabledCryptCount > 0
+
+                            SettingsCategoryRow(
+                                title = category.title,
+                                subtitle = subtitle,
+                                icon = category.icon,
+                                iconTint = iconTint,
+                                badge = badge,
+                                badgeActive = badgeActive,
+                                selected = selectedCategory == category,
+                                onClick = { selectedCategory = category },
+                            )
+                        }
+
+                        item {
+                            Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                        }
+                    }
+                }
+
+                // Subtle trailing hairline divider
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .width(0.5.dp)
+                        .background(colors.separator),
                 )
-            }
-            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
 
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 16.dp,
-                    bottom = 32.dp,
-                ),
-                verticalArrangement = Arrangement.spacedBy(22.dp),
-            ) {
-                // Section 1: 服务器管理
-                item(key = "section_servers") {
-                    IosGroupedSection(title = "服务器管理") {
-                        servers.forEachIndexed { index, server ->
-                            val isActive = server.id == activeServer?.id
-                            val hasProbeResult = serverLatencies.containsKey(server.id)
-                            val latencyMs = serverLatencies[server.id]
-
-                            ServerRowItem(
-                                server = server,
-                                isActive = isActive,
-                                hasProbeResult = hasProbeResult,
-                                latencyMs = latencyMs,
-                                onSelect = {
-                                    scope.launch { container.appState.selectServer(server.id) }
-                                },
-                                onEdit = { onOpenServerSetup(server) },
-                                onDelete = { pendingDeleteServer = server },
-                            )
-                            IosHairlineDivider(startIndent = 52.dp)
-                        }
-
-                        IosSettingsRow(
-                            icon = Icons.Rounded.Add,
-                            iconTint = colors.accent,
-                            title = "添加服务器",
-                            onClick = { onOpenServerSetup(null) },
+                // Right Detail Pane
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) {
+                    if (selectedCategory == SettingsCategory.CRYPT) {
+                        CryptSettingsScreen(
+                            container = container,
+                            onBack = {},
+                            showBackButton = false,
                         )
-
-                        if (servers.isNotEmpty()) {
-                            IosHairlineDivider()
-                            IosSettingsRow(
-                                icon = Icons.Rounded.Speed,
-                                iconTint = colors.teal,
-                                title = "检测服务器连通性与延迟",
-                                trailing = if (isProbingServers) {
-                                    {
-                                        CircularProgressIndicator(
-                                            strokeWidth = 2.dp,
-                                            color = colors.accent,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
-                                } else {
-                                    null
-                                },
-                                showChevron = !isProbingServers,
-                                onClick = {
-                                    if (!isProbingServers) {
-                                        scope.launch { probeAllServers() }
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
-
-                // Section 2: 播放与画廊
-                item(key = "section_playback") {
-                    IosGroupedSection(
-                        title = "播放与画廊",
-                        footer = "内置 ExoPlayer 支持硬解、软解回退及 UCDP 加密盘直连流式播放；若需调用第三方播放器，可在上方指定默认应用。",
-                    ) {
-                        IosSettingsRow(
-                            icon = Icons.Rounded.PlayArrow,
-                            iconTint = colors.accent,
-                            title = "默认播放器",
-                            value = settings.preferredPlayer.displayName,
-                            onClick = { activePicker = SettingsPickerDialog.EXTERNAL_PLAYER },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.History,
-                            iconTint = colors.teal,
-                            title = "自动续播上次进度",
-                            checked = settings.autoResumePlayback,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(autoResumePlayback = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.SkipNext,
-                            iconTint = colors.purple,
-                            title = "自动连播下一集",
-                            checked = settings.autoPlayNext,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(autoPlayNext = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Movie,
-                            iconTint = colors.warning,
-                            title = "播放失败时自动尝试 HLS 转码",
-                            checked = settings.autoTryTranscode,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(autoTryTranscode = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Subtitles,
-                            iconTint = colors.success,
-                            title = "自动加载同目录 SRT / VTT 字幕",
-                            checked = settings.autoLoadSubtitles,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(autoLoadSubtitles = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.TextFields,
-                            iconTint = colors.accent,
-                            title = "字幕字号",
-                            value = subtitleScaleLabel(settings.subtitleFontScale),
-                            onClick = { activePicker = SettingsPickerDialog.SUBTITLE_SCALE },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.Slideshow,
-                            iconTint = colors.purple,
-                            title = "幻灯片切换间隔",
-                            value = "${settings.slideshowIntervalSeconds.toInt()} 秒",
-                            onClick = { activePicker = SettingsPickerDialog.SLIDESHOW_INTERVAL },
-                        )
-                    }
-                }
-
-                // Section 3: 视频封面与预览
-                item(key = "section_preview") {
-                    IosGroupedSection(
-                        title = "视频封面与预览",
-                        footer = "支持 PDF、TXT/代码/JSON/Markdown（含 GB18030 与 512 KB 大文件分片）、HTML/SVG 沙箱预览及压缩包在线浏览与漫画模式。",
-                    ) {
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Image,
-                            iconTint = colors.success,
-                            title = "同名图片自动作为视频封面",
-                            checked = settings.pairSiblingVideoCovers,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(pairSiblingVideoCovers = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.VideoLibrary,
-                            iconTint = colors.accent,
-                            title = "无封面时客户端自动抽帧",
-                            checked = settings.autoExtractVideoCover,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(autoExtractVideoCover = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.Tune,
-                            iconTint = colors.teal,
-                            title = "本地抽帧位置",
-                            value = "${(settings.videoThumbFraction * 100).toInt()}% 处",
-                            showChevron = settings.autoExtractVideoCover,
-                            onClick = if (settings.autoExtractVideoCover) {
-                                { activePicker = SettingsPickerDialog.VIDEO_THUMB_FRACTION }
-                            } else {
-                                null
-                            },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.CleaningServices,
-                            iconTint = colors.warning,
-                            title = "清除封面磁盘缓存",
-                            value = Formatters.formatBytes(thumbCacheBytes),
-                            showChevron = false,
-                            onClick = if (thumbCacheBytes > 0L) {
-                                {
-                                    scope.launch {
-                                        container.diskImageCache.clearAll()
-                                        thumbCacheBytes = container.diskImageCache.diskUsageBytes()
-                                        Toast.makeText(context, "已清除封面缓存", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            } else {
-                                null
-                            },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.Code,
-                            iconTint = colors.purple,
-                            title = "文本 / 代码默认字号",
-                            value = "${settings.textPreviewFontSize.toInt()} sp",
-                            onClick = { activePicker = SettingsPickerDialog.TEXT_FONT_SIZE },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.WrapText,
-                            iconTint = colors.accent,
-                            title = "文本默认自动换行",
-                            checked = settings.textPreviewWrapLines,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(textPreviewWrapLines = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Javascript,
-                            iconTint = colors.warning,
-                            title = "HTML / SVG 预览默认启用 JS",
-                            checked = settings.allowWebPreviewJs,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(allowWebPreviewJs = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.Description,
-                            iconTint = colors.danger,
-                            title = "清除文档预览缓存",
-                            value = Formatters.formatBytes(previewCacheBytes),
-                            showChevron = false,
-                            onClick = if (previewCacheBytes > 0L) {
-                                {
-                                    scope.launch {
-                                        container.previewFileCache.clearAll()
-                                        previewCacheBytes = container.previewFileCache.diskUsageBytes()
-                                        Toast.makeText(context, "已清除文档预览缓存", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            } else {
-                                null
-                            },
-                        )
-                    }
-                }
-
-                // Section 4: 隐私、加密盘与离线存储
-                item(key = "section_privacy_crypt_offline") {
-                    IosGroupedSection(title = "隐私、加密盘与离线存储") {
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Fingerprint,
-                            iconTint = colors.accent,
-                            title = "应用锁（生物识别 / 密码）",
-                            checked = settings.appLockEnabled,
-                            onCheckedChange = { enable ->
-                                if (enable) {
-                                    if (canAuthenticateDevice(context)) {
-                                        container.appState.updateSettings { it.copy(appLockEnabled = true) }
-                                    } else {
-                                        infoAlertMessage = "当前设备未启用锁屏密码或生物识别，无法开启应用锁。"
-                                    }
-                                } else {
-                                    container.appState.updateSettings { it.copy(appLockEnabled = false) }
-                                    container.appLockManager.syncInitialEnabled(false)
-                                }
-                            },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Shield,
-                            iconTint = colors.success,
-                            title = "后台切换防截屏与隐私遮罩",
-                            subtitle = "浏览加密盘时启用系统 FLAG_SECURE 保护",
-                            checked = settings.protectSwitcherSnapshotInCrypt,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(protectSwitcherSnapshotInCrypt = checked) }
-                                container.appLockManager.onAppResumed(
-                                    container.appState.settings.value.copy(protectSwitcherSnapshotInCrypt = checked),
+                    } else {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(colors.cardBackground.copy(alpha = 0.88f))
+                                    .statusBarsPadding()
+                                    .padding(horizontal = 24.dp, vertical = 14.dp),
+                            ) {
+                                Text(
+                                    text = selectedCategory.title,
+                                    style = MaterialTheme.typography.headlineMedium.copy(
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = colors.label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                            },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.MusicNote,
-                            iconTint = colors.purple,
-                            title = "锁屏隐藏加密音频标题",
-                            checked = settings.redactEncryptedNowPlaying,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(redactEncryptedNowPlaying = checked) }
-                                container.audioPlayerManager.refreshNowPlayingPrivacy()
-                            },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.CellTower,
-                            iconTint = colors.teal,
-                            title = "允许蜂窝网络离线下载",
-                            checked = settings.allowsCellularOfflineDownload,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(allowsCellularOfflineDownload = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        SettingsSwitchRow(
-                            icon = Icons.Rounded.Notifications,
-                            iconTint = colors.warning,
-                            title = "后台下载完成时通知",
-                            checked = settings.notifyDownloadComplete,
-                            onCheckedChange = { checked ->
-                                container.appState.updateSettings { it.copy(notifyDownloadComplete = checked) }
-                            },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.EnhancedEncryption,
-                            iconTint = colors.brandAccent,
-                            title = "Rclone Crypt 加密直链配置",
-                            subtitle = "本地 XSalsa20-Poly1305 解密与 UCDP 数据面",
-                            trailing = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Text(
-                                        text = if (enabledCryptCount > 0) "$enabledCryptCount 个已启用" else "未配置",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = if (enabledCryptCount > 0) colors.success else colors.secondaryLabel,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(
-                                                if (enabledCryptCount > 0) {
-                                                    colors.success.copy(alpha = 0.14f)
-                                                } else {
-                                                    colors.elevatedSurface
-                                                },
-                                            )
-                                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                                    )
+                            }
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+
+                            LazyColumn(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                contentPadding = PaddingValues(
+                                    horizontal = layoutInfo.contentHorizontalPadding,
+                                    vertical = 20.dp,
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(22.dp),
+                            ) {
+                                item(key = "detail_${selectedCategory.name}") {
+                                    ReadableContentContainer(maxWidth = 680.dp) {
+                                        when (selectedCategory) {
+                                            SettingsCategory.SERVERS -> serversSection()
+                                            SettingsCategory.PLAYBACK -> playbackSection()
+                                            SettingsCategory.PREVIEW -> previewSection()
+                                            SettingsCategory.PRIVACY -> privacySection()
+                                            SettingsCategory.DIAGNOSTICS -> aboutSection()
+                                            SettingsCategory.CRYPT -> Unit
+                                        }
+                                    }
                                 }
-                            },
-                            onClick = onOpenCryptSettings,
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.Storage,
-                            iconTint = colors.danger,
-                            title = "清空全部离线文件",
-                            value = Formatters.formatBytes(offlineBytes),
-                            showChevron = false,
-                            onClick = if (offlineBytes > 0L || offlineRecords.isNotEmpty()) {
-                                { showClearOfflineConfirm = true }
-                            } else {
-                                null
-                            },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.History,
-                            iconTint = colors.warning,
-                            title = "清空最近观看记录",
-                            value = if (history.isNotEmpty()) "${history.size} 条" else "空",
-                            showChevron = false,
-                            onClick = if (history.isNotEmpty()) {
-                                { showClearHistoryConfirm = true }
-                            } else {
-                                null
-                            },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.Star,
-                            iconTint = colors.warning,
-                            title = "清空全部收藏",
-                            value = if (favorites.isNotEmpty()) "${favorites.size} 项" else "空",
-                            showChevron = false,
-                            onClick = if (favorites.isNotEmpty()) {
-                                { showClearFavoritesConfirm = true }
-                            } else {
-                                null
-                            },
-                        )
+
+                                item {
+                                    Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                                }
+                            }
+                        }
                     }
                 }
+            }
+        } else {
+            val horizontalPad = if (layoutInfo.isMedium) layoutInfo.contentHorizontalPadding else 16.dp
+            val sectionMaxWidth = if (layoutInfo.isMedium) 680.dp else Dp.Unspecified
 
-                // Section 5: 诊断与关于
-                item(key = "section_about") {
-                    IosGroupedSection(title = "诊断与关于") {
-                        IosSettingsRow(
-                            icon = Icons.Rounded.Info,
-                            iconTint = colors.accent,
-                            title = "版本",
-                            value = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                            showChevron = false,
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.Security,
-                            iconTint = colors.success,
-                            title = "节能与网络策略",
-                            subtitle = guardrailPolicy.summaryLabel,
-                            trailing = {
-                                IconButton(
-                                    onClick = { container.guardrailMonitor.refreshNow() },
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Refresh,
-                                        contentDescription = "刷新策略",
-                                        tint = colors.accent,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            },
-                        )
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = Icons.Rounded.BugReport,
-                            iconTint = colors.teal,
-                            title = "运行日志查看器",
-                            subtitle = "查看脱敏诊断日志并导出反馈",
-                            onClick = onOpenLogViewer,
-                        )
-                    }
+            Column(modifier = Modifier.fillMaxSize()) {
+                // iOS-style Large Navigation Header
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.cardBackground.copy(alpha = 0.88f))
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                ) {
+                    Text(
+                        text = "设置",
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = colors.label,
+                    )
                 }
+                HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
 
-                item {
-                    Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(
+                        start = horizontalPad,
+                        end = horizontalPad,
+                        top = 16.dp,
+                        bottom = 32.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(22.dp),
+                ) {
+                    // Section 1: 服务器管理
+                    item(key = "section_servers") {
+                        if (sectionMaxWidth != Dp.Unspecified) {
+                            ReadableContentContainer(maxWidth = sectionMaxWidth) { serversSection() }
+                        } else {
+                            serversSection()
+                        }
+                    }
+
+                    // Section 2: 播放与画廊
+                    item(key = "section_playback") {
+                        if (sectionMaxWidth != Dp.Unspecified) {
+                            ReadableContentContainer(maxWidth = sectionMaxWidth) { playbackSection() }
+                        } else {
+                            playbackSection()
+                        }
+                    }
+
+                    // Section 3: 视频封面与预览
+                    item(key = "section_preview") {
+                        if (sectionMaxWidth != Dp.Unspecified) {
+                            ReadableContentContainer(maxWidth = sectionMaxWidth) { previewSection() }
+                        } else {
+                            previewSection()
+                        }
+                    }
+
+                    // Section 4: 隐私、加密盘与离线存储
+                    item(key = "section_privacy_crypt_offline") {
+                        if (sectionMaxWidth != Dp.Unspecified) {
+                            ReadableContentContainer(maxWidth = sectionMaxWidth) { privacySection() }
+                        } else {
+                            privacySection()
+                        }
+                    }
+
+                    // Section 5: 诊断与关于
+                    item(key = "section_about") {
+                        if (sectionMaxWidth != Dp.Unspecified) {
+                            ReadableContentContainer(maxWidth = sectionMaxWidth) { aboutSection() }
+                        } else {
+                            aboutSection()
+                        }
+                    }
+
+                    item {
+                        Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                    }
                 }
             }
         }
@@ -1044,4 +1266,93 @@ private fun canAuthenticateDevice(context: Context): Boolean {
     if (canAuth == BiometricManager.BIOMETRIC_SUCCESS) return true
     val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
     return km?.isDeviceSecure == true
+}
+
+@Composable
+private fun SettingsCategoryRow(
+    title: String,
+    subtitle: String?,
+    icon: ImageVector,
+    iconTint: Color,
+    badge: String?,
+    badgeActive: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val rowBg = if (selected) colors.accent else Color.Transparent
+    val titleColor = if (selected) Color.White else colors.label
+    val subtitleColor = if (selected) Color.White.copy(alpha = 0.82f) else colors.secondaryLabel
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(rowBg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (selected) Color.White.copy(alpha = 0.22f) else iconTint),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = 14.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = titleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = subtitleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (!badge.isNullOrBlank()) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = badge,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                color = when {
+                    selected -> Color.White
+                    badgeActive -> colors.success
+                    else -> colors.secondaryLabel
+                },
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        when {
+                            selected -> Color.White.copy(alpha = 0.22f)
+                            badgeActive -> colors.success.copy(alpha = 0.14f)
+                            else -> colors.elevatedSurface
+                        },
+                    )
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            )
+        }
+    }
 }

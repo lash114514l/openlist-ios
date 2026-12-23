@@ -69,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -80,6 +81,8 @@ import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.TextEncodingDetector
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -112,6 +115,7 @@ internal fun TextPreviewScreen(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by container.appState.settings.collectAsState()
@@ -547,12 +551,15 @@ internal fun TextPreviewScreen(
                         markdown = displayText,
                         fontSize = fontSizeSp.sp,
                         searchQuery = searchQuery.trim(),
+                        maxReadableWidth = if (layoutInfo.isTabletOrWide) 960.dp else Dp.Unspecified,
+                        horizontalPadding = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 18.dp,
                     )
                 }
 
                 else -> {
                     val horizontalScrollState = rememberScrollState()
                     val activeLineIndex = matchingLineIndices.getOrNull(activeMatchCursor)
+                    val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 10.dp
                     val codeModifier = if (wrapLines) {
                         Modifier.fillMaxSize()
                     } else {
@@ -561,64 +568,77 @@ internal fun TextPreviewScreen(
                             .horizontalScroll(horizontalScrollState)
                     }
 
-                    SelectionContainer {
-                        LazyColumn(
-                            state = listState,
-                            modifier = codeModifier,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        ) {
-                            itemsIndexed(lines) { index, line ->
-                                val isLineMatched = searchQuery.isNotBlank() &&
-                                    line.contains(searchQuery.trim(), ignoreCase = true)
-                                val isActiveHit = activeLineIndex == index
-                                val rowBg = when {
-                                    isActiveHit -> colors.warning.copy(alpha = if (colors.isDark) 0.28f else 0.22f)
-                                    isLineMatched -> colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.10f)
-                                    else -> Color.Transparent
-                                }
-
-                                Row(
-                                    modifier = Modifier
-                                        .then(if (wrapLines) Modifier.fillMaxWidth() else Modifier)
-                                        .background(rowBg)
-                                        .padding(vertical = 1.5.dp),
-                                    verticalAlignment = Alignment.Top,
-                                ) {
-                                    if (showLineNumbers) {
-                                        Text(
-                                            text = "${index + 1}",
-                                            style = MaterialTheme.typography.bodySmall.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = (fontSizeSp - 1.5f).coerceAtLeast(9f).sp,
-                                                lineHeight = (fontSizeSp * 1.45f).sp,
-                                            ),
-                                            color = colors.tertiaryLabel,
-                                            textAlign = TextAlign.End,
-                                            modifier = Modifier
-                                                .width(42.dp)
-                                                .padding(end = 10.dp),
-                                        )
+                    val codeListContent: @Composable () -> Unit = {
+                        SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                            LazyColumn(
+                                state = listState,
+                                modifier = codeModifier,
+                                contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 10.dp),
+                            ) {
+                                itemsIndexed(lines) { index, line ->
+                                    val isLineMatched = searchQuery.isNotBlank() &&
+                                        line.contains(searchQuery.trim(), ignoreCase = true)
+                                    val isActiveHit = activeLineIndex == index
+                                    val rowBg = when {
+                                        isActiveHit -> colors.warning.copy(alpha = if (colors.isDark) 0.28f else 0.22f)
+                                        isLineMatched -> colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.10f)
+                                        else -> Color.Transparent
                                     }
 
-                                    Text(
-                                        text = highlightSearchMatches(
-                                            text = line,
-                                            query = searchQuery.trim(),
-                                            highlightBg = colors.warning.copy(alpha = 0.42f),
-                                            highlightFg = colors.label,
-                                        ),
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = fontSizeSp.sp,
-                                            lineHeight = (fontSizeSp * 1.45f).sp,
-                                        ),
-                                        color = colors.label,
-                                        softWrap = wrapLines,
-                                        maxLines = if (wrapLines) Int.MAX_VALUE else 1,
-                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .then(if (wrapLines) Modifier.fillMaxWidth() else Modifier)
+                                            .background(rowBg)
+                                            .padding(vertical = 1.5.dp),
+                                        verticalAlignment = Alignment.Top,
+                                    ) {
+                                        if (showLineNumbers) {
+                                            Text(
+                                                text = "${index + 1}",
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = (fontSizeSp - 1.5f).coerceAtLeast(9f).sp,
+                                                    lineHeight = (fontSizeSp * 1.45f).sp,
+                                                ),
+                                                color = colors.tertiaryLabel,
+                                                textAlign = TextAlign.End,
+                                                modifier = Modifier
+                                                    .width(42.dp)
+                                                    .padding(end = 10.dp),
+                                            )
+                                        }
+
+                                        Text(
+                                            text = highlightSearchMatches(
+                                                text = line,
+                                                query = searchQuery.trim(),
+                                                highlightBg = colors.warning.copy(alpha = 0.42f),
+                                                highlightFg = colors.label,
+                                            ),
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = fontSizeSp.sp,
+                                                lineHeight = (fontSizeSp * 1.45f).sp,
+                                            ),
+                                            color = colors.label,
+                                            softWrap = wrapLines,
+                                            maxLines = if (wrapLines) Int.MAX_VALUE else 1,
+                                        )
+                                    }
                                 }
                             }
                         }
+                    }
+
+                    if (wrapLines && layoutInfo.isTabletOrWide) {
+                        ReadableContentContainer(
+                            maxWidth = 960.dp,
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            codeListContent()
+                        }
+                    } else {
+                        codeListContent()
                     }
                 }
             }
@@ -899,148 +919,163 @@ private fun MarkdownContentView(
     markdown: String,
     fontSize: TextUnit,
     searchQuery: String,
+    maxReadableWidth: Dp = Dp.Unspecified,
+    horizontalPadding: Dp = 18.dp,
 ) {
     val colors = LocalOpenListColors.current
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
     val codeBg = colors.elevatedSurface
     val highlightBg = colors.warning.copy(alpha = 0.42f)
 
-    SelectionContainer {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            itemsIndexed(blocks) { _, block ->
-                when (block) {
-                    is MarkdownBlock.Heading -> {
-                        val sizeDelta = when (block.level) {
-                            1 -> 9f
-                            2 -> 6f
-                            3 -> 4f
-                            4 -> 2f
-                            else -> 0.5f
-                        }
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = formatInlineMarkdown(block.text, codeBg, colors.accent, searchQuery, highlightBg),
-                                style = MaterialTheme.typography.titleLarge.copy(
-                                    fontSize = (fontSize.value + sizeDelta).sp,
-                                    fontWeight = FontWeight.Bold,
-                                    lineHeight = ((fontSize.value + sizeDelta) * 1.3f).sp,
-                                ),
-                                color = colors.label,
-                            )
-                            if (block.level <= 2) {
-                                HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+    val listContent: @Composable () -> Unit = {
+        SelectionContainer(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                itemsIndexed(blocks) { _, block ->
+                    when (block) {
+                        is MarkdownBlock.Heading -> {
+                            val sizeDelta = when (block.level) {
+                                1 -> 9f
+                                2 -> 6f
+                                3 -> 4f
+                                4 -> 2f
+                                else -> 0.5f
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = formatInlineMarkdown(block.text, codeBg, colors.accent, searchQuery, highlightBg),
+                                    style = MaterialTheme.typography.titleLarge.copy(
+                                        fontSize = (fontSize.value + sizeDelta).sp,
+                                        fontWeight = FontWeight.Bold,
+                                        lineHeight = ((fontSize.value + sizeDelta) * 1.3f).sp,
+                                    ),
+                                    color = colors.label,
+                                )
+                                if (block.level <= 2) {
+                                    HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+                                }
                             }
                         }
-                    }
 
-                    is MarkdownBlock.CodeBlock -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.elevatedSurface)
-                                .border(0.5.dp, colors.separator, RoundedCornerShape(10.dp))
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (block.language.isNotBlank()) {
+                        is MarkdownBlock.CodeBlock -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.elevatedSurface)
+                                    .border(0.5.dp, colors.separator, RoundedCornerShape(10.dp))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (block.language.isNotBlank()) {
+                                    Text(
+                                        text = block.language.uppercase(Locale.ROOT),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.secondaryLabel,
+                                    )
+                                }
                                 Text(
-                                    text = block.language.uppercase(Locale.ROOT),
-                                    style = MaterialTheme.typography.labelSmall,
+                                    text = block.code,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = (fontSize.value - 1f).coerceAtLeast(10f).sp,
+                                        lineHeight = (fontSize.value * 1.4f).sp,
+                                    ),
+                                    color = colors.label,
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                )
+                            }
+                        }
+
+                        is MarkdownBlock.Quote -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(colors.accent.copy(alpha = if (colors.isDark) 0.10f else 0.06f))
+                                    .padding(vertical = 8.dp, horizontal = 10.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(20.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(colors.accent),
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = formatInlineMarkdown(block.text, codeBg, colors.accent, searchQuery, highlightBg),
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = fontSize,
+                                        lineHeight = (fontSize.value * 1.5f).sp,
+                                    ),
                                     color = colors.secondaryLabel,
                                 )
                             }
-                            Text(
-                                text = block.code,
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = (fontSize.value - 1f).coerceAtLeast(10f).sp,
-                                    lineHeight = (fontSize.value * 1.4f).sp,
-                                ),
-                                color = colors.label,
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        }
+
+                        is MarkdownBlock.Bullet -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Text(
+                                    text = block.marker,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = fontSize,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = colors.accent,
+                                )
+                                Text(
+                                    text = formatInlineMarkdown(block.text, codeBg, colors.accent, searchQuery, highlightBg),
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = fontSize,
+                                        lineHeight = (fontSize.value * 1.55f).sp,
+                                    ),
+                                    color = colors.label,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+
+                        MarkdownBlock.Divider -> {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 4.dp),
+                                thickness = 1.dp,
+                                color = colors.separator,
                             )
                         }
-                    }
 
-                    is MarkdownBlock.Quote -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(colors.accent.copy(alpha = if (colors.isDark) 0.10f else 0.06f))
-                                .padding(vertical = 8.dp, horizontal = 10.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(3.dp)
-                                    .height(20.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(colors.accent),
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
+                        is MarkdownBlock.Paragraph -> {
                             Text(
                                 text = formatInlineMarkdown(block.text, codeBg, colors.accent, searchQuery, highlightBg),
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     fontSize = fontSize,
-                                    lineHeight = (fontSize.value * 1.5f).sp,
-                                ),
-                                color = colors.secondaryLabel,
-                            )
-                        }
-                    }
-
-                    is MarkdownBlock.Bullet -> {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Text(
-                                text = block.marker,
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontSize = fontSize,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                                color = colors.accent,
-                            )
-                            Text(
-                                text = formatInlineMarkdown(block.text, codeBg, colors.accent, searchQuery, highlightBg),
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontSize = fontSize,
-                                    lineHeight = (fontSize.value * 1.55f).sp,
+                                    lineHeight = (fontSize.value * 1.6f).sp,
                                 ),
                                 color = colors.label,
-                                modifier = Modifier.weight(1f),
                             )
                         }
-                    }
-
-                    MarkdownBlock.Divider -> {
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 4.dp),
-                            thickness = 1.dp,
-                            color = colors.separator,
-                        )
-                    }
-
-                    is MarkdownBlock.Paragraph -> {
-                        Text(
-                            text = formatInlineMarkdown(block.text, codeBg, colors.accent, searchQuery, highlightBg),
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = fontSize,
-                                lineHeight = (fontSize.value * 1.6f).sp,
-                            ),
-                            color = colors.label,
-                        )
                     }
                 }
             }
         }
+    }
+
+    if (maxReadableWidth != Dp.Unspecified) {
+        ReadableContentContainer(
+            maxWidth = maxReadableWidth,
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            listContent()
+        }
+    } else {
+        listContent()
     }
 }
 

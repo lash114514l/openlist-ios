@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -97,6 +98,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openlist.android.core.model.ArchiveContentNode
@@ -114,6 +116,8 @@ import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.FloatingGlassCapsule
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -156,6 +160,7 @@ internal fun ArchiveBrowserScreen(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
     val api = remember(server.id, server.baseUrlString) { container.appState.api(server) }
     val normalizedArchivePath = remember(path) { PathUtils.normalizePath(path) }
@@ -463,100 +468,105 @@ internal fun ArchiveBrowserScreen(
                     }
 
                     else -> {
+                        val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
+                        val readableMaxWidth = if (layoutInfo.isTabletOrWide) 860.dp else Dp.Unspecified
+
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                            contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 14.dp),
                         ) {
                             item {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .background(colors.cardBackground),
-                                ) {
-                                    entries.forEachIndexed { index, item ->
-                                        val itemInnerPath = PathUtils.join(currentInnerPath, item.name)
-                                        ArchiveEntryRow(
-                                            item = item,
-                                            onClick = {
-                                                if (item.isFolder) {
-                                                    innerPathStack = innerPathStack + itemInnerPath
-                                                } else {
-                                                    val effectiveSign = item.sign.ifEmpty { archiveMeta?.sign.orEmpty() }
-                                                    val extractUrl = api.archiveExtractUrl(
-                                                        archivePath = normalizedArchivePath,
-                                                        innerPath = itemInnerPath,
-                                                        archivePass = archivePass,
-                                                        sign = effectiveSign,
-                                                        baseRawUrl = archiveMeta?.rawUrl,
-                                                    )
-                                                    val virtualPath = "$normalizedArchivePath!$itemInnerPath"
+                                ReadableContentContainer(maxWidth = readableMaxWidth) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(colors.cardBackground),
+                                    ) {
+                                        entries.forEachIndexed { index, item ->
+                                            val itemInnerPath = PathUtils.join(currentInnerPath, item.name)
+                                            ArchiveEntryRow(
+                                                item = item,
+                                                onClick = {
+                                                    if (item.isFolder) {
+                                                        innerPathStack = innerPathStack + itemInnerPath
+                                                    } else {
+                                                        val effectiveSign = item.sign.ifEmpty { archiveMeta?.sign.orEmpty() }
+                                                        val extractUrl = api.archiveExtractUrl(
+                                                            archivePath = normalizedArchivePath,
+                                                            innerPath = itemInnerPath,
+                                                            archivePass = archivePass,
+                                                            sign = effectiveSign,
+                                                            baseRawUrl = archiveMeta?.rawUrl,
+                                                        )
+                                                        val virtualPath = "$normalizedArchivePath!$itemInnerPath"
 
-                                                    when (item.category) {
-                                                        FilePreviewCategory.VIDEO -> {
-                                                            onOpenVideo(virtualPath, item, extractUrl)
-                                                        }
-
-                                                        FilePreviewCategory.IMAGE -> {
-                                                            val imagePairs = currentImages.map { img ->
-                                                                val p = PathUtils.join(currentInnerPath, img.name)
-                                                                "$normalizedArchivePath!$p" to img
+                                                        when (item.category) {
+                                                            FilePreviewCategory.VIDEO -> {
+                                                                onOpenVideo(virtualPath, item, extractUrl)
                                                             }
-                                                            val directUrls = currentImages.associate { img ->
-                                                                val p = PathUtils.join(currentInnerPath, img.name)
-                                                                val u = api.archiveExtractUrl(
-                                                                    archivePath = normalizedArchivePath,
-                                                                    innerPath = p,
-                                                                    archivePass = archivePass,
-                                                                    sign = img.sign.ifEmpty { archiveMeta?.sign.orEmpty() },
-                                                                    baseRawUrl = archiveMeta?.rawUrl,
-                                                                )
-                                                                "$normalizedArchivePath!$p" to u
-                                                            }
-                                                            val idx = currentImages.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                            onOpenImages(imagePairs, idx, directUrls)
-                                                        }
 
-                                                        FilePreviewCategory.AUDIO -> {
-                                                            val audioItems = entries.filter { it.isAudio }
-                                                            val tracks = audioItems.map { audio ->
-                                                                val p = PathUtils.join(currentInnerPath, audio.name)
-                                                                val u = api.archiveExtractUrl(
-                                                                    archivePath = normalizedArchivePath,
-                                                                    innerPath = p,
-                                                                    archivePass = archivePass,
-                                                                    sign = audio.sign.ifEmpty { archiveMeta?.sign.orEmpty() },
-                                                                    baseRawUrl = archiveMeta?.rawUrl,
-                                                                )
-                                                                AudioTrackItem(
-                                                                    id = "${server.id}|$normalizedArchivePath!$p",
-                                                                    serverId = server.id,
-                                                                    serverName = server.displayName,
-                                                                    path = "$normalizedArchivePath!$p",
-                                                                    title = audio.name,
-                                                                    url = u,
-                                                                    headers = api.authHeadersForUrl(u),
-                                                                    isEncrypted = false,
+                                                            FilePreviewCategory.IMAGE -> {
+                                                                val imagePairs = currentImages.map { img ->
+                                                                    val p = PathUtils.join(currentInnerPath, img.name)
+                                                                    "$normalizedArchivePath!$p" to img
+                                                                }
+                                                                val directUrls = currentImages.associate { img ->
+                                                                    val p = PathUtils.join(currentInnerPath, img.name)
+                                                                    val u = api.archiveExtractUrl(
+                                                                        archivePath = normalizedArchivePath,
+                                                                        innerPath = p,
+                                                                        archivePass = archivePass,
+                                                                        sign = img.sign.ifEmpty { archiveMeta?.sign.orEmpty() },
+                                                                        baseRawUrl = archiveMeta?.rawUrl,
+                                                                    )
+                                                                    "$normalizedArchivePath!$p" to u
+                                                                }
+                                                                val idx = currentImages.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                                onOpenImages(imagePairs, idx, directUrls)
+                                                            }
+
+                                                            FilePreviewCategory.AUDIO -> {
+                                                                val audioItems = entries.filter { it.isAudio }
+                                                                val tracks = audioItems.map { audio ->
+                                                                    val p = PathUtils.join(currentInnerPath, audio.name)
+                                                                    val u = api.archiveExtractUrl(
+                                                                        archivePath = normalizedArchivePath,
+                                                                        innerPath = p,
+                                                                        archivePass = archivePass,
+                                                                        sign = audio.sign.ifEmpty { archiveMeta?.sign.orEmpty() },
+                                                                        baseRawUrl = archiveMeta?.rawUrl,
+                                                                    )
+                                                                    AudioTrackItem(
+                                                                        id = "${server.id}|$normalizedArchivePath!$p",
+                                                                        serverId = server.id,
+                                                                        serverName = server.displayName,
+                                                                        path = "$normalizedArchivePath!$p",
+                                                                        title = audio.name,
+                                                                        url = u,
+                                                                        headers = api.authHeadersForUrl(u),
+                                                                        isEncrypted = false,
+                                                                    )
+                                                                }
+                                                                val startIdx = audioItems.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                                container.audioPlayerManager.playQueue(tracks, startIdx)
+                                                                Toast.makeText(context, "开始播放：${item.name}", Toast.LENGTH_SHORT).show()
+                                                            }
+
+                                                            else -> {
+                                                                nestedPreview = NestedArchivePreview(
+                                                                    innerPath = itemInnerPath,
+                                                                    obj = item,
+                                                                    extractUrl = extractUrl,
                                                                 )
                                                             }
-                                                            val startIdx = audioItems.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                            container.audioPlayerManager.playQueue(tracks, startIdx)
-                                                            Toast.makeText(context, "开始播放：${item.name}", Toast.LENGTH_SHORT).show()
-                                                        }
-
-                                                        else -> {
-                                                            nestedPreview = NestedArchivePreview(
-                                                                innerPath = itemInnerPath,
-                                                                obj = item,
-                                                                extractUrl = extractUrl,
-                                                            )
                                                         }
                                                     }
-                                                }
-                                            },
-                                        )
-                                        if (index < entries.lastIndex) {
-                                            IosHairlineDivider(startIndent = 56.dp)
+                                                },
+                                            )
+                                            if (index < entries.lastIndex) {
+                                                IosHairlineDivider(startIndent = 56.dp)
+                                            }
                                         }
                                     }
                                 }
@@ -772,6 +782,7 @@ fun ArchiveComicReaderScreen(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val scope = rememberCoroutineScope()
     val safeStart = startIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
 
@@ -815,19 +826,36 @@ fun ArchiveComicReaderScreen(
             .background(Color.Black),
     ) {
         if (verticalMode) {
+            val comicMaxPageWidth = if (layoutInfo.isTabletOrWide) 840.dp else Dp.Unspecified
             LazyColumn(
                 state = webtoonListState,
                 modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 itemsIndexed(pages, key = { idx, item -> "${idx}_${item.url}" }) { _, page ->
-                    ComicPageView(
-                        container = container,
-                        server = server,
-                        url = page.url,
-                        zoomable = false,
-                        onSingleTap = { showHud = !showHud },
-                    )
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = if (comicMaxPageWidth != Dp.Unspecified) {
+                                Modifier
+                                    .widthIn(max = comicMaxPageWidth)
+                                    .fillMaxWidth()
+                            } else {
+                                Modifier.fillMaxWidth()
+                            },
+                        ) {
+                            ComicPageView(
+                                container = container,
+                                server = server,
+                                url = page.url,
+                                zoomable = false,
+                                onSingleTap = { showHud = !showHud },
+                            )
+                        }
+                    }
                 }
             }
         } else {
@@ -925,54 +953,58 @@ fun ArchiveComicReaderScreen(
                 .windowInsetsPadding(WindowInsets.navigationBars)
                 .padding(horizontal = 16.dp, vertical = 16.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color.Black.copy(alpha = 0.68f))
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ReadableContentContainer(
+                maxWidth = if (layoutInfo.isTabletOrWide) 640.dp else Dp.Unspecified,
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color.Black.copy(alpha = 0.68f))
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
-                    Text(
-                        text = if (verticalMode) "条漫模式" else "翻页模式",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.78f),
-                    )
-                    Text(
-                        text = "第 ${currentIndex + 1} / ${pages.size} 页",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        color = Color.White,
-                    )
-                }
-                Slider(
-                    value = currentIndex.toFloat(),
-                    onValueChange = { raw ->
-                        val target = raw.toInt().coerceIn(0, pages.lastIndex)
-                        if (target != currentIndex) {
-                            currentIndex = target
-                            scope.launch {
-                                if (verticalMode) {
-                                    webtoonListState.scrollToItem(target)
-                                } else {
-                                    pagerState.scrollToPage(target)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = if (verticalMode) "条漫模式" else "翻页模式",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.78f),
+                        )
+                        Text(
+                            text = "第 ${currentIndex + 1} / ${pages.size} 页",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = Color.White,
+                        )
+                    }
+                    Slider(
+                        value = currentIndex.toFloat(),
+                        onValueChange = { raw ->
+                            val target = raw.toInt().coerceIn(0, pages.lastIndex)
+                            if (target != currentIndex) {
+                                currentIndex = target
+                                scope.launch {
+                                    if (verticalMode) {
+                                        webtoonListState.scrollToItem(target)
+                                    } else {
+                                        pagerState.scrollToPage(target)
+                                    }
                                 }
                             }
-                        }
-                    },
-                    valueRange = 0f..pages.lastIndex.toFloat().coerceAtLeast(1f),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = colors.accent,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.25f),
-                    ),
-                )
+                        },
+                        valueRange = 0f..pages.lastIndex.toFloat().coerceAtLeast(1f),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = colors.accent,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                        ),
+                    )
+                }
             }
         }
     }

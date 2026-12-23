@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,7 +14,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -64,14 +69,17 @@ import com.openlist.android.service.AudioTrackItem
 import com.openlist.android.ui.browser.FileFormatIconBadge
 import com.openlist.android.ui.browser.FileThumbnailCard
 import com.openlist.android.ui.offline.OfflineSection
+import com.openlist.android.ui.theme.AdaptiveLayoutMath
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.IosSegmentedControl
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,6 +93,7 @@ fun RecentScreen(
     onOpenFilePreview: (server: ServerConfig, path: String, obj: OpenListObject, localFile: File?) -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -216,12 +225,23 @@ fun RecentScreen(
                     .fillMaxSize()
                     .padding(top = innerPadding.calculateTopPadding()),
             ) {
-                IosSegmentedControl(
-                    items = listOf("历史", "收藏", "离线"),
-                    selectedIndex = selectedSegment,
-                    onSelect = { selectedSegment = it },
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    IosSegmentedControl(
+                        items = listOf("历史", "收藏", "离线"),
+                        selectedIndex = selectedSegment,
+                        onSelect = { selectedSegment = it },
+                        modifier = if (layoutInfo.isTabletOrWide) {
+                            Modifier.widthIn(max = 420.dp)
+                        } else {
+                            Modifier
+                        },
+                    )
+                }
 
                 when (selectedSegment) {
                     0 -> HistorySegmentList(
@@ -328,6 +348,7 @@ private fun HistorySegmentList(
     onDelete: (WatchHistoryItem) -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     if (history.isEmpty()) {
         Box(
             modifier = Modifier
@@ -359,92 +380,138 @@ private fun HistorySegmentList(
         return
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = 14.dp,
-            end = 14.dp,
-            top = 4.dp,
-            bottom = bottomContentPadding,
-        ),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        items(items = history, key = { it.id }) { item ->
-            val targetServer = serverById[item.serverId] ?: fallbackServer
-            val obj = remember(item) { item.toObject() }
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val cols = AdaptiveLayoutMath.cardListColumns(maxWidth.value.roundToInt())
 
-            GlassCard(
-                cornerRadius = 14.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onOpen(item) },
+        if (cols >= 2) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(cols),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = layoutInfo.contentHorizontalPadding,
+                    end = layoutInfo.contentHorizontalPadding,
+                    top = 4.dp,
+                    bottom = bottomContentPadding,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    FileThumbnailCard(
+                items(items = history, key = { it.id }) { item ->
+                    HistoryItemCard(
                         container = container,
-                        server = targetServer,
-                        path = item.path,
-                        obj = obj,
-                        cornerRadius = 10.dp,
-                        showBadges = true,
-                        progressRatio = item.progressRatio,
-                        modifier = Modifier.size(width = 84.dp, height = 50.dp),
+                        item = item,
+                        targetServer = serverById[item.serverId] ?: fallbackServer,
+                        onOpen = { onOpen(item) },
+                        onDelete = { onDelete(item) },
                     )
-
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text(
-                            text = item.name,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                            color = colors.label,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val resumeText = when {
-                            item.isVideo && item.progressRatio >= 0.90 -> "已看完"
-                            item.shouldOfferResume && item.durationSeconds > 1.0 ->
-                                "上次看到 ${Formatters.formatDuration(item.positionSeconds)} / ${Formatters.formatDuration(item.durationSeconds)}"
-                            item.shouldOfferResume ->
-                                "上次看到 ${Formatters.formatDuration(item.positionSeconds)}"
-                            else -> "${item.serverName} · ${Formatters.formatRelativeDate(item.lastOpenedAtMs)}"
-                        }
-                        Text(
-                            text = resumeText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (item.shouldOfferResume) colors.accent else colors.secondaryLabel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (item.isVideo && item.progressRatio > 0.01) {
-                            LinearProgressIndicator(
-                                progress = { item.progressRatio.toFloat().coerceIn(0f, 1f) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(3.dp)
-                                    .clip(CircleShape),
-                                color = if (item.progressRatio >= 0.90) colors.success else colors.accent,
-                                trackColor = colors.separator,
-                            )
-                        }
-                    }
-
-                    IconButton(onClick = { onDelete(item) }) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "删除历史",
-                            tint = colors.secondaryLabel,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
                 }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 14.dp,
+                    end = 14.dp,
+                    top = 4.dp,
+                    bottom = bottomContentPadding,
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(items = history, key = { it.id }) { item ->
+                    HistoryItemCard(
+                        container = container,
+                        item = item,
+                        targetServer = serverById[item.serverId] ?: fallbackServer,
+                        onOpen = { onOpen(item) },
+                        onDelete = { onDelete(item) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoryItemCard(
+    container: AppContainer,
+    item: WatchHistoryItem,
+    targetServer: ServerConfig,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val obj = remember(item) { item.toObject() }
+
+    GlassCard(
+        cornerRadius = 14.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            FileThumbnailCard(
+                container = container,
+                server = targetServer,
+                path = item.path,
+                obj = obj,
+                cornerRadius = 10.dp,
+                showBadges = true,
+                progressRatio = item.progressRatio,
+                modifier = Modifier.size(width = 84.dp, height = 50.dp),
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = colors.label,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val resumeText = when {
+                    item.isVideo && item.progressRatio >= 0.90 -> "已看完"
+                    item.shouldOfferResume && item.durationSeconds > 1.0 ->
+                        "上次看到 ${Formatters.formatDuration(item.positionSeconds)} / ${Formatters.formatDuration(item.durationSeconds)}"
+                    item.shouldOfferResume ->
+                        "上次看到 ${Formatters.formatDuration(item.positionSeconds)}"
+                    else -> "${item.serverName} · ${Formatters.formatRelativeDate(item.lastOpenedAtMs)}"
+                }
+                Text(
+                    text = resumeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (item.shouldOfferResume) colors.accent else colors.secondaryLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (item.isVideo && item.progressRatio > 0.01) {
+                    LinearProgressIndicator(
+                        progress = { item.progressRatio.toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(CircleShape),
+                        color = if (item.progressRatio >= 0.90) colors.success else colors.accent,
+                        trackColor = colors.separator,
+                    )
+                }
+            }
+
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "删除历史",
+                    tint = colors.secondaryLabel,
+                    modifier = Modifier.size(20.dp),
+                )
             }
         }
     }
@@ -461,6 +528,7 @@ private fun FavoritesSegmentList(
     onDelete: (FavoriteItem) -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     if (favorites.isEmpty()) {
         Box(
             modifier = Modifier
@@ -492,101 +560,147 @@ private fun FavoritesSegmentList(
         return
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = 14.dp,
-            end = 14.dp,
-            top = 4.dp,
-            bottom = bottomContentPadding,
-        ),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        items(items = favorites, key = { it.id }) { fav ->
-            val targetServer = serverById[fav.serverId] ?: fallbackServer
-            val obj = remember(fav) { fav.toObject() }
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val cols = AdaptiveLayoutMath.cardListColumns(maxWidth.value.roundToInt())
 
-            GlassCard(
-                cornerRadius = 14.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onOpen(fav) },
+        if (cols >= 2) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(cols),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = layoutInfo.contentHorizontalPadding,
+                    end = layoutInfo.contentHorizontalPadding,
+                    top = 4.dp,
+                    bottom = bottomContentPadding,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                items(items = favorites, key = { it.id }) { fav ->
+                    FavoriteItemCard(
+                        container = container,
+                        fav = fav,
+                        targetServer = serverById[fav.serverId] ?: fallbackServer,
+                        onOpen = { onOpen(fav) },
+                        onDelete = { onDelete(fav) },
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 14.dp,
+                    end = 14.dp,
+                    top = 4.dp,
+                    bottom = bottomContentPadding,
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(items = favorites, key = { it.id }) { fav ->
+                    FavoriteItemCard(
+                        container = container,
+                        fav = fav,
+                        targetServer = serverById[fav.serverId] ?: fallbackServer,
+                        onOpen = { onOpen(fav) },
+                        onDelete = { onDelete(fav) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FavoriteItemCard(
+    container: AppContainer,
+    fav: FavoriteItem,
+    targetServer: ServerConfig,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val obj = remember(fav) { fav.toObject() }
+
+    GlassCard(
+        cornerRadius = 14.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (fav.isFolder) {
+                FileFormatIconBadge(obj = obj, size = 40.dp)
+            } else {
+                FileThumbnailCard(
+                    container = container,
+                    server = targetServer,
+                    path = fav.path,
+                    obj = obj,
+                    cornerRadius = 10.dp,
+                    showBadges = true,
+                    modifier = Modifier.size(width = 76.dp, height = 46.dp),
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    if (fav.isFolder) {
-                        FileFormatIconBadge(obj = obj, size = 40.dp)
-                    } else {
-                        FileThumbnailCard(
-                            container = container,
-                            server = targetServer,
-                            path = fav.path,
-                            obj = obj,
-                            cornerRadius = 10.dp,
-                            showBadges = true,
-                            modifier = Modifier.size(width = 76.dp, height = 46.dp),
-                        )
-                    }
-
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Star,
-                                contentDescription = null,
-                                tint = colors.warning,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = fav.name,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                color = colors.label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Text(
-                            text = fav.path,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.secondaryLabel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "${fav.serverName} · ${Formatters.formatRelativeDate(fav.addedAtMs)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.tertiaryLabel,
-                        )
-                    }
-
-                    IconButton(onClick = { onDelete(fav) }) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "移除收藏",
-                            tint = colors.secondaryLabel,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-
-                    if (fav.isFolder) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = colors.tertiaryLabel,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Star,
+                        contentDescription = null,
+                        tint = colors.warning,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = fav.name,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        color = colors.label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
+                Text(
+                    text = fav.path,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.secondaryLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${fav.serverName} · ${Formatters.formatRelativeDate(fav.addedAtMs)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.tertiaryLabel,
+                )
+            }
+
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "移除收藏",
+                    tint = colors.secondaryLabel,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+
+            if (fav.isFolder) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = colors.tertiaryLabel,
+                    modifier = Modifier.size(18.dp),
+                )
             }
         }
     }

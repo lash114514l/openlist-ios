@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -62,10 +67,13 @@ import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.PathUtils
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.browser.FileFormatIconBadge
+import com.openlist.android.ui.theme.AdaptiveLayoutMath
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.roundToInt
 
 @Composable
 fun OfflineSection(
@@ -75,6 +83,7 @@ fun OfflineSection(
     onOpenLocalRecord: (OfflineFileRecord, File) -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -122,140 +131,182 @@ fun OfflineSection(
         return
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(
-            start = 14.dp,
-            end = 14.dp,
-            top = 6.dp,
-            bottom = bottomContentPadding,
-        ),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        // Active & paused downloads section
-        if (activeTasks.isNotEmpty() || pausedTasks.isNotEmpty()) {
-            item(key = "downloads_header") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "下载队列 (${activeTasks.size + pausedTasks.size})",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.secondaryLabel,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (activeTasks.isNotEmpty()) {
-                        TextButton(onClick = { container.offlineManager.pauseAll() }) {
-                            Text("全部暂停", color = colors.warning)
-                        }
-                    }
-                    if (pausedTasks.isNotEmpty()) {
-                        TextButton(onClick = { container.offlineManager.resumeAll() }) {
-                            Text("全部继续", color = colors.accent)
-                        }
-                    }
+    fun openRecord(rec: OfflineFileRecord) {
+        val file = container.offlineManager.localFile(rec)
+        if (file != null && file.exists()) {
+            onOpenLocalRecord(rec, file)
+        } else {
+            onShowMessage("本地离线文件已丢失")
+        }
+    }
+
+    fun saveRecordToGallery(rec: OfflineFileRecord) {
+        val file = container.offlineManager.localFile(rec)
+        if (file == null || !file.exists()) {
+            onShowMessage("本地文件不存在，无法导出")
+        } else {
+            scope.launch {
+                val res = container.offlineManager.saveFileToGallery(
+                    file = file,
+                    displayName = rec.name,
+                    isVideo = rec.isVideo,
+                )
+                res.onSuccess {
+                    onShowMessage("已保存到系统相册：${rec.name}")
+                }.onFailure { err ->
+                    onShowMessage("保存相册失败：${err.message ?: "未知错误"}")
                 }
-            }
-
-            items(items = activeTasks, key = { "active_${it.id}" }) { task ->
-                ActiveDownloadRow(
-                    task = task,
-                    onPause = { container.offlineManager.pauseDownload(task.id) },
-                    onCancel = { container.offlineManager.cancelDownload(task.id) },
-                )
-            }
-
-            items(items = pausedTasks, key = { "paused_${it.id}" }) { paused ->
-                PausedDownloadRow(
-                    record = paused,
-                    onResume = { container.offlineManager.resumeDownload(paused.id) },
-                    onCancel = { container.offlineManager.cancelDownload(paused.id) },
-                )
             }
         }
+    }
 
-        // Completed library section
-        if (records.isNotEmpty()) {
-            item(key = "completed_header") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "已离线 (${records.size})",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.secondaryLabel,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = "占用 ${Formatters.formatBytes(totalDiskBytes)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.tertiaryLabel,
-                    )
+    fun shareRecord(rec: OfflineFileRecord) {
+        val file = container.offlineManager.localFile(rec)
+        if (file == null || !file.exists()) {
+            onShowMessage("本地文件不存在，无法分享")
+        } else {
+            runCatching {
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file,
+                )
+                val mime = PathUtils.mimeTypeForName(rec.name)
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_TITLE, rec.name)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(sendIntent, "分享 ${rec.name}"))
+            }.onFailure { err ->
+                onShowMessage("分享失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val cols = AdaptiveLayoutMath.cardListColumns(maxWidth.value.roundToInt())
+
+        if (cols >= 2) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(cols),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = layoutInfo.contentHorizontalPadding,
+                    end = layoutInfo.contentHorizontalPadding,
+                    top = 6.dp,
+                    bottom = bottomContentPadding,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // Active & paused downloads section
+                if (activeTasks.isNotEmpty() || pausedTasks.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "downloads_header") {
+                        OfflineDownloadsHeader(
+                            activeCount = activeTasks.size,
+                            pausedCount = pausedTasks.size,
+                            onPauseAll = { container.offlineManager.pauseAll() },
+                            onResumeAll = { container.offlineManager.resumeAll() },
+                        )
+                    }
+
+                    items(items = activeTasks, key = { "active_${it.id}" }) { task ->
+                        ActiveDownloadRow(
+                            task = task,
+                            onPause = { container.offlineManager.pauseDownload(task.id) },
+                            onCancel = { container.offlineManager.cancelDownload(task.id) },
+                        )
+                    }
+
+                    items(items = pausedTasks, key = { "paused_${it.id}" }) { paused ->
+                        PausedDownloadRow(
+                            record = paused,
+                            onResume = { container.offlineManager.resumeDownload(paused.id) },
+                            onCancel = { container.offlineManager.cancelDownload(paused.id) },
+                        )
+                    }
+                }
+
+                // Completed library section
+                if (records.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "completed_header") {
+                        OfflineCompletedHeader(
+                            completedCount = records.size,
+                            totalDiskBytes = totalDiskBytes,
+                        )
+                    }
+
+                    items(items = records, key = { "done_${it.id}" }) { rec ->
+                        CompletedOfflineRow(
+                            record = rec,
+                            onOpen = { openRecord(rec) },
+                            onSaveToGallery = { saveRecordToGallery(rec) },
+                            onShare = { shareRecord(rec) },
+                            onDelete = { deleteCandidate = rec },
+                        )
+                    }
                 }
             }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 14.dp,
+                    end = 14.dp,
+                    top = 6.dp,
+                    bottom = bottomContentPadding,
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // Active & paused downloads section
+                if (activeTasks.isNotEmpty() || pausedTasks.isNotEmpty()) {
+                    item(key = "downloads_header") {
+                        OfflineDownloadsHeader(
+                            activeCount = activeTasks.size,
+                            pausedCount = pausedTasks.size,
+                            onPauseAll = { container.offlineManager.pauseAll() },
+                            onResumeAll = { container.offlineManager.resumeAll() },
+                        )
+                    }
 
-            items(items = records, key = { "done_${it.id}" }) { rec ->
-                CompletedOfflineRow(
-                    record = rec,
-                    onOpen = {
-                        val file = container.offlineManager.localFile(rec)
-                        if (file != null && file.exists()) {
-                            onOpenLocalRecord(rec, file)
-                        } else {
-                            onShowMessage("本地离线文件已丢失")
-                        }
-                    },
-                    onSaveToGallery = {
-                        val file = container.offlineManager.localFile(rec)
-                        if (file == null || !file.exists()) {
-                            onShowMessage("本地文件不存在，无法导出")
-                        } else {
-                            scope.launch {
-                                val res = container.offlineManager.saveFileToGallery(
-                                    file = file,
-                                    displayName = rec.name,
-                                    isVideo = rec.isVideo,
-                                )
-                                res.onSuccess {
-                                    onShowMessage("已保存到系统相册：${rec.name}")
-                                }.onFailure { err ->
-                                    onShowMessage("保存相册失败：${err.message ?: "未知错误"}")
-                                }
-                            }
-                        }
-                    },
-                    onShare = {
-                        val file = container.offlineManager.localFile(rec)
-                        if (file == null || !file.exists()) {
-                            onShowMessage("本地文件不存在，无法分享")
-                        } else {
-                            runCatching {
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    file,
-                                )
-                                val mime = PathUtils.mimeTypeForName(rec.name)
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = mime
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    putExtra(Intent.EXTRA_TITLE, rec.name)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(sendIntent, "分享 ${rec.name}"))
-                            }.onFailure { err ->
-                                onShowMessage("分享失败：${err.message ?: "未知错误"}")
-                            }
-                        }
-                    },
-                    onDelete = { deleteCandidate = rec },
-                )
+                    items(items = activeTasks, key = { "active_${it.id}" }) { task ->
+                        ActiveDownloadRow(
+                            task = task,
+                            onPause = { container.offlineManager.pauseDownload(task.id) },
+                            onCancel = { container.offlineManager.cancelDownload(task.id) },
+                        )
+                    }
+
+                    items(items = pausedTasks, key = { "paused_${it.id}" }) { paused ->
+                        PausedDownloadRow(
+                            record = paused,
+                            onResume = { container.offlineManager.resumeDownload(paused.id) },
+                            onCancel = { container.offlineManager.cancelDownload(paused.id) },
+                        )
+                    }
+                }
+
+                // Completed library section
+                if (records.isNotEmpty()) {
+                    item(key = "completed_header") {
+                        OfflineCompletedHeader(
+                            completedCount = records.size,
+                            totalDiskBytes = totalDiskBytes,
+                        )
+                    }
+
+                    items(items = records, key = { "done_${it.id}" }) { rec ->
+                        CompletedOfflineRow(
+                            record = rec,
+                            onOpen = { openRecord(rec) },
+                            onSaveToGallery = { saveRecordToGallery(rec) },
+                            onShare = { shareRecord(rec) },
+                            onDelete = { deleteCandidate = rec },
+                        )
+                    }
+                }
             }
         }
     }
@@ -281,6 +332,65 @@ fun OfflineSection(
                     Text("取消")
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun OfflineDownloadsHeader(
+    activeCount: Int,
+    pausedCount: Int,
+    onPauseAll: () -> Unit,
+    onResumeAll: () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "下载队列 (${activeCount + pausedCount})",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.secondaryLabel,
+            modifier = Modifier.weight(1f),
+        )
+        if (activeCount > 0) {
+            TextButton(onClick = onPauseAll) {
+                Text("全部暂停", color = colors.warning)
+            }
+        }
+        if (pausedCount > 0) {
+            TextButton(onClick = onResumeAll) {
+                Text("全部继续", color = colors.accent)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfflineCompletedHeader(
+    completedCount: Int,
+    totalDiskBytes: Long,
+) {
+    val colors = LocalOpenListColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "已离线 ($completedCount)",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.secondaryLabel,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = "占用 ${Formatters.formatBytes(totalDiskBytes)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.tertiaryLabel,
         )
     }
 }

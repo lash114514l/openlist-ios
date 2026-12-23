@@ -30,16 +30,20 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -91,6 +95,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -156,6 +161,7 @@ import com.openlist.android.ui.theme.IosPurpleDark
 import com.openlist.android.ui.theme.IosSystemBlueDark
 import com.openlist.android.ui.theme.IosTealDark
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.OpenListTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -236,6 +242,7 @@ private fun VideoPlayerContent(
     val configuration = LocalConfiguration.current
     val scope = rememberCoroutineScope()
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by container.appState.settings.collectAsState()
@@ -520,15 +527,17 @@ private fun VideoPlayerContent(
         }
     }
 
-    // Fullscreen landscape orientation + immersive system bars
-    DisposableEffect(activity, view, isFullscreen) {
+    // Fullscreen landscape orientation (phones only) + immersive system bars
+    DisposableEffect(activity, view, isFullscreen, layoutInfo.isTabletDevice) {
         val window = activity?.window
         if (window != null) {
             val insetsController = WindowCompat.getInsetsController(window, view)
             insetsController.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             if (isFullscreen) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                if (!layoutInfo.isTabletDevice) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
                 insetsController.hide(WindowInsetsCompat.Type.systemBars())
             } else {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -922,89 +931,15 @@ private fun VideoPlayerContent(
         }
     }
 
-    // Main root UI
-    Box(modifier = Modifier.fillMaxSize()) {
-        AmbientGlassBackground()
+    val latestCanEnterPiP by rememberUpdatedState(canEnterPiP)
 
-        val theaterBoxModifier = if (isFullscreen || isInPiPMode) {
-            Modifier.fillMaxSize()
-        } else {
-            Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-        }
-
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Portrait top navigation header (hidden in fullscreen and PiP)
-            if (!isFullscreen && !isInPiPMode) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    TheaterGlassCircleButton(
-                        size = 38.dp,
-                        onClick = {
-                            saveWatchProgress(forceImmediate = true)
-                            onDismiss()
-                        },
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "返回",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = currentObj.name,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.label,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = if (effectivePlaylist.size > 1) {
-                                "${server.displayName} · 第 ${currentIndex + 1} / ${effectivePlaylist.size} 集"
-                            } else {
-                                server.displayName
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.secondaryLabel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (resolvedSource?.isHlsTranscode == true) {
-                        val profileText = resolvedSource?.transcodeProfile?.ifBlank { "HLS" } ?: "HLS"
-                        PlayerStatusBadge(
-                            text = "HLS · $profileText",
-                            tint = IosOrangeDark,
-                            icon = Icons.Rounded.AutoAwesome,
-                        )
-                    } else if (resolvedSource?.isCrypt == true) {
-                        PlayerStatusBadge(
-                            text = "加密直连",
-                            tint = IosPurpleDark,
-                            icon = Icons.Rounded.Lock,
-                        )
-                    } else if (resolvedSource?.isLocalFile == true) {
-                        PlayerStatusBadge(
-                            text = "离线本地",
-                            tint = IosGreenDark,
-                            icon = Icons.Rounded.OfflinePin,
-                        )
-                    }
-                }
-            }
-
-            // Video Theater Surface
+    // Single hoisted PlayerView theater surface so layout transitions (phone/tablet/two-pane/fullscreen)
+    // never recreate or flicker the underlying Media3 SurfaceView.
+    val theaterSurface = remember(exoPlayer) {
+        movableContentOf<Modifier> { surfaceModifier ->
+            val surfaceColors = LocalOpenListColors.current
             Box(
-                modifier = theaterBoxModifier.background(Color.Black),
+                modifier = surfaceModifier.background(Color.Black),
                 contentAlignment = Alignment.Center,
             ) {
                 AndroidView(
@@ -1033,7 +968,7 @@ private fun VideoPlayerContent(
 
                 // Gesture & HUD overlay (automatically hides chrome in PiP)
                 TheaterGestureOverlay(
-                    title = currentObj.name,
+                    title = latestCurrentObj.name,
                     isPlaying = isPlaying,
                     currentSeconds = currentSeconds,
                     durationSeconds = durationSeconds,
@@ -1043,7 +978,7 @@ private fun VideoPlayerContent(
                     isFullscreen = isFullscreen,
                     isUsingTranscode = resolvedSource?.isHlsTranscode == true,
                     transcodeProfile = resolvedSource?.transcodeProfile.orEmpty(),
-                    canEnterPiP = canEnterPiP,
+                    canEnterPiP = latestCanEnterPiP,
                     isInPiPMode = isInPiPMode,
                     onTogglePlayPause = {
                         if (exoPlayer.isPlaying) {
@@ -1163,7 +1098,7 @@ private fun VideoPlayerContent(
                             Icon(
                                 imageVector = Icons.Rounded.ErrorOutline,
                                 contentDescription = null,
-                                tint = colors.danger,
+                                tint = surfaceColors.danger,
                                 modifier = Modifier.size(34.dp),
                             )
                             Text(
@@ -1218,138 +1153,333 @@ private fun VideoPlayerContent(
                     }
                 }
             }
+        }
+    }
 
-            // Portrait Split Below-Video Scrollable Cards (matching iOS AVVideoPlayerView)
+    val renderVideoDetailCards: @Composable (includeStoryboard: Boolean, includeInlinePlaylist: Boolean) -> Unit = { includeStoryboard, includeInlinePlaylist ->
+        // 1. Metadata & Actions Card
+        VideoInfoAndActionsCard(
+            title = currentObj.name,
+            fileSize = resolvedSource?.effectiveSize?.takeIf { it > 0L } ?: currentObj.size,
+            provider = resolvedSource?.provider.orEmpty(),
+            isHlsTranscode = resolvedSource?.isHlsTranscode == true,
+            transcodeProfile = resolvedSource?.transcodeProfile.orEmpty(),
+            isCrypt = resolvedSource?.isCrypt == true,
+            isLocalFile = resolvedSource?.isLocalFile == true,
+            playlistIndex = currentIndex,
+            playlistCount = effectivePlaylist.size,
+            isFavorite = isFavorite,
+            isOfflineDownloaded = isOfflineDownloaded,
+            isOfflineDownloading = isOfflineDownloading,
+            isSavingToGallery = isSavingToGallery,
+            isPreparingShare = isPreparingShare,
+            onToggleFavorite = {
+                scope.launch {
+                    val nowFav = container.appState.toggleFavorite(server, currentPath, currentObj)
+                    snackbarHostState.showSnackbar(if (nowFav) "已加入收藏" else "已取消收藏")
+                }
+            },
+            onDownloadOffline = {
+                if (isOfflineDownloaded) {
+                    scope.launch { snackbarHostState.showSnackbar("该视频已离线缓存") }
+                } else if (isOfflineDownloading) {
+                    scope.launch { snackbarHostState.showSnackbar("正在后台离线下载中") }
+                } else {
+                    val folderPwd = container.appState.folderPassword(server.id, currentPath)
+                    container.offlineManager.enqueue(server, currentPath, currentObj, folderPwd)
+                    scope.launch { snackbarHostState.showSnackbar("已加入离线下载队列") }
+                }
+            },
+            onSaveToGallery = { saveVideoToGallery() },
+            onCopyLink = { copyDirectLink(resolvedSource?.externalUrl, "视频直链") },
+            onShare = { shareCurrentVideo() },
+        )
+
+        // 2. Prev / Next Episode + Playlist Card (with inline list in two-pane right inspector)
+        if (effectivePlaylist.size > 1) {
+            EpisodeNavigationCard(
+                currentIndex = currentIndex,
+                totalCount = effectivePlaylist.size,
+                onPrevious = { switchToIndex(currentIndex - 1) },
+                onNext = { switchToIndex(currentIndex + 1) },
+                onOpenPlaylist = { showPlaylistSheet = true },
+            )
+            if (includeInlinePlaylist) {
+                InlinePlaylistCard(
+                    playlist = effectivePlaylist,
+                    currentIndex = currentIndex,
+                    onSelectIndex = { idx -> switchToIndex(idx) },
+                )
+            }
+        }
+
+        // 3. Storyboard Keyframe Strip (5 frames @ 10/28/48/68/86%)
+        if (includeStoryboard) {
+            StoryboardStrip(
+                frames = storyboardFrames,
+                isLoading = isLoadingStoryboard,
+                onSeekTo = { targetSec ->
+                    exoPlayer.seekTo((targetSec * 1000.0).toLong().coerceAtLeast(0L))
+                    currentSeconds = targetSec
+                },
+            )
+        }
+
+        // 4. External Subtitle Card (.srt / .vtt tracks + ±0.5s offset controls)
+        if (subtitleCandidates.isNotEmpty()) {
+            ExternalSubtitleCard(
+                candidates = subtitleCandidates,
+                selectedId = selectedSubtitleId,
+                isLoading = isLoadingSubtitle,
+                errorMessage = subtitleError,
+                offsetSeconds = subtitleOffsetSeconds,
+                onSelectSubtitle = { id -> selectedSubtitleId = id },
+                onAdjustOffset = { delta ->
+                    subtitleOffsetSeconds = (subtitleOffsetSeconds + delta).coerceIn(-30.0, 30.0)
+                },
+                onResetOffset = { subtitleOffsetSeconds = 0.0 },
+            )
+        }
+
+        // 5. External Player Launcher Card
+        ExternalPlayerCard(
+            externalUrl = resolvedSource?.externalUrl,
+            title = currentObj.name,
+            onLaunchPlayer = { app ->
+                val urlToLaunch = resolvedSource?.externalUrl ?: resolvedSource?.playbackUrl.orEmpty()
+                val res = ExternalPlayerLauncher.launch(
+                    context = context,
+                    app = app,
+                    url = urlToLaunch,
+                    title = currentObj.name,
+                )
+                res.onSuccess {
+                    if (exoPlayer.isPlaying) {
+                        exoPlayer.pause()
+                    }
+                }.onFailure { err ->
+                    scope.launch {
+                        snackbarHostState.showSnackbar(err.message ?: "无法唤起外部播放器")
+                    }
+                }
+            },
+        )
+
+        // 6. Related Files Card
+        val relatedFiles = resolvedSource?.relatedFiles.orEmpty()
+        if (relatedFiles.isNotEmpty()) {
+            RelatedFilesCard(
+                related = relatedFiles,
+                serverBase = serverBase,
+                parentDir = PathUtils.parentPath(currentPath),
+                isCryptDirectory = resolvedSource?.isCrypt == true,
+                onCopyRelatedLink = { rel ->
+                    if (resolvedSource?.isCrypt == true) {
+                        scope.launch { snackbarHostState.showSnackbar("加密目录文件不支持复制外部直链") }
+                    } else {
+                        val relPath = PathUtils.join(PathUtils.parentPath(currentPath), rel.name)
+                        val url = PathUtils.directFileUrl(serverBase, relPath, sign = rel.sign)
+                        copyDirectLink(url, "文件直链")
+                    }
+                },
+            )
+        }
+    }
+
+    val useTwoPaneVideo = layoutInfo.useTwoPaneVideoLayout && !isFullscreen && !isInPiPMode
+    val isTabletPortrait = layoutInfo.isTabletOrWide && !layoutInfo.useTwoPaneVideoLayout && !isFullscreen && !isInPiPMode
+
+    // Main root UI
+    Box(modifier = Modifier.fillMaxSize()) {
+        AmbientGlassBackground()
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top navigation header (hidden in fullscreen and PiP)
             if (!isFullscreen && !isInPiPMode) {
-                Column(
+                Row(
                     modifier = Modifier
-                        .weight(1f)
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 14.dp, vertical = 14.dp)
-                        .navigationBarsPadding(),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                        .statusBarsPadding()
+                        .padding(
+                            horizontal = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp,
+                            vertical = 8.dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    // 1. Metadata & Actions Card
-                    VideoInfoAndActionsCard(
-                        title = currentObj.name,
-                        fileSize = resolvedSource?.effectiveSize?.takeIf { it > 0L } ?: currentObj.size,
-                        provider = resolvedSource?.provider.orEmpty(),
-                        isHlsTranscode = resolvedSource?.isHlsTranscode == true,
-                        transcodeProfile = resolvedSource?.transcodeProfile.orEmpty(),
-                        isCrypt = resolvedSource?.isCrypt == true,
-                        isLocalFile = resolvedSource?.isLocalFile == true,
-                        playlistIndex = currentIndex,
-                        playlistCount = effectivePlaylist.size,
-                        isFavorite = isFavorite,
-                        isOfflineDownloaded = isOfflineDownloaded,
-                        isOfflineDownloading = isOfflineDownloading,
-                        isSavingToGallery = isSavingToGallery,
-                        isPreparingShare = isPreparingShare,
-                        onToggleFavorite = {
-                            scope.launch {
-                                val nowFav = container.appState.toggleFavorite(server, currentPath, currentObj)
-                                snackbarHostState.showSnackbar(if (nowFav) "已加入收藏" else "已取消收藏")
-                            }
+                    TheaterGlassCircleButton(
+                        size = 38.dp,
+                        onClick = {
+                            saveWatchProgress(forceImmediate = true)
+                            onDismiss()
                         },
-                        onDownloadOffline = {
-                            if (isOfflineDownloaded) {
-                                scope.launch { snackbarHostState.showSnackbar("该视频已离线缓存") }
-                            } else if (isOfflineDownloading) {
-                                scope.launch { snackbarHostState.showSnackbar("正在后台离线下载中") }
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = currentObj.name,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (effectivePlaylist.size > 1) {
+                                "${server.displayName} · 第 ${currentIndex + 1} / ${effectivePlaylist.size} 集"
                             } else {
-                                val folderPwd = container.appState.folderPassword(server.id, currentPath)
-                                container.offlineManager.enqueue(server, currentPath, currentObj, folderPwd)
-                                scope.launch { snackbarHostState.showSnackbar("已加入离线下载队列") }
-                            }
-                        },
-                        onSaveToGallery = { saveVideoToGallery() },
-                        onCopyLink = { copyDirectLink(resolvedSource?.externalUrl, "视频直链") },
-                        onShare = { shareCurrentVideo() },
-                    )
-
-                    // 2. Prev / Next Episode + Playlist Sheet Card
-                    if (effectivePlaylist.size > 1) {
-                        EpisodeNavigationCard(
-                            currentIndex = currentIndex,
-                            totalCount = effectivePlaylist.size,
-                            onPrevious = { switchToIndex(currentIndex - 1) },
-                            onNext = { switchToIndex(currentIndex + 1) },
-                            onOpenPlaylist = { showPlaylistSheet = true },
-                        )
-                    }
-
-                    // 3. Storyboard Keyframe Strip (5 frames @ 10/28/48/68/86%)
-                    StoryboardStrip(
-                        frames = storyboardFrames,
-                        isLoading = isLoadingStoryboard,
-                        onSeekTo = { targetSec ->
-                            exoPlayer.seekTo((targetSec * 1000.0).toLong().coerceAtLeast(0L))
-                            currentSeconds = targetSec
-                        },
-                    )
-
-                    // 4. External Subtitle Card (.srt / .vtt tracks + ±0.5s offset controls)
-                    if (subtitleCandidates.isNotEmpty()) {
-                        ExternalSubtitleCard(
-                            candidates = subtitleCandidates,
-                            selectedId = selectedSubtitleId,
-                            isLoading = isLoadingSubtitle,
-                            errorMessage = subtitleError,
-                            offsetSeconds = subtitleOffsetSeconds,
-                            onSelectSubtitle = { id -> selectedSubtitleId = id },
-                            onAdjustOffset = { delta ->
-                                subtitleOffsetSeconds = (subtitleOffsetSeconds + delta).coerceIn(-30.0, 30.0)
+                                server.displayName
                             },
-                            onResetOffset = { subtitleOffsetSeconds = 0.0 },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.secondaryLabel,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    if (resolvedSource?.isHlsTranscode == true) {
+                        val profileText = resolvedSource?.transcodeProfile?.ifBlank { "HLS" } ?: "HLS"
+                        PlayerStatusBadge(
+                            text = "HLS · $profileText",
+                            tint = IosOrangeDark,
+                            icon = Icons.Rounded.AutoAwesome,
+                        )
+                    } else if (resolvedSource?.isCrypt == true) {
+                        PlayerStatusBadge(
+                            text = "加密直连",
+                            tint = IosPurpleDark,
+                            icon = Icons.Rounded.Lock,
+                        )
+                    } else if (resolvedSource?.isLocalFile == true) {
+                        PlayerStatusBadge(
+                            text = "离线本地",
+                            tint = IosGreenDark,
+                            icon = Icons.Rounded.OfflinePin,
+                        )
+                    }
+                }
+            }
 
-                    // 5. External Player Launcher Card
-                    ExternalPlayerCard(
-                        externalUrl = resolvedSource?.externalUrl,
-                        title = currentObj.name,
-                        onLaunchPlayer = { app ->
-                            val urlToLaunch = resolvedSource?.externalUrl ?: resolvedSource?.playbackUrl.orEmpty()
-                            val res = ExternalPlayerLauncher.launch(
-                                context = context,
-                                app = app,
-                                url = urlToLaunch,
-                                title = currentObj.name,
+            when {
+                isFullscreen || isInPiPMode -> {
+                    theaterSurface(Modifier.fillMaxSize())
+                }
+
+                useTwoPaneVideo -> {
+                    // iPadOS Landscape Two-Pane Theater: Left theater + storyboard, Right scrollable inspector
+                    val inspectorWidth = when {
+                        layoutInfo.widthDp >= 1160.dp -> 400.dp
+                        layoutInfo.widthDp >= 980.dp -> 368.dp
+                        else -> 340.dp
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .navigationBarsPadding(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .padding(start = 16.dp, end = 12.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color.Black),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                theaterSurface(Modifier.fillMaxSize())
+                            }
+
+                            StoryboardStrip(
+                                frames = storyboardFrames,
+                                isLoading = isLoadingStoryboard,
+                                onSeekTo = { targetSec ->
+                                    exoPlayer.seekTo((targetSec * 1000.0).toLong().coerceAtLeast(0L))
+                                    currentSeconds = targetSec
+                                },
                             )
-                            res.onSuccess {
-                                if (exoPlayer.isPlaying) {
-                                    exoPlayer.pause()
-                                }
-                            }.onFailure { err ->
-                                scope.launch {
-                                    snackbarHostState.showSnackbar(err.message ?: "无法唤起外部播放器")
-                                }
-                            }
-                        },
-                    )
+                        }
 
-                    // 6. Related Files Card
-                    val relatedFiles = resolvedSource?.relatedFiles.orEmpty()
-                    if (relatedFiles.isNotEmpty()) {
-                        RelatedFilesCard(
-                            related = relatedFiles,
-                            serverBase = serverBase,
-                            parentDir = PathUtils.parentPath(currentPath),
-                            isCryptDirectory = resolvedSource?.isCrypt == true,
-                            onCopyRelatedLink = { rel ->
-                                if (resolvedSource?.isCrypt == true) {
-                                    scope.launch { snackbarHostState.showSnackbar("加密目录文件不支持复制外部直链") }
-                                } else {
-                                    val relPath = PathUtils.join(PathUtils.parentPath(currentPath), rel.name)
-                                    val url = PathUtils.directFileUrl(serverBase, relPath, sign = rel.sign)
-                                    copyDirectLink(url, "文件直链")
-                                }
-                            },
+                        Column(
+                            modifier = Modifier
+                                .width(inspectorWidth)
+                                .fillMaxHeight()
+                                .verticalScroll(rememberScrollState())
+                                .padding(end = 16.dp, bottom = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            renderVideoDetailCards(false, true)
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
+                    }
+                }
+
+                isTabletPortrait -> {
+                    // Tablet Portrait: height-constrained 16:9 theater + centered 760dp detail cards
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        theaterSurface(
+                            Modifier
+                                .heightIn(max = layoutInfo.heightDp * 0.46f)
+                                .aspectRatio(16f / 9f, matchHeightConstraintsFirst = false),
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .navigationBarsPadding(),
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 760.dp)
+                                .padding(horizontal = 20.dp, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            renderVideoDetailCards(true, false)
+                            Spacer(modifier = Modifier.height(12.dp))
+                        }
+                    }
+                }
+
+                else -> {
+                    // Compact Phone Portrait (100% unchanged)
+                    theaterSurface(
+                        Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f),
+                    )
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 14.dp)
+                            .navigationBarsPadding(),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        renderVideoDetailCards(true, false)
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
                 }
             }
         }
@@ -1887,6 +2017,131 @@ private fun EpisodeNavigationCard(
                 onClick = onNext,
                 modifier = Modifier.weight(1f),
             )
+        }
+    }
+}
+
+@Composable
+private fun InlinePlaylistCard(
+    playlist: List<Pair<String, OpenListObject>>,
+    currentIndex: Int,
+    onSelectIndex: (Int) -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(currentIndex) {
+        if (currentIndex in playlist.indices) {
+            runCatching {
+                listState.animateScrollToItem((currentIndex - 1).coerceAtLeast(0))
+            }
+        }
+    }
+
+    GlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 18.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.List,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(17.dp),
+                )
+                Text(
+                    text = "剧集列表 (${playlist.size})",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.label,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${currentIndex + 1} / ${playlist.size}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = colors.secondaryLabel,
+                )
+            }
+
+            IosHairlineDivider(startIndent = 0.dp)
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 240.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                itemsIndexed(
+                    items = playlist,
+                    key = { idx, pair -> "$idx|${pair.first}" },
+                ) { idx, (_, epObj) ->
+                    val selected = idx == currentIndex
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (selected) colors.accent.copy(alpha = 0.18f) else Color.Transparent,
+                            )
+                            .clickable { onSelectIndex(idx) }
+                            .padding(horizontal = 8.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${idx + 1}",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = if (selected) colors.accent else colors.secondaryLabel,
+                            modifier = Modifier.width(24.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = epObj.name,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                color = if (selected) colors.accent else colors.label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (epObj.size > 0L) {
+                                Text(
+                                    text = Formatters.formatBytes(epObj.size),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                    color = colors.secondaryLabel,
+                                )
+                            }
+                        }
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "当前播放",
+                                tint = colors.accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    if (idx < playlist.lastIndex) {
+                        IosHairlineDivider(startIndent = 32.dp)
+                    }
+                }
+            }
         }
     }
 }

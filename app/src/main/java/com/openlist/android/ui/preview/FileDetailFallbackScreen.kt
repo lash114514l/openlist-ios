@@ -54,6 +54,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openlist.android.core.model.CryptDirectContext
@@ -70,6 +71,8 @@ import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSettingsRow
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -91,6 +94,7 @@ internal fun FileDetailFallbackScreen(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -196,15 +200,25 @@ internal fun FileDetailFallbackScreen(
                 },
             )
 
-            Column(
+            val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
+            val verticalPad = if (layoutInfo.isTabletOrWide) 24.dp else 18.dp
+            val readableMaxWidth = if (layoutInfo.isTabletOrWide) 600.dp else Dp.Unspecified
+
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(horizontal = 16.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                    .windowInsetsPadding(WindowInsets.navigationBars),
+                contentAlignment = Alignment.TopCenter,
             ) {
+                ReadableContentContainer(maxWidth = readableMaxWidth) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = horizontalPad, vertical = verticalPad),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                    ) {
                 // Hero Glass Card
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
@@ -453,6 +467,8 @@ internal fun FileDetailFallbackScreen(
                         value = Formatters.formatDate(obj.modifiedEpochMs),
                         showChevron = false,
                     )
+                }
+                    }
                 }
             }
         }

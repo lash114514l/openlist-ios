@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -80,11 +81,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openlist.android.core.model.CryptDirectContext
@@ -93,8 +94,10 @@ import com.openlist.android.core.model.ServerConfig
 import com.openlist.android.core.util.AppLogger
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.service.AppContainer
+import com.openlist.android.ui.theme.AdaptiveLayoutMath
 import com.openlist.android.ui.theme.FloatingGlassCapsule
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -124,7 +127,7 @@ private class PdfRenderEngine(
             mutex.withLock {
                 if (closed.get()) return@withLock null
                 pageCache.get(pageIndex)?.takeIf { !it.isRecycled }?.let { return@withLock it }
-                renderLocked(pageIndex, targetWidthPx.coerceIn(400, 2048))?.also { bmp ->
+                renderLocked(pageIndex, targetWidthPx.coerceIn(400, 2400))?.also { bmp ->
                     pageCache.put(pageIndex, bmp)
                 }
             }
@@ -189,12 +192,12 @@ internal fun PdfPreviewScreen(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
-    val targetPageWidthPx = remember(screenWidthDp, density) {
-        with(density) { (screenWidthDp.dp.toPx() * 1.5f).toInt().coerceIn(720, 1920) }
+    val targetPageWidthPx = remember(layoutInfo.widthDp, density.density) {
+        AdaptiveLayoutMath.pdfTargetWidthPx(layoutInfo.widthDp.value.toInt(), density.density)
     }
 
     var resolvedPdfFile by remember(localFile, path, directUrlOverride) {
@@ -209,7 +212,7 @@ internal fun PdfPreviewScreen(
 
     var renderEngine by remember { mutableStateOf<PdfRenderEngine?>(null) }
     var isSinglePageMode by remember { mutableStateOf(false) }
-    var showThumbnailStrip by remember { mutableStateOf(false) }
+    var showThumbnailStrip by remember(layoutInfo.isExpanded) { mutableStateOf(layoutInfo.isExpanded) }
     var currentPage by remember { mutableIntStateOf(0) }
 
     val offlineRecords by container.offlineManager.records.collectAsState()
@@ -496,6 +499,9 @@ internal fun PdfPreviewScreen(
                                 .weight(1f)
                                 .fillMaxWidth(),
                         ) {
+                            val pdfMaxPageWidth = if (layoutInfo.isTabletOrWide) 880.dp else Dp.Unspecified
+                            val pdfHorizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 12.dp
+
                             if (isSinglePageMode) {
                                 HorizontalPager(
                                     state = pagerState,
@@ -506,13 +512,15 @@ internal fun PdfPreviewScreen(
                                         engine = engine,
                                         pageIndex = pageIndex,
                                         targetWidthPx = targetPageWidthPx,
+                                        maxPageWidth = pdfMaxPageWidth,
                                     )
                                 }
                             } else {
                                 LazyColumn(
                                     state = listState,
                                     modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    contentPadding = PaddingValues(horizontal = pdfHorizontalPad, vertical = 14.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     items(
@@ -523,6 +531,7 @@ internal fun PdfPreviewScreen(
                                             engine = engine,
                                             pageIndex = pageIndex,
                                             targetWidthPx = targetPageWidthPx,
+                                            maxPageWidth = pdfMaxPageWidth,
                                         )
                                     }
                                 }
@@ -611,6 +620,7 @@ private fun PdfContinuousPageItem(
     engine: PdfRenderEngine,
     pageIndex: Int,
     targetWidthPx: Int,
+    maxPageWidth: Dp = Dp.Unspecified,
 ) {
     val colors = LocalOpenListColors.current
     var bitmap by remember(engine, pageIndex) { mutableStateOf<Bitmap?>(null) }
@@ -621,35 +631,46 @@ private fun PdfContinuousPageItem(
 
     val bmp = bitmap
     Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(elevation = 3.dp, shape = RoundedCornerShape(6.dp))
-            .clip(RoundedCornerShape(6.dp))
-            .background(Color.White),
+        modifier = Modifier.fillMaxWidth(),
         contentAlignment = Alignment.Center,
     ) {
-        if (bmp != null && !bmp.isRecycled) {
-            val ratio = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.4f, 2.5f)
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = "第 ${pageIndex + 1} 页",
-                contentScale = ContentScale.FillWidth,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(ratio),
-            )
+        val pageModifier = if (maxPageWidth != Dp.Unspecified) {
+            Modifier
+                .widthIn(max = maxPageWidth)
+                .fillMaxWidth()
         } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(0.707f),
-                contentAlignment = Alignment.Center,
-            ) {
-                CircularProgressIndicator(
-                    color = colors.accent,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(28.dp),
+            Modifier.fillMaxWidth()
+        }
+        Box(
+            modifier = pageModifier
+                .shadow(elevation = 3.dp, shape = RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color.White),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bmp != null && !bmp.isRecycled) {
+                val ratio = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.4f, 2.5f)
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "第 ${pageIndex + 1} 页",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(ratio),
                 )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(0.707f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(28.dp),
+                    )
+                }
             }
         }
     }
@@ -660,6 +681,7 @@ private fun PdfZoomablePageView(
     engine: PdfRenderEngine,
     pageIndex: Int,
     targetWidthPx: Int,
+    maxPageWidth: Dp = Dp.Unspecified,
 ) {
     val colors = LocalOpenListColors.current
     var bitmap by remember(engine, pageIndex) { mutableStateOf<Bitmap?>(null) }
@@ -710,12 +732,18 @@ private fun PdfZoomablePageView(
     ) {
         val bmp = bitmap
         if (bmp != null && !bmp.isRecycled) {
+            val imageSizeModifier = if (maxPageWidth != Dp.Unspecified) {
+                Modifier
+                    .widthIn(max = maxPageWidth)
+                    .fillMaxSize()
+            } else {
+                Modifier.fillMaxSize()
+            }
             Image(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = "第 ${pageIndex + 1} 页",
                 contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
+                modifier = imageSizeModifier
                     .graphicsLayer(
                         scaleX = scale,
                         scaleY = scale,

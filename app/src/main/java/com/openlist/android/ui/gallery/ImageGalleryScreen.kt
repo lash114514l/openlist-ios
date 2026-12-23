@@ -8,8 +8,10 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,6 +39,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -122,6 +126,7 @@ import com.openlist.android.ui.theme.IosOrangeDark
 import com.openlist.android.ui.theme.IosPurpleDark
 import com.openlist.android.ui.theme.IosSystemBlueDark
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.OpenListTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -209,6 +214,7 @@ private fun ImageGalleryContent(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
 
     val settings by container.appState.settings.collectAsState()
     val favorites by container.appState.favorites.collectAsState()
@@ -514,356 +520,394 @@ private fun ImageGalleryContent(
         }
     }
 
-    // Edge-to-edge black canvas
-    Box(
+    // Edge-to-edge black canvas (side-by-side with docked EXIF inspector on expanded tablets)
+    Row(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = backdropAlpha)),
     ) {
-        HorizontalPager(
-            state = pagerState,
-            userScrollEnabled = currentPageZoom <= 1.02f && !isDraggingToDismiss,
+        Box(
             modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    translationY = effectiveDismissY
-                    scaleX = dismissScale
-                    scaleY = dismissScale
-                },
-        ) { pageIdx ->
-            val (pagePath, pageObj) = normalizedImages[pageIdx]
-            val pageState = pageStates[pagePath] ?: GalleryPageState.Loading
-            val thumbBitmap = thumbBitmaps[pagePath]
+                .weight(1f)
+                .fillMaxHeight(),
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = currentPageZoom <= 1.02f && !isDraggingToDismiss,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationY = effectiveDismissY
+                        scaleX = dismissScale
+                        scaleY = dismissScale
+                    },
+            ) { pageIdx ->
+                val (pagePath, pageObj) = normalizedImages[pageIdx]
+                val pageState = pageStates[pagePath] ?: GalleryPageState.Loading
+                val thumbBitmap = thumbBitmaps[pagePath]
 
-            ZoomableGalleryPage(
-                path = pagePath,
-                item = pageObj,
-                pageState = pageState,
-                thumbnailBitmap = thumbBitmap,
-                coilImageLoader = coilImageLoader,
-                isActivePage = pageIdx == currentPage,
-                onZoomChanged = { zoom ->
-                    if (pageIdx == currentPage) {
-                        currentPageZoom = zoom
+                ZoomableGalleryPage(
+                    path = pagePath,
+                    item = pageObj,
+                    pageState = pageState,
+                    thumbnailBitmap = thumbBitmap,
+                    coilImageLoader = coilImageLoader,
+                    isActivePage = pageIdx == currentPage,
+                    onZoomChanged = { zoom ->
+                        if (pageIdx == currentPage) {
+                            currentPageZoom = zoom
+                        }
+                    },
+                    onSingleTap = {
+                        if (isSlideshowRunning) {
+                            isSlideshowRunning = false
+                        }
+                        showChrome = !showChrome
+                    },
+                    onPullDownDrag = { dy ->
+                        isDraggingToDismiss = true
+                        dismissDragOffsetY = dy.coerceAtLeast(0f)
+                    },
+                    onPullDownEnd = { finalDy ->
+                        isDraggingToDismiss = false
+                        if (finalDy >= dismissThresholdPx) {
+                            onDismiss()
+                        } else {
+                            dismissDragOffsetY = 0f
+                        }
+                    },
+                    onRetry = {
+                        scope.launch { ensureImageLoaded(pageIdx, forceReload = true) }
+                    },
+                )
+            }
+
+            // Top Glass Toolbar
+            AnimatedVisibility(
+                visible = showChrome && !isDraggingToDismiss,
+                enter = fadeIn() + slideInVertically { -it / 2 },
+                exit = fadeOut() + slideOutVertically { -it / 2 },
+                modifier = Modifier.align(Alignment.TopCenter),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = 0.80f),
+                                    Color.Black.copy(alpha = 0.36f),
+                                    Color.Transparent,
+                                ),
+                            ),
+                        )
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        GalleryGlassIconButton(
+                            icon = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            onClick = onDismiss,
+                        )
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = currentItem.name,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "${currentPage + 1} / ${normalizedImages.size}",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    color = Color.White.copy(alpha = 0.78f),
+                                )
+                                if (isCurrentCrypt) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(IosPurpleDark.copy(alpha = 0.25f))
+                                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Lock,
+                                            contentDescription = null,
+                                            tint = IosPurpleDark,
+                                            modifier = Modifier.size(10.dp),
+                                        )
+                                        Text(
+                                            text = "加密",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = IosPurpleDark,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        GalleryGlassIconButton(
+                            icon = if (isCurrentFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            contentDescription = if (isCurrentFavorite) "取消收藏" else "收藏",
+                            tint = if (isCurrentFavorite) IosOrangeDark else Color.White,
+                            onClick = {
+                                scope.launch {
+                                    val nowFav = container.appState.toggleFavorite(server, currentPath, currentItem)
+                                    snackbarHostState.showSnackbar(if (nowFav) "已加入收藏" else "已取消收藏")
+                                }
+                            },
+                        )
+                        GalleryGlassIconButton(
+                            icon = Icons.Rounded.Info,
+                            contentDescription = "EXIF 信息",
+                            tint = if (showExifSheet) IosSystemBlueDark else Color.White,
+                            onClick = { showExifSheet = !showExifSheet },
+                        )
+                        GalleryGlassIconButton(
+                            icon = Icons.Rounded.PhotoLibrary,
+                            contentDescription = "保存到相册",
+                            isBusy = isSavingToGallery,
+                            onClick = { saveCurrentToGallery() },
+                        )
+                        GalleryGlassIconButton(
+                            icon = Icons.Rounded.Share,
+                            contentDescription = "分享",
+                            isBusy = isPreparingShare,
+                            onClick = { shareCurrentImage() },
+                        )
                     }
-                },
-                onSingleTap = {
-                    if (isSlideshowRunning) {
-                        isSlideshowRunning = false
+                }
+            }
+
+            // Bottom Glass Toolbar + Filmstrip
+            AnimatedVisibility(
+                visible = showChrome && !isDraggingToDismiss,
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 },
+                modifier = Modifier.align(Alignment.BottomCenter),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.50f),
+                                    Color.Black.copy(alpha = 0.88f),
+                                ),
+                            ),
+                        )
+                        .navigationBarsPadding()
+                        .padding(bottom = 10.dp, top = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Column(
+                        modifier = if (layoutInfo.isTabletOrWide) {
+                            Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 760.dp)
+                        } else {
+                            Modifier.fillMaxWidth()
+                        },
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        // Collapsible Filmstrip LazyRow
+                        AnimatedVisibility(visible = showFilmstrip && normalizedImages.size > 1) {
+                            LazyRow(
+                                state = filmstripListState,
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                itemsIndexed(
+                                    items = normalizedImages,
+                                    key = { idx, pair -> "$idx|${pair.first}" },
+                                ) { idx, (thumbPath, _) ->
+                                    val isSelected = idx == currentPage
+                                    val bmp = thumbBitmaps[thumbPath]
+
+                                    LaunchedEffect(thumbPath) {
+                                        if (bmp == null) {
+                                            ensureThumbnailLoaded(idx)
+                                        }
+                                    }
+
+                                    val tileShape = RoundedCornerShape(8.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(if (isSelected) 54.dp else 46.dp)
+                                            .clip(tileShape)
+                                            .background(Color.White.copy(alpha = 0.10f))
+                                            .border(
+                                                width = if (isSelected) 2.dp else 0.5.dp,
+                                                color = if (isSelected) IosSystemBlueDark else Color.White.copy(alpha = 0.22f),
+                                                shape = tileShape,
+                                            )
+                                            .clickable {
+                                                scope.launch { pagerState.animateScrollToPage(idx) }
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (bmp != null) {
+                                            Image(
+                                                bitmap = bmp,
+                                                contentDescription = null,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        } else {
+                                            Text(
+                                                text = "${idx + 1}",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                color = Color.White.copy(alpha = 0.55f),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bottom Controls Bar
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (normalizedImages.size > 1) {
+                                GalleryGlassIconButton(
+                                    icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                    contentDescription = "上一张",
+                                    enabled = currentPage > 0,
+                                    onClick = {
+                                        if (currentPage > 0) {
+                                            scope.launch { pagerState.animateScrollToPage(currentPage - 1) }
+                                        }
+                                    },
+                                    size = 36.dp,
+                                )
+                                GalleryGlassIconButton(
+                                    icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = "下一张",
+                                    enabled = currentPage < normalizedImages.lastIndex,
+                                    onClick = {
+                                        if (currentPage < normalizedImages.lastIndex) {
+                                            scope.launch { pagerState.animateScrollToPage(currentPage + 1) }
+                                        }
+                                    },
+                                    size = 36.dp,
+                                )
+                                GalleryGlassIconButton(
+                                    icon = if (isSlideshowRunning) Icons.Rounded.Pause else Icons.Rounded.Slideshow,
+                                    contentDescription = if (isSlideshowRunning) "停止幻灯片" else "幻灯片播放",
+                                    tint = if (isSlideshowRunning) IosSystemBlueDark else Color.White,
+                                    onClick = {
+                                        isSlideshowRunning = !isSlideshowRunning
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(
+                                                if (isSlideshowRunning) {
+                                                    "幻灯片已开始（每 ${settings.slideshowIntervalSeconds.toInt().coerceAtLeast(1)} 秒）"
+                                                } else {
+                                                    "幻灯片已暂停"
+                                                },
+                                            )
+                                        }
+                                    },
+                                    size = 36.dp,
+                                )
+                                GalleryGlassIconButton(
+                                    icon = Icons.Rounded.Collections,
+                                    contentDescription = "胶片缩略图条",
+                                    tint = if (showFilmstrip) IosSystemBlueDark else Color.White,
+                                    onClick = { showFilmstrip = !showFilmstrip },
+                                    size = 36.dp,
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.weight(1f))
+
+                            // File size + pixel dimensions pill
+                            val dims = currentLoaded?.dimensions
+                            val metaText = buildString {
+                                if (currentItem.size > 0L) {
+                                    append(Formatters.formatBytes(currentItem.size))
+                                }
+                                if (dims != null) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append("${dims.first}×${dims.second}")
+                                }
+                            }
+                            if (metaText.isNotEmpty()) {
+                                Text(
+                                    text = metaText,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    color = Color.White.copy(alpha = 0.86f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.14f))
+                                        .border(0.5.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
                     }
-                    showChrome = !showChrome
-                },
-                onPullDownDrag = { dy ->
-                    isDraggingToDismiss = true
-                    dismissDragOffsetY = dy.coerceAtLeast(0f)
-                },
-                onPullDownEnd = { finalDy ->
-                    isDraggingToDismiss = false
-                    if (finalDy >= dismissThresholdPx) {
-                        onDismiss()
-                    } else {
-                        dismissDragOffsetY = 0f
-                    }
-                },
-                onRetry = {
-                    scope.launch { ensureImageLoaded(pageIdx, forceReload = true) }
-                },
+                }
+            }
+
+            // Snackbar Host
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = if (showChrome) 86.dp else 18.dp),
             )
         }
 
-        // Top Glass Toolbar
+        // Docked right-side EXIF inspector panel on expanded tablet windows
         AnimatedVisibility(
-            visible = showChrome && !isDraggingToDismiss,
-            enter = fadeIn() + slideInVertically { -it / 2 },
-            exit = fadeOut() + slideOutVertically { -it / 2 },
-            modifier = Modifier.align(Alignment.TopCenter),
+            visible = showExifSheet && layoutInfo.useTwoPaneDetailLayout,
+            enter = fadeIn() + expandHorizontally(expandFrom = Alignment.End),
+            exit = fadeOut() + shrinkHorizontally(shrinkTowards = Alignment.End),
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Black.copy(alpha = 0.80f),
-                                Color.Black.copy(alpha = 0.36f),
-                                Color.Transparent,
-                            ),
-                        ),
-                    )
-                    .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    GalleryGlassIconButton(
-                        icon = Icons.Rounded.Close,
-                        contentDescription = "关闭",
-                        onClick = onDismiss,
-                    )
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = currentItem.name,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = "${currentPage + 1} / ${normalizedImages.size}",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Medium,
-                                ),
-                                color = Color.White.copy(alpha = 0.78f),
-                            )
-                            if (isCurrentCrypt) {
-                                Row(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(IosPurpleDark.copy(alpha = 0.25f))
-                                        .padding(horizontal = 6.dp, vertical = 1.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        tint = IosPurpleDark,
-                                        modifier = Modifier.size(10.dp),
-                                    )
-                                    Text(
-                                        text = "加密",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                        color = IosPurpleDark,
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    GalleryGlassIconButton(
-                        icon = if (isCurrentFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                        contentDescription = if (isCurrentFavorite) "取消收藏" else "收藏",
-                        tint = if (isCurrentFavorite) IosOrangeDark else Color.White,
-                        onClick = {
-                            scope.launch {
-                                val nowFav = container.appState.toggleFavorite(server, currentPath, currentItem)
-                                snackbarHostState.showSnackbar(if (nowFav) "已加入收藏" else "已取消收藏")
-                            }
-                        },
-                    )
-                    GalleryGlassIconButton(
-                        icon = Icons.Rounded.Info,
-                        contentDescription = "EXIF 信息",
-                        onClick = { showExifSheet = true },
-                    )
-                    GalleryGlassIconButton(
-                        icon = Icons.Rounded.PhotoLibrary,
-                        contentDescription = "保存到相册",
-                        isBusy = isSavingToGallery,
-                        onClick = { saveCurrentToGallery() },
-                    )
-                    GalleryGlassIconButton(
-                        icon = Icons.Rounded.Share,
-                        contentDescription = "分享",
-                        isBusy = isPreparingShare,
-                        onClick = { shareCurrentImage() },
-                    )
-                }
-            }
+            ExifInspectorPanel(
+                filePath = currentPath,
+                item = currentItem,
+                exif = currentLoaded?.exif,
+                decodedDimensions = currentLoaded?.dimensions,
+                directUrl = currentLoaded?.directUrl,
+                isCrypt = isCurrentCrypt,
+                onFeedback = { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg) }
+                },
+                onDismiss = { showExifSheet = false },
+            )
         }
-
-        // Bottom Glass Toolbar + Filmstrip
-        AnimatedVisibility(
-            visible = showChrome && !isDraggingToDismiss,
-            enter = fadeIn() + slideInVertically { it / 2 },
-            exit = fadeOut() + slideOutVertically { it / 2 },
-            modifier = Modifier.align(Alignment.BottomCenter),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                Color.Black.copy(alpha = 0.50f),
-                                Color.Black.copy(alpha = 0.88f),
-                            ),
-                        ),
-                    )
-                    .navigationBarsPadding()
-                    .padding(bottom = 10.dp, top = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // Collapsible Filmstrip LazyRow
-                AnimatedVisibility(visible = showFilmstrip && normalizedImages.size > 1) {
-                    LazyRow(
-                        state = filmstripListState,
-                        contentPadding = PaddingValues(horizontal = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        itemsIndexed(
-                            items = normalizedImages,
-                            key = { idx, pair -> "$idx|${pair.first}" },
-                        ) { idx, (thumbPath, _) ->
-                            val isSelected = idx == currentPage
-                            val bmp = thumbBitmaps[thumbPath]
-
-                            LaunchedEffect(thumbPath) {
-                                if (bmp == null) {
-                                    ensureThumbnailLoaded(idx)
-                                }
-                            }
-
-                            val tileShape = RoundedCornerShape(8.dp)
-                            Box(
-                                modifier = Modifier
-                                    .size(if (isSelected) 54.dp else 46.dp)
-                                    .clip(tileShape)
-                                    .background(Color.White.copy(alpha = 0.10f))
-                                    .border(
-                                        width = if (isSelected) 2.dp else 0.5.dp,
-                                        color = if (isSelected) IosSystemBlueDark else Color.White.copy(alpha = 0.22f),
-                                        shape = tileShape,
-                                    )
-                                    .clickable {
-                                        scope.launch { pagerState.animateScrollToPage(idx) }
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                if (bmp != null) {
-                                    Image(
-                                        bitmap = bmp,
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
-                                } else {
-                                    Text(
-                                        text = "${idx + 1}",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                        color = Color.White.copy(alpha = 0.55f),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Bottom Controls Bar
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (normalizedImages.size > 1) {
-                        GalleryGlassIconButton(
-                            icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                            contentDescription = "上一张",
-                            enabled = currentPage > 0,
-                            onClick = {
-                                if (currentPage > 0) {
-                                    scope.launch { pagerState.animateScrollToPage(currentPage - 1) }
-                                }
-                            },
-                            size = 36.dp,
-                        )
-                        GalleryGlassIconButton(
-                            icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = "下一张",
-                            enabled = currentPage < normalizedImages.lastIndex,
-                            onClick = {
-                                if (currentPage < normalizedImages.lastIndex) {
-                                    scope.launch { pagerState.animateScrollToPage(currentPage + 1) }
-                                }
-                            },
-                            size = 36.dp,
-                        )
-                        GalleryGlassIconButton(
-                            icon = if (isSlideshowRunning) Icons.Rounded.Pause else Icons.Rounded.Slideshow,
-                            contentDescription = if (isSlideshowRunning) "停止幻灯片" else "幻灯片播放",
-                            tint = if (isSlideshowRunning) IosSystemBlueDark else Color.White,
-                            onClick = {
-                                isSlideshowRunning = !isSlideshowRunning
-                                scope.launch {
-                                    snackbarHostState.showSnackbar(
-                                        if (isSlideshowRunning) {
-                                            "幻灯片已开始（每 ${settings.slideshowIntervalSeconds.toInt().coerceAtLeast(1)} 秒）"
-                                        } else {
-                                            "幻灯片已暂停"
-                                        },
-                                    )
-                                }
-                            },
-                            size = 36.dp,
-                        )
-                        GalleryGlassIconButton(
-                            icon = Icons.Rounded.Collections,
-                            contentDescription = "胶片缩略图条",
-                            tint = if (showFilmstrip) IosSystemBlueDark else Color.White,
-                            onClick = { showFilmstrip = !showFilmstrip },
-                            size = 36.dp,
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.weight(1f))
-
-                    // File size + pixel dimensions pill
-                    val dims = currentLoaded?.dimensions
-                    val metaText = buildString {
-                        if (currentItem.size > 0L) {
-                            append(Formatters.formatBytes(currentItem.size))
-                        }
-                        if (dims != null) {
-                            if (isNotEmpty()) append(" · ")
-                            append("${dims.first}×${dims.second}")
-                        }
-                    }
-                    if (metaText.isNotEmpty()) {
-                        Text(
-                            text = metaText,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            color = Color.White.copy(alpha = 0.86f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.14f))
-                                .border(0.5.dp, Color.White.copy(alpha = 0.24f), CircleShape)
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
-                }
-            }
-        }
-
-        // Snackbar Host
-        SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = if (showChrome) 86.dp else 18.dp),
-        )
     }
 
-    // EXIF & Metadata Detail Sheet
-    if (showExifSheet) {
+    // EXIF & Metadata Detail Sheet (compact / medium windows)
+    if (showExifSheet && !layoutInfo.useTwoPaneDetailLayout) {
         ExifDetailSheet(
             filePath = currentPath,
             item = currentItem,

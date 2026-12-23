@@ -5,22 +5,29 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
@@ -38,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -68,9 +76,155 @@ fun ExifDetailSheet(
     onFeedback: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
-    val context = LocalContext.current
     val colors = LocalOpenListColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.cardBackground,
+        contentColor = colors.label,
+    ) {
+        ExifDetailContent(
+            filePath = filePath,
+            item = item,
+            exif = exif,
+            decodedDimensions = decodedDimensions,
+            directUrl = directUrl,
+            isCrypt = isCrypt,
+            onFeedback = onFeedback,
+            includeHeader = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding(),
+        )
+    }
+}
+
+/**
+ * Docked right-side iPadOS Photos-style translucent dark Liquid Glass inspector panel
+ * used on expanded tablet windows alongside the zoomable image canvas.
+ */
+@Composable
+fun ExifInspectorPanel(
+    filePath: String,
+    item: OpenListObject,
+    exif: ImageExifInfo?,
+    decodedDimensions: Pair<Int, Int>? = null,
+    directUrl: String? = null,
+    isCrypt: Boolean = false,
+    onFeedback: (String) -> Unit = {},
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalOpenListColors.current
+    val rimBrush = Brush.verticalGradient(
+        colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
+    )
+
+    Row(
+        modifier = modifier
+            .width(340.dp)
+            .fillMaxHeight()
+            .background(Color(0xEB14151A))
+            .background(colors.glassSurface),
+    ) {
+        // Leading specular hairline divider separating the docked inspector from the canvas
+        Box(
+            modifier = Modifier
+                .width(0.75.dp)
+                .fillMaxHeight()
+                .background(rimBrush),
+        )
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+        ) {
+            // Sticky Inspector Header with close button
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Info,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "图片信息与 EXIF",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = colors.label,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = item.name,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.secondaryLabel,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.12f))
+                        .border(0.6.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "关闭检查器",
+                        tint = Color.White,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            }
+
+            IosHairlineDivider(startIndent = 0.dp)
+
+            ExifDetailContent(
+                filePath = filePath,
+                item = item,
+                exif = exif,
+                decodedDimensions = decodedDimensions,
+                directUrl = directUrl,
+                isCrypt = isCrypt,
+                onFeedback = onFeedback,
+                includeHeader = false,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+            )
+        }
+    }
+}
+
+@Composable
+fun ExifDetailContent(
+    filePath: String,
+    item: OpenListObject,
+    exif: ImageExifInfo?,
+    decodedDimensions: Pair<Int, Int>? = null,
+    directUrl: String? = null,
+    isCrypt: Boolean = false,
+    onFeedback: (String) -> Unit = {},
+    includeHeader: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val colors = LocalOpenListColors.current
 
     val effectiveWidth = exif?.width ?: decodedDimensions?.first
     val effectiveHeight = exif?.height ?: decodedDimensions?.second
@@ -80,21 +234,14 @@ fun ExifDetailSheet(
         null
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.cardBackground,
-        contentColor = colors.label,
+    Column(
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(top = if (includeHeader) 0.dp else 14.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp)
-                .navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
+        if (includeHeader) {
             // Sheet Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -122,154 +269,154 @@ fun ExifDetailSheet(
                     )
                 }
             }
+        }
 
-            // 1. File Metadata Section
-            ExifSectionCard(
-                title = "文件信息",
-                icon = Icons.Rounded.Image,
-                iconTint = IosTealDark,
-            ) {
-                val rows = buildList {
-                    add("文件名" to item.name)
-                    add("路径" to filePath)
-                    if (resolutionText != null) {
-                        add("分辨率" to resolutionText)
-                    }
-                    if (item.size > 0L) {
-                        add("文件大小" to Formatters.formatBytes(item.size))
-                    }
-                    val modifiedMs = item.modifiedEpochMs
-                    if (modifiedMs > 0L) {
-                        add("修改时间" to Formatters.formatDate(modifiedMs))
-                    }
-                    if (isCrypt) {
-                        add("传输方式" to "Rclone Crypt 端到端加密")
-                    }
+        // 1. File Metadata Section
+        ExifSectionCard(
+            title = "文件信息",
+            icon = Icons.Rounded.Image,
+            iconTint = IosTealDark,
+        ) {
+            val rows = buildList {
+                add("文件名" to item.name)
+                add("路径" to filePath)
+                if (resolutionText != null) {
+                    add("分辨率" to resolutionText)
                 }
-                rows.forEachIndexed { idx, (label, value) ->
-                    ExifKeyValueRow(label = label, value = value)
-                    if (idx < rows.lastIndex) {
+                if (item.size > 0L) {
+                    add("文件大小" to Formatters.formatBytes(item.size))
+                }
+                val modifiedMs = item.modifiedEpochMs
+                if (modifiedMs > 0L) {
+                    add("修改时间" to Formatters.formatDate(modifiedMs))
+                }
+                if (isCrypt) {
+                    add("传输方式" to "Rclone Crypt 端到端加密")
+                }
+            }
+            rows.forEachIndexed { idx, (label, value) ->
+                ExifKeyValueRow(label = label, value = value)
+                if (idx < rows.lastIndex) {
+                    IosHairlineDivider()
+                }
+            }
+
+            if (!directUrl.isNullOrBlank() && !isCrypt) {
+                IosHairlineDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("图片直链", directUrl))
+                            onFeedback("已复制图片直链")
+                        }
+                        .padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "复制直链地址",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.accent,
+                    )
+                }
+            }
+        }
+
+        // 2. Camera & Shooting EXIF Details
+        val cameraRows = buildList {
+            if (exif != null) {
+                exif.camera?.let { add("相机型号" to it) }
+                exif.lens?.let { add("镜头" to it) }
+                exif.aperture?.let { add("光圈" to it) }
+                exif.shutter?.let { add("快门速度" to it) }
+                exif.iso?.let { add("ISO 感光度" to it) }
+                exif.focalLength?.let { add("焦距" to it) }
+                exif.dateTime?.let { add("拍摄时间" to it) }
+            }
+        }
+
+        if (cameraRows.isNotEmpty()) {
+            ExifSectionCard(
+                title = "拍摄参数",
+                icon = Icons.Rounded.CameraAlt,
+                iconTint = IosSystemBlueDark,
+            ) {
+                cameraRows.forEachIndexed { idx, (label, value) ->
+                    ExifKeyValueRow(label = label, value = value, monospaceValue = label in setOf("光圈", "快门速度", "ISO 感光度", "焦距", "拍摄时间"))
+                    if (idx < cameraRows.lastIndex) {
                         IosHairlineDivider()
                     }
                 }
-
-                if (!directUrl.isNullOrBlank() && !isCrypt) {
-                    IosHairlineDivider()
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                clipboard?.setPrimaryClip(ClipData.newPlainText("图片直链", directUrl))
-                                onFeedback("已复制图片直链")
-                            }
-                            .padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = "复制直链地址",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.accent,
-                        )
-                    }
-                }
             }
-
-            // 2. Camera & Shooting EXIF Details
-            val cameraRows = buildList {
-                if (exif != null) {
-                    exif.camera?.let { add("相机型号" to it) }
-                    exif.lens?.let { add("镜头" to it) }
-                    exif.aperture?.let { add("光圈" to it) }
-                    exif.shutter?.let { add("快门速度" to it) }
-                    exif.iso?.let { add("ISO 感光度" to it) }
-                    exif.focalLength?.let { add("焦距" to it) }
-                    exif.dateTime?.let { add("拍摄时间" to it) }
-                }
+        } else {
+            GlassCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 16.dp,
+            ) {
+                Text(
+                    text = "未检测到相机 EXIF 拍摄信息",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.secondaryLabel,
+                    modifier = Modifier.padding(14.dp),
+                )
             }
+        }
 
-            if (cameraRows.isNotEmpty()) {
-                ExifSectionCard(
-                    title = "拍摄参数",
-                    icon = Icons.Rounded.CameraAlt,
-                    iconTint = IosSystemBlueDark,
-                ) {
-                    cameraRows.forEachIndexed { idx, (label, value) ->
-                        ExifKeyValueRow(label = label, value = value, monospaceValue = label in setOf("光圈", "快门速度", "ISO 感光度", "焦距", "拍摄时间"))
-                        if (idx < cameraRows.lastIndex) {
-                            IosHairlineDivider()
+        // 3. GPS Coordinates Card + Open in Maps button
+        if (exif != null && exif.hasCoordinates) {
+            val lat = exif.latitude ?: 0.0
+            val lon = exif.longitude ?: 0.0
+            val coordsText = String.format(Locale.US, "%.6f, %.6f", lat, lon)
+
+            ExifSectionCard(
+                title = "拍摄地点",
+                icon = Icons.Rounded.LocationOn,
+                iconTint = IosGreenDark,
+            ) {
+                ExifKeyValueRow(
+                    label = "GPS 坐标",
+                    value = coordsText,
+                    monospaceValue = true,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        val geoUri = Uri.parse("geo:$lat,$lon?q=$lat,$lon")
+                        val mapIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
-                    }
-                }
-            } else {
-                GlassCard(
+                        runCatching {
+                            context.startActivity(mapIntent)
+                        }.onFailure {
+                            onFeedback("未找到可打开地图的应用")
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 16.dp,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = Color.White,
+                    ),
                 ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Map,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "未检测到相机 EXIF 拍摄信息",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.secondaryLabel,
-                        modifier = Modifier.padding(14.dp),
+                        text = "在地图中查看",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     )
-                }
-            }
-
-            // 3. GPS Coordinates Card + Open in Maps button
-            if (exif != null && exif.hasCoordinates) {
-                val lat = exif.latitude ?: 0.0
-                val lon = exif.longitude ?: 0.0
-                val coordsText = String.format(Locale.US, "%.6f, %.6f", lat, lon)
-
-                ExifSectionCard(
-                    title = "拍摄地点",
-                    icon = Icons.Rounded.LocationOn,
-                    iconTint = IosGreenDark,
-                ) {
-                    ExifKeyValueRow(
-                        label = "GPS 坐标",
-                        value = coordsText,
-                        monospaceValue = true,
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Button(
-                        onClick = {
-                            val geoUri = Uri.parse("geo:$lat,$lon?q=$lat,$lon")
-                            val mapIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            runCatching {
-                                context.startActivity(mapIntent)
-                            }.onFailure {
-                                onFeedback("未找到可打开地图的应用")
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent,
-                            contentColor = Color.White,
-                        ),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Map,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "在地图中查看",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        )
-                    }
                 }
             }
         }

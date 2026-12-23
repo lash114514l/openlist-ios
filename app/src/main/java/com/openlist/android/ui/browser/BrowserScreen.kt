@@ -23,6 +23,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -126,6 +128,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -145,11 +148,13 @@ import com.openlist.android.data.network.OpenListApiError
 import com.openlist.android.service.AppContainer
 import com.openlist.android.service.AudioTrackItem
 import com.openlist.android.service.ExternalPlayerLauncher
+import com.openlist.android.ui.theme.AdaptiveLayoutMath
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.FloatingGlassCapsule
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -157,6 +162,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
  * Longest-prefix matcher for raw encrypted remote directories configured in [CryptProfile.remotePath].
@@ -277,6 +283,7 @@ fun BrowserScreen(
     onOpenServerSetup: (ServerConfig?) -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -847,6 +854,9 @@ fun BrowserScreen(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(
+                                start = if (layoutInfo.isTabletOrWide && !canGoUp && !isSelecting) 8.dp else 0.dp,
+                            ),
                         ) {
                             if (isCryptDir && !isSelecting) {
                                 Icon(
@@ -1091,6 +1101,9 @@ fun BrowserScreen(
                                 }
                             }
                         }
+                        if (layoutInfo.isTabletOrWide) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
                     },
                 )
             },
@@ -1106,7 +1119,7 @@ fun BrowserScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
@@ -1162,7 +1175,7 @@ fun BrowserScreen(
                     GlassCard(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp),
                         cornerRadius = 12.dp,
                         tint = colors.accent,
                     ) {
@@ -1196,7 +1209,7 @@ fun BrowserScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(colors.cardBackground)
                             .border(0.5.dp, colors.separator, RoundedCornerShape(12.dp))
@@ -1244,7 +1257,7 @@ fun BrowserScreen(
                 // Filter chips row with counts
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = layoutInfo.contentHorizontalPadding, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(BrowserFilter.entries) { filter ->
@@ -1287,276 +1300,334 @@ fun BrowserScreen(
                         .fillMaxSize()
                         .weight(1f),
                 ) {
-                    when {
-                        isLoading && rawObjects.isEmpty() -> {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    CircularProgressIndicator(color = colors.accent)
-                                    Spacer(modifier = Modifier.height(10.dp))
-                                    Text(
-                                        text = "正在加载目录...",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = colors.secondaryLabel,
-                                    )
-                                }
-                            }
-                        }
-                        errorMessage != null && rawObjects.isEmpty() -> {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(24.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                GlassCard(modifier = Modifier.fillMaxWidth()) {
-                                    Column(
-                                        modifier = Modifier.padding(20.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                    ) {
+                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                        val availableWidthDp = maxWidth.value.roundToInt()
+
+                        when {
+                            isLoading && rawObjects.isEmpty() -> {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        CircularProgressIndicator(color = colors.accent)
+                                        Spacer(modifier = Modifier.height(10.dp))
                                         Text(
-                                            text = "无法加载目录",
-                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                            color = colors.label,
-                                        )
-                                        Spacer(modifier = Modifier.height(6.dp))
-                                        Text(
-                                            text = errorMessage.orEmpty(),
-                                            style = MaterialTheme.typography.bodySmall,
+                                            text = "正在加载目录...",
+                                            style = MaterialTheme.typography.bodyMedium,
                                             color = colors.secondaryLabel,
                                         )
-                                        Spacer(modifier = Modifier.height(14.dp))
-                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    }
+                                }
+                            }
+                            errorMessage != null && rawObjects.isEmpty() -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(24.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    GlassCard(
+                                        modifier = Modifier
+                                            .widthIn(max = 480.dp)
+                                            .fillMaxWidth(),
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(20.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            Text(
+                                                text = "无法加载目录",
+                                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = colors.label,
+                                            )
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Text(
+                                                text = errorMessage.orEmpty(),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.secondaryLabel,
+                                            )
+                                            Spacer(modifier = Modifier.height(14.dp))
+                                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                TextButton(
+                                                    onClick = {
+                                                        forceServerRefresh = true
+                                                        reloadNonce++
+                                                    },
+                                                ) {
+                                                    Text("重试", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                                                }
+                                                if (canGoUp) {
+                                                    TextButton(onClick = { navigateUp() }) {
+                                                        Text("返回上级", color = colors.secondaryLabel)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            displayedObjects.isEmpty() -> {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text(
+                                            text = if (rawObjects.isEmpty()) "此目录为空" else "没有符合筛选条件的项目",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = colors.secondaryLabel,
+                                        )
+                                        if (selectedFilter != BrowserFilter.ALL || filterQuery.isNotEmpty()) {
+                                            Spacer(modifier = Modifier.height(8.dp))
                                             TextButton(
                                                 onClick = {
-                                                    forceServerRefresh = true
-                                                    reloadNonce++
+                                                    selectedFilter = BrowserFilter.ALL
+                                                    filterQuery = ""
                                                 },
                                             ) {
-                                                Text("重试", color = colors.accent, fontWeight = FontWeight.SemiBold)
-                                            }
-                                            if (canGoUp) {
-                                                TextButton(onClick = { navigateUp() }) {
-                                                    Text("返回上级", color = colors.secondaryLabel)
-                                                }
+                                                Text("重置筛选", color = colors.accent)
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        displayedObjects.isEmpty() -> {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text(
-                                        text = if (rawObjects.isEmpty()) "此目录为空" else "没有符合筛选条件的项目",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = colors.secondaryLabel,
-                                    )
-                                    if (selectedFilter != BrowserFilter.ALL || filterQuery.isNotEmpty()) {
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        TextButton(
+                            settings.layoutMode == BrowserLayoutMode.GRID -> {
+                                val compact = settings.compactMediaWall
+                                val cols = AdaptiveLayoutMath.browserGridColumns(
+                                    availableWidthDp = availableWidthDp,
+                                    userColumns = settings.gridColumnCount,
+                                    compactWall = compact,
+                                )
+                                val gridSpacing = if (compact) 4.dp else 12.dp
+                                val horizontalPad = if (compact) 4.dp else layoutInfo.contentHorizontalPadding
+
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(cols),
+                                    contentPadding = PaddingValues(
+                                        start = horizontalPad,
+                                        end = horizontalPad,
+                                        top = 6.dp,
+                                        bottom = bottomContentPadding + if (isSelecting) 72.dp else 0.dp,
+                                    ),
+                                    horizontalArrangement = Arrangement.spacedBy(gridSpacing),
+                                    verticalArrangement = Arrangement.spacedBy(gridSpacing),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(settings.gridColumnCount) {
+                                            detectTransformGestures { _, _, zoom, _ ->
+                                                if (zoom != 1f) {
+                                                    pinchAccumulator *= zoom
+                                                    if (pinchAccumulator >= 1.28f) {
+                                                        pinchAccumulator = 1f
+                                                        val nextCols = (settings.gridColumnCount - 1).coerceIn(2, 4)
+                                                        if (nextCols != settings.gridColumnCount) {
+                                                            container.appState.updateSettings {
+                                                                it.copy(gridColumnCount = nextCols)
+                                                            }
+                                                        }
+                                                    } else if (pinchAccumulator <= 0.76f) {
+                                                        pinchAccumulator = 1f
+                                                        val nextCols = (settings.gridColumnCount + 1).coerceIn(2, 4)
+                                                        if (nextCols != settings.gridColumnCount) {
+                                                            container.appState.updateSettings {
+                                                                it.copy(gridColumnCount = nextCols)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                ) {
+                                    if (headerText.isNotEmpty()) {
+                                        item(span = { GridItemSpan(maxLineSpan) }, key = "header_notice") {
+                                            CollapsibleMarkdownNoticeCard(
+                                                title = "目录公告",
+                                                icon = Icons.Rounded.Campaign,
+                                                tint = colors.accent,
+                                                body = headerText,
+                                                expanded = headerExpanded,
+                                                onToggle = { headerExpanded = !headerExpanded },
+                                                modifier = Modifier.padding(horizontal = if (compact) 10.dp else 0.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+
+                                    items(items = displayedObjects, key = { it.id }) { obj ->
+                                        val fullPath = PathUtils.join(currentPath, obj.wireName)
+                                        val hist = historyMap[fullPath]
+                                        val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
+                                            server.id,
+                                            obj.isFolder,
+                                            fullPath,
+                                        ) in favoriteKeySet
+                                        val isOffline = fullPath in offlinePathSet
+                                        val isSelected = obj.id in selectedIds
+                                        val siblingCover = coverPairing.videoToCoverPath[obj.id]
+
+                                        BrowserGridCell(
+                                            container = container,
+                                            server = server,
+                                            fullPath = fullPath,
+                                            obj = obj,
+                                            history = hist,
+                                            isFavorite = isFav,
+                                            isOffline = isOffline,
+                                            isSelecting = isSelecting,
+                                            isSelected = isSelected,
+                                            isCompactWall = compact,
+                                            siblingCoverPath = siblingCover,
+                                            thumbRefreshNonce = thumbRefreshNonce,
                                             onClick = {
-                                                selectedFilter = BrowserFilter.ALL
-                                                filterQuery = ""
-                                            },
-                                        ) {
-                                            Text("重置筛选", color = colors.accent)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        settings.layoutMode == BrowserLayoutMode.GRID -> {
-                            val cols = settings.gridColumnCount.coerceIn(2, 4)
-                            val compact = settings.compactMediaWall
-                            val gridSpacing = if (compact) 4.dp else 12.dp
-                            val horizontalPad = if (compact) 4.dp else 14.dp
-
-                            LazyVerticalGrid(
-                                columns = GridCells.Fixed(cols),
-                                contentPadding = PaddingValues(
-                                    start = horizontalPad,
-                                    end = horizontalPad,
-                                    top = 6.dp,
-                                    bottom = bottomContentPadding + if (isSelecting) 72.dp else 0.dp,
-                                ),
-                                horizontalArrangement = Arrangement.spacedBy(gridSpacing),
-                                verticalArrangement = Arrangement.spacedBy(gridSpacing),
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .pointerInput(settings.gridColumnCount) {
-                                        detectTransformGestures { _, _, zoom, _ ->
-                                            if (zoom != 1f) {
-                                                pinchAccumulator *= zoom
-                                                if (pinchAccumulator >= 1.28f) {
-                                                    pinchAccumulator = 1f
-                                                    val nextCols = (settings.gridColumnCount - 1).coerceIn(2, 4)
-                                                    if (nextCols != settings.gridColumnCount) {
-                                                        container.appState.updateSettings {
-                                                            it.copy(gridColumnCount = nextCols)
-                                                        }
-                                                    }
-                                                } else if (pinchAccumulator <= 0.76f) {
-                                                    pinchAccumulator = 1f
-                                                    val nextCols = (settings.gridColumnCount + 1).coerceIn(2, 4)
-                                                    if (nextCols != settings.gridColumnCount) {
-                                                        container.appState.updateSettings {
-                                                            it.copy(gridColumnCount = nextCols)
-                                                        }
-                                                    }
+                                                if (isSelecting) {
+                                                    selectedIds = if (isSelected) selectedIds - obj.id else selectedIds + obj.id
+                                                } else {
+                                                    openObject(obj)
                                                 }
-                                            }
-                                        }
-                                    },
-                            ) {
-                                if (headerText.isNotEmpty()) {
-                                    item(span = { GridItemSpan(cols) }, key = "header_notice") {
-                                        CollapsibleMarkdownNoticeCard(
-                                            title = "目录公告",
-                                            icon = Icons.Rounded.Campaign,
-                                            tint = colors.accent,
-                                            body = headerText,
-                                            expanded = headerExpanded,
-                                            onToggle = { headerExpanded = !headerExpanded },
-                                            modifier = Modifier.padding(horizontal = if (compact) 10.dp else 0.dp, vertical = 2.dp),
+                                            },
+                                            onLongClick = {
+                                                if (!isSelecting) {
+                                                    contextMenuTarget = obj
+                                                }
+                                            },
                                         )
                                     }
-                                }
 
-                                items(items = displayedObjects, key = { it.id }) { obj ->
-                                    val fullPath = PathUtils.join(currentPath, obj.wireName)
-                                    val hist = historyMap[fullPath]
-                                    val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
-                                        server.id,
-                                        obj.isFolder,
-                                        fullPath,
-                                    ) in favoriteKeySet
-                                    val isOffline = fullPath in offlinePathSet
-                                    val isSelected = obj.id in selectedIds
-                                    val siblingCover = coverPairing.videoToCoverPath[obj.id]
-
-                                    BrowserGridCell(
-                                        container = container,
-                                        server = server,
-                                        fullPath = fullPath,
-                                        obj = obj,
-                                        history = hist,
-                                        isFavorite = isFav,
-                                        isOffline = isOffline,
-                                        isSelecting = isSelecting,
-                                        isSelected = isSelected,
-                                        isCompactWall = compact,
-                                        siblingCoverPath = siblingCover,
-                                        thumbRefreshNonce = thumbRefreshNonce,
-                                        onClick = {
-                                            if (isSelecting) {
-                                                selectedIds = if (isSelected) selectedIds - obj.id else selectedIds + obj.id
-                                            } else {
-                                                openObject(obj)
-                                            }
-                                        },
-                                        onLongClick = {
-                                            if (!isSelecting) {
-                                                contextMenuTarget = obj
-                                            }
-                                        },
-                                    )
-                                }
-
-                                if (readmeText.isNotEmpty()) {
-                                    item(span = { GridItemSpan(cols) }, key = "readme_notice") {
-                                        CollapsibleMarkdownNoticeCard(
-                                            title = "README",
-                                            icon = Icons.Rounded.Description,
-                                            tint = colors.teal,
-                                            body = readmeText,
-                                            expanded = readmeExpanded,
-                                            onToggle = { readmeExpanded = !readmeExpanded },
-                                            modifier = Modifier.padding(horizontal = if (compact) 10.dp else 0.dp, vertical = 4.dp),
-                                        )
+                                    if (readmeText.isNotEmpty()) {
+                                        item(span = { GridItemSpan(maxLineSpan) }, key = "readme_notice") {
+                                            CollapsibleMarkdownNoticeCard(
+                                                title = "README",
+                                                icon = Icons.Rounded.Description,
+                                                tint = colors.teal,
+                                                body = readmeText,
+                                                expanded = readmeExpanded,
+                                                onToggle = { readmeExpanded = !readmeExpanded },
+                                                modifier = Modifier.padding(horizontal = if (compact) 10.dp else 0.dp, vertical = 4.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
-                        }
-                        else -> {
-                            LazyColumn(
-                                contentPadding = PaddingValues(
-                                    start = 14.dp,
-                                    end = 14.dp,
-                                    top = 6.dp,
-                                    bottom = bottomContentPadding + if (isSelecting) 72.dp else 0.dp,
-                                ),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxSize(),
-                            ) {
-                                if (headerText.isNotEmpty()) {
-                                    item(key = "header_notice") {
-                                        CollapsibleMarkdownNoticeCard(
-                                            title = "目录公告",
-                                            icon = Icons.Rounded.Campaign,
-                                            tint = colors.accent,
-                                            body = headerText,
-                                            expanded = headerExpanded,
-                                            onToggle = { headerExpanded = !headerExpanded },
+                            else -> {
+                                val listHorizontalPad = if (availableWidthDp >= 720) {
+                                    layoutInfo.contentHorizontalPadding
+                                } else {
+                                    14.dp
+                                }
+                                val showWideColumns = availableWidthDp >= 820
+
+                                LazyColumn(
+                                    contentPadding = PaddingValues(
+                                        start = listHorizontalPad,
+                                        end = listHorizontalPad,
+                                        top = 6.dp,
+                                        bottom = bottomContentPadding + if (isSelecting) 72.dp else 0.dp,
+                                    ),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    if (headerText.isNotEmpty()) {
+                                        item(key = "header_notice") {
+                                            CollapsibleMarkdownNoticeCard(
+                                                title = "目录公告",
+                                                icon = Icons.Rounded.Campaign,
+                                                tint = colors.accent,
+                                                body = headerText,
+                                                expanded = headerExpanded,
+                                                onToggle = { headerExpanded = !headerExpanded },
+                                            )
+                                        }
+                                    }
+
+                                    if (showWideColumns) {
+                                        item(key = "list_column_header") {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            ) {
+                                                if (isSelecting) {
+                                                    Spacer(modifier = Modifier.width(22.dp))
+                                                }
+                                                Spacer(modifier = Modifier.width(80.dp))
+                                                Text(
+                                                    text = "名称",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                    color = colors.tertiaryLabel,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                Text(
+                                                    text = "大小",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                    color = colors.tertiaryLabel,
+                                                    textAlign = TextAlign.End,
+                                                    modifier = Modifier.width(88.dp),
+                                                )
+                                                Text(
+                                                    text = "修改日期",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                    color = colors.tertiaryLabel,
+                                                    textAlign = TextAlign.End,
+                                                    modifier = Modifier.width(148.dp),
+                                                )
+                                                Spacer(modifier = Modifier.width(56.dp))
+                                            }
+                                        }
+                                    }
+
+                                    items(items = displayedObjects, key = { it.id }) { obj ->
+                                        val fullPath = PathUtils.join(currentPath, obj.wireName)
+                                        val hist = historyMap[fullPath]
+                                        val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
+                                            server.id,
+                                            obj.isFolder,
+                                            fullPath,
+                                        ) in favoriteKeySet
+                                        val isOffline = fullPath in offlinePathSet
+                                        val isSelected = obj.id in selectedIds
+                                        val siblingCover = coverPairing.videoToCoverPath[obj.id]
+
+                                        BrowserListRow(
+                                            container = container,
+                                            server = server,
+                                            fullPath = fullPath,
+                                            obj = obj,
+                                            history = hist,
+                                            isFavorite = isFav,
+                                            isOffline = isOffline,
+                                            isSelecting = isSelecting,
+                                            isSelected = isSelected,
+                                            siblingCoverPath = siblingCover,
+                                            thumbRefreshNonce = thumbRefreshNonce,
+                                            showWideColumns = showWideColumns,
+                                            onClick = {
+                                                if (isSelecting) {
+                                                    selectedIds = if (isSelected) selectedIds - obj.id else selectedIds + obj.id
+                                                } else {
+                                                    openObject(obj)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                if (!isSelecting) {
+                                                    contextMenuTarget = obj
+                                                }
+                                            },
                                         )
                                     }
-                                }
 
-                                items(items = displayedObjects, key = { it.id }) { obj ->
-                                    val fullPath = PathUtils.join(currentPath, obj.wireName)
-                                    val hist = historyMap[fullPath]
-                                    val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
-                                        server.id,
-                                        obj.isFolder,
-                                        fullPath,
-                                    ) in favoriteKeySet
-                                    val isOffline = fullPath in offlinePathSet
-                                    val isSelected = obj.id in selectedIds
-                                    val siblingCover = coverPairing.videoToCoverPath[obj.id]
-
-                                    BrowserListRow(
-                                        container = container,
-                                        server = server,
-                                        fullPath = fullPath,
-                                        obj = obj,
-                                        history = hist,
-                                        isFavorite = isFav,
-                                        isOffline = isOffline,
-                                        isSelecting = isSelecting,
-                                        isSelected = isSelected,
-                                        siblingCoverPath = siblingCover,
-                                        thumbRefreshNonce = thumbRefreshNonce,
-                                        onClick = {
-                                            if (isSelecting) {
-                                                selectedIds = if (isSelected) selectedIds - obj.id else selectedIds + obj.id
-                                            } else {
-                                                openObject(obj)
-                                            }
-                                        },
-                                        onLongClick = {
-                                            if (!isSelecting) {
-                                                contextMenuTarget = obj
-                                            }
-                                        },
-                                    )
-                                }
-
-                                if (readmeText.isNotEmpty()) {
-                                    item(key = "readme_notice") {
-                                        CollapsibleMarkdownNoticeCard(
-                                            title = "README",
-                                            icon = Icons.Rounded.Description,
-                                            tint = colors.teal,
-                                            body = readmeText,
-                                            expanded = readmeExpanded,
-                                            onToggle = { readmeExpanded = !readmeExpanded },
-                                        )
+                                    if (readmeText.isNotEmpty()) {
+                                        item(key = "readme_notice") {
+                                            CollapsibleMarkdownNoticeCard(
+                                                title = "README",
+                                                icon = Icons.Rounded.Description,
+                                                tint = colors.teal,
+                                                body = readmeText,
+                                                expanded = readmeExpanded,
+                                                onToggle = { readmeExpanded = !readmeExpanded },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1573,12 +1644,18 @@ fun BrowserScreen(
             exit = fadeOut() + shrinkVertically(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = bottomContentPadding + 10.dp, start = 16.dp, end = 16.dp),
+                .padding(
+                    bottom = bottomContentPadding + 10.dp,
+                    start = layoutInfo.contentHorizontalPadding,
+                    end = layoutInfo.contentHorizontalPadding,
+                ),
         ) {
             val selectedObjects = remember(displayedObjects, selectedIds) {
                 displayedObjects.filter { it.id in selectedIds }
             }
-            FloatingGlassCapsule {
+            FloatingGlassCapsule(
+                modifier = Modifier.widthIn(max = 560.dp),
+            ) {
                 BatchBarAction(
                     icon = Icons.Rounded.Star,
                     label = "收藏",
@@ -2334,6 +2411,7 @@ private fun BrowserListRow(
     isSelected: Boolean,
     siblingCoverPath: String?,
     thumbRefreshNonce: Int,
+    showWideColumns: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -2349,7 +2427,7 @@ private fun BrowserListRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 9.dp),
+                .padding(horizontal = if (showWideColumns) 12.dp else 10.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -2387,31 +2465,33 @@ private fun BrowserListRow(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (!obj.isFolder) {
-                        Text(
-                            text = Formatters.formatBytes(obj.size),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.secondaryLabel,
-                        )
-                    } else {
-                        Text(
-                            text = "文件夹",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.secondaryLabel,
-                        )
-                    }
-                    if (obj.modifiedEpochMs > 0L) {
-                        Text(
-                            text = "· ${Formatters.formatDate(obj.modifiedEpochMs)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.tertiaryLabel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                if (!showWideColumns) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (!obj.isFolder) {
+                            Text(
+                                text = Formatters.formatBytes(obj.size),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.secondaryLabel,
+                            )
+                        } else {
+                            Text(
+                                text = "文件夹",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.secondaryLabel,
+                            )
+                        }
+                        if (obj.modifiedEpochMs > 0L) {
+                            Text(
+                                text = "· ${Formatters.formatDate(obj.modifiedEpochMs)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.tertiaryLabel,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
                 if (obj.isVideo && progress > 0.01) {
@@ -2427,9 +2507,35 @@ private fun BrowserListRow(
                 }
             }
 
+            if (showWideColumns) {
+                Text(
+                    text = if (obj.isFolder) "文件夹" else Formatters.formatBytes(obj.size),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.secondaryLabel,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(88.dp),
+                )
+                Text(
+                    text = if (obj.modifiedEpochMs > 0L) Formatters.formatDate(obj.modifiedEpochMs) else "—",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.tertiaryLabel,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(148.dp),
+                )
+            }
+
             Row(
+                modifier = if (showWideColumns) Modifier.width(56.dp) else Modifier,
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = if (showWideColumns) {
+                    Arrangement.spacedBy(4.dp, Alignment.End)
+                } else {
+                    Arrangement.spacedBy(4.dp)
+                },
             ) {
                 if (isFavorite) {
                     Icon(

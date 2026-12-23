@@ -61,6 +61,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openlist.android.R
@@ -75,6 +76,8 @@ import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSegmentedControl
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -89,6 +92,7 @@ fun ServerSetupScreen(
     onDone: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val appState = container.appState
     val scope = rememberCoroutineScope()
 
@@ -277,15 +281,25 @@ fun ServerSetupScreen(
                 )
             },
         ) { innerPadding ->
-            Column(
+            val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
+            val verticalPad = if (layoutInfo.isTabletOrWide) 24.dp else 12.dp
+            val readableMaxWidth = if (layoutInfo.isTabletOrWide) 580.dp else Dp.Unspecified
+
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
                     .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                    .verticalScroll(rememberScrollState()),
+                contentAlignment = Alignment.TopCenter,
             ) {
+                ReadableContentContainer(maxWidth = readableMaxWidth) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = horizontalPad, vertical = verticalPad),
+                        verticalArrangement = Arrangement.spacedBy(20.dp),
+                    ) {
                 if (isInitialSetup) {
                     Row(
                         modifier = Modifier
@@ -582,6 +596,8 @@ fun ServerSetupScreen(
                 }
 
                 Spacer(modifier = Modifier.height(24.dp))
+                    }
+                }
             }
         }
     }
