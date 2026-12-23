@@ -209,7 +209,7 @@ internal fun TextPreviewScreen(
     // Off-main-thread JSON formatting & line splitting so multi-MB files never block UI
     val formattedTextState by produceState(
         initialValue = rawText to emptyList<String>(),
-        keys = arrayOf(rawText, isJsonFile, prettyJson, isTruncated),
+        keys = arrayOf<Any?>(rawText, isJsonFile, prettyJson, isTruncated),
     ) {
         value = withContext(Dispatchers.Default) {
             val formatted = if (isJsonFile && prettyJson && !isTruncated &&
