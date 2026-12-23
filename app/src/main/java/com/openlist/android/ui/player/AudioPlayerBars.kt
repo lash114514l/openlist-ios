@@ -6,11 +6,15 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -22,8 +26,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Bedtime
@@ -35,23 +41,24 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -66,7 +73,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -79,18 +85,29 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.Player
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.service.AudioPlayerManager
 import com.openlist.android.service.AudioTrackItem
 import com.openlist.android.ui.theme.AmbientBlue
 import com.openlist.android.ui.theme.AmbientCyan
 import com.openlist.android.ui.theme.AmbientGlassBackground
+import com.openlist.android.ui.theme.AmbientIndigo
+import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassFloatingBar
+import com.openlist.android.ui.theme.GlassPill
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosOrangeDark
 import com.openlist.android.ui.theme.IosPurpleDark
 import com.openlist.android.ui.theme.IosTealDark
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
+import com.openlist.android.ui.theme.LocalContentBackdrop
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.liquidGlass
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlin.math.abs
@@ -99,9 +116,9 @@ import kotlin.math.max
 private val SLEEP_TIMER_PRESETS_MIN = listOf(0, 15, 30, 45, 60)
 
 /**
- * Floating iOS 26 Liquid Glass mini audio bar docked above the bottom navigation bar.
- * Displays artwork tile, title, artist/time, play/pause, next track, and close actions
- * framed by a luminous directional specular rim.
+ * Floating iOS 26 Liquid Glass mini audio capsule docked above the bottom navigation bar.
+ * Automatically inherits [LocalContentBackdrop] from the root shell so live scrolling file lists
+ * and media posters refract smoothly through the capsule with chromatic lens highlights.
  */
 @Composable
 fun MiniAudioPlayerBar(
@@ -119,67 +136,42 @@ fun MiniAudioPlayerBar(
     val track = currentTrack ?: return
     val colors = LocalOpenListColors.current
     val haptic = LocalHapticFeedback.current
-    val capsuleShape = RoundedCornerShape(26.dp)
+    val capsuleShape = RoundedCornerShape(24.dp)
     val canNext = currentIndex < queue.lastIndex
-
-    val rimBrush = remember(colors.isDark) {
-        Brush.linearGradient(
-            colors = if (colors.isDark) {
-                listOf(
-                    Color.White.copy(alpha = 0.44f),
-                    Color.White.copy(alpha = 0.16f),
-                    Color.White.copy(alpha = 0.08f),
-                )
-            } else {
-                listOf(
-                    Color.White.copy(alpha = 0.92f),
-                    Color.White.copy(alpha = 0.45f),
-                    Color.Black.copy(alpha = 0.06f),
-                )
-            },
-        )
-    }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .shadow(
-                elevation = if (colors.isDark) 16.dp else 10.dp,
+            .liquidGlass(
                 shape = capsuleShape,
-                ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.45f else 0.14f),
-                spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.45f else 0.14f),
+                elevated = true,
+                blurRadius = 18.dp,
+                chromaticAberration = true,
             )
-            .clip(capsuleShape)
-            .background(colors.glassCapsuleSurface)
-            .background(
-                Brush.horizontalGradient(
-                    colors = listOf(
-                        colors.purple.copy(alpha = if (colors.isDark) 0.10f else 0.05f),
-                        Color.Transparent,
-                        colors.teal.copy(alpha = if (colors.isDark) 0.08f else 0.04f),
-                    ),
-                ),
-            )
-            .border(width = 0.85.dp, brush = rimBrush, shape = capsuleShape)
             .clickable(onClick = onExpand),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 10.dp, end = 8.dp, top = 8.dp, bottom = if (durationSeconds > 0.0) 6.dp else 8.dp),
+                .padding(
+                    start = 10.dp,
+                    end = 10.dp,
+                    top = 8.dp,
+                    bottom = if (durationSeconds > 0.0) 6.dp else 8.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             // Artwork gradient tile with specular rim & shadow
             val thumbShape = RoundedCornerShape(12.dp)
             Box(
                 modifier = Modifier
-                    .size(38.dp)
+                    .size(40.dp)
                     .shadow(
                         elevation = 6.dp,
                         shape = thumbShape,
-                        ambientColor = colors.purple.copy(alpha = 0.35f),
-                        spotColor = colors.purple.copy(alpha = 0.35f),
+                        ambientColor = colors.purple.copy(alpha = 0.36f),
+                        spotColor = colors.purple.copy(alpha = 0.36f),
                     )
                     .clip(thumbShape)
                     .background(
@@ -188,8 +180,8 @@ fun MiniAudioPlayerBar(
                         ),
                     )
                     .border(
-                        width = 0.6.dp,
-                        color = Color.White.copy(alpha = 0.34f),
+                        width = 0.65.dp,
+                        color = Color.White.copy(alpha = 0.38f),
                         shape = thumbShape,
                     ),
                 contentAlignment = Alignment.Center,
@@ -256,75 +248,100 @@ fun MiniAudioPlayerBar(
                 )
             }
 
-            // Play / Pause button
-            IconButton(
+            // Circular Liquid Glass Play / Pause orb
+            GlassCircle(
+                size = 34.dp,
+                clear = true,
+                tint = if (isPlaying) colors.accent else null,
+                chromaticAberration = false,
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     audioManager.togglePlayPause()
                 },
-                modifier = Modifier.size(34.dp),
             ) {
                 Icon(
                     imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                     contentDescription = if (isPlaying) "暂停" else "播放",
-                    tint = colors.label,
-                    modifier = Modifier.size(22.dp),
+                    tint = if (isPlaying) Color.White else colors.label,
+                    modifier = Modifier.size(20.dp),
                 )
             }
 
-            // Next track button (when queue has multiple tracks)
+            // Circular Liquid Glass Next track orb (when queue has multiple tracks)
             if (queue.size > 1) {
-                IconButton(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        audioManager.next()
+                GlassCircle(
+                    size = 32.dp,
+                    clear = true,
+                    chromaticAberration = false,
+                    onClick = if (canNext) {
+                        {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            audioManager.next()
+                        }
+                    } else {
+                        null
                     },
-                    enabled = canNext,
-                    modifier = Modifier.size(32.dp),
+                    modifier = Modifier.graphicsLayer { alpha = if (canNext) 1f else 0.42f },
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.SkipNext,
                         contentDescription = "下一首",
-                        tint = colors.label.copy(alpha = if (canNext) 0.92f else 0.30f),
-                        modifier = Modifier.size(20.dp),
+                        tint = colors.label,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
 
-            // Stop & close button
-            IconButton(
+            // Subtle circular stop & close orb
+            GlassCircle(
+                size = 28.dp,
+                clear = true,
+                chromaticAberration = false,
                 onClick = { audioManager.stop() },
-                modifier = Modifier.size(30.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "停止音频",
                     tint = colors.secondaryLabel,
-                    modifier = Modifier.size(17.dp),
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
 
+        // Luminous Apple Music hairline progress bar
         if (durationSeconds > 0.0) {
             val ratio = (positionSeconds / durationSeconds).coerceIn(0.0, 1.0).toFloat()
-            LinearProgressIndicator(
-                progress = { ratio },
-                color = colors.accent,
-                trackColor = colors.separator.copy(alpha = 0.22f),
-                strokeCap = StrokeCap.Round,
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
-                    .height(2.5.dp),
-            )
-            Spacer(modifier = Modifier.height(4.dp))
+                    .height(2.5.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (colors.isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.10f),
+                    ),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(ratio)
+                        .fillMaxHeight()
+                        .clip(CircleShape)
+                        .background(
+                            Brush.horizontalGradient(
+                                colors = listOf(colors.accent, IosTealDark),
+                            ),
+                        ),
+                )
+            }
+            Spacer(modifier = Modifier.height(5.dp))
         }
     }
 }
 
 /**
- * Expanded iOS 26 Liquid Glass audio player modal bottom sheet with ambient artwork glow,
- * jump-free scrub slider, transport controls, sleep timer, and interactive queue selector.
+ * Expanded iOS 26 Liquid Glass audio player modal bottom sheet hosted inside a
+ * [LiquidGlassBackdropHost] so floating transport docks, scrub controls, and utility pills
+ * refract the live ambient artwork wash beneath them with zero self-sampling recursion.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -346,6 +363,8 @@ fun ExpandedAudioPlayerSheet(
     val positionSeconds by audioManager.positionSeconds.collectAsStateWithLifecycle()
     val durationSeconds by audioManager.durationSeconds.collectAsStateWithLifecycle()
     val errorMessage by audioManager.errorMessage.collectAsStateWithLifecycle()
+    val shuffleEnabled by audioManager.shuffleModeEnabled.collectAsStateWithLifecycle()
+    val repeatMode by audioManager.repeatMode.collectAsStateWithLifecycle()
 
     // Jump-free scrubbing state: track active drag + brief post-seek hold window
     var isScrubbing by remember { mutableStateOf(false) }
@@ -408,25 +427,9 @@ fun ExpandedAudioPlayerSheet(
         else -> positionSeconds.coerceIn(0.0, maxOf(safeDur, 0.0))
     }
     val canPrev = currentIndex > 0 || positionSeconds > 3.0
-    val canNext = currentIndex < queue.lastIndex
-
-    val rimBrush = remember(colors.isDark) {
-        Brush.linearGradient(
-            colors = if (colors.isDark) {
-                listOf(
-                    Color.White.copy(alpha = 0.44f),
-                    Color.White.copy(alpha = 0.16f),
-                    Color.White.copy(alpha = 0.06f),
-                )
-            } else {
-                listOf(
-                    Color.White.copy(alpha = 0.90f),
-                    Color.White.copy(alpha = 0.42f),
-                    Color.Black.copy(alpha = 0.06f),
-                )
-            },
-        )
-    }
+    val canNext = currentIndex < queue.lastIndex ||
+        repeatMode == Player.REPEAT_MODE_ALL ||
+        shuffleEnabled
 
     fun commitSeek(target: Double) {
         val clamped = if (safeDur > 0.0) target.coerceIn(0.0, safeDur) else target.coerceAtLeast(0.0)
@@ -434,83 +437,251 @@ fun ExpandedAudioPlayerSheet(
         audioManager.seekTo(clamped)
     }
 
+    val sheetShape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp)
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = colors.groupedBackground,
-        shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp),
+        shape = sheetShape,
         dragHandle = null,
     ) {
-        Box(
-            modifier = Modifier
+        val hostModifier = if (useHorizontalLayout) {
+            Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding(),
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            // Layered ambient artwork glow backdrop
-            AmbientGlassBackground(
-                modifier = Modifier.matchParentSize(),
-            )
-            AudioArtworkAmbientGlow(
-                isDark = colors.isDark,
-                isPlaying = isPlaying,
-                modifier = Modifier.matchParentSize(),
-            )
+                .heightIn(max = 580.dp)
+                .clip(sheetShape)
+        } else {
+            Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.92f)
+                .clip(sheetShape)
+        }
 
-            if (useHorizontalLayout) {
-                // Sleek iPadOS horizontal two-column layout (.widthIn BEFORE .fillMaxWidth)
-                Column(
-                    modifier = Modifier
-                        .widthIn(max = 720.dp)
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 10.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    AudioGlassDragHandle()
-
-                    AudioSheetHeaderBar(
-                        onDismiss = onDismiss,
-                        onStop = {
-                            audioManager.stop()
-                            onDismiss()
-                        },
+        LiquidGlassBackdropHost(
+            modifier = hostModifier,
+            content = {
+                // Full-bleed ambient artwork color wash & atmospheric scrim captured into layerBackdrop
+                Box(modifier = Modifier.fillMaxSize()) {
+                    AmbientGlassBackground(modifier = Modifier.fillMaxSize())
+                    AudioArtworkAmbientGlow(
+                        isDark = colors.isDark,
+                        isPlaying = isPlaying,
+                        modifier = Modifier.fillMaxSize(),
                     )
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(28.dp),
-                    ) {
-                        // Left Column: artwork card + encrypted badge
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = if (colors.isDark) {
+                                        listOf(
+                                            Color.Black.copy(alpha = 0.16f),
+                                            Color.Black.copy(alpha = 0.28f),
+                                            Color.Black.copy(alpha = 0.44f),
+                                        )
+                                    } else {
+                                        listOf(
+                                            Color.White.copy(alpha = 0.14f),
+                                            Color.White.copy(alpha = 0.08f),
+                                            Color.White.copy(alpha = 0.22f),
+                                        )
+                                    },
+                                ),
+                            ),
+                    )
+                }
+            },
+            overlay = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding(),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    if (useHorizontalLayout) {
+                        // Sleek iPadOS horizontal two-column layout (.widthIn BEFORE .fillMaxWidth)
                         Column(
+                            modifier = Modifier
+                                .widthIn(max = 760.dp)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 24.dp, vertical = 12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
+                            AudioGlassDragHandle()
+
+                            AudioSheetHeaderBar(
+                                onDismiss = onDismiss,
+                                onStop = {
+                                    audioManager.stop()
+                                    onDismiss()
+                                },
+                            )
+
+                            Spacer(modifier = Modifier.height(16.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(28.dp),
+                            ) {
+                                // Left Column: artwork card + encrypted badge
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    AudioArtworkCard(
+                                        size = 204.dp,
+                                        iconSize = 74.dp,
+                                        isPlaying = isPlaying,
+                                    )
+                                    if (currentTrack?.isEncrypted == true) {
+                                        EncryptedAudioBadge()
+                                    }
+                                }
+
+                                // Right Column: title, server/queue index, error, glass scrub bar, transport dock, utility pills
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    Text(
+                                        text = currentTrack?.title.orEmpty(),
+                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = colors.label,
+                                        textAlign = TextAlign.Start,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = serverSub,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.secondaryLabel,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+
+                                    if (!errorMessage.isNullOrBlank()) {
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        AudioErrorBanner(errorMessage = errorMessage.orEmpty())
+                                    }
+
+                                    Spacer(modifier = Modifier.height(16.dp))
+
+                                    AudioSeekSection(
+                                        displayedTime = displayedTime,
+                                        safeDur = safeDur,
+                                        onValueChange = { value ->
+                                            isScrubbing = true
+                                            scrubTime = value.toDouble()
+                                        },
+                                        onValueChangeFinished = {
+                                            if (isScrubbing) {
+                                                val target = scrubTime
+                                                isScrubbing = false
+                                                commitSeek(target)
+                                            }
+                                        },
+                                    )
+
+                                    Spacer(modifier = Modifier.height(16.dp))
+
+                                    AudioTransportDock(
+                                        isPlaying = isPlaying,
+                                        hasTrack = currentTrack != null,
+                                        canPrev = canPrev,
+                                        canNext = canNext,
+                                        onPrevious = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            audioManager.previous()
+                                        },
+                                        onTogglePlayPause = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            audioManager.togglePlayPause()
+                                        },
+                                        onNext = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            audioManager.next()
+                                        },
+                                    )
+
+                                    Spacer(modifier = Modifier.height(16.dp))
+
+                                    AudioSecondaryUtilityRow(
+                                        hasDuration = safeDur > 0.0,
+                                        queueSize = queue.size,
+                                        shuffleEnabled = shuffleEnabled,
+                                        repeatMode = repeatMode,
+                                        sleepRemainingSeconds = sleepRemainingSeconds,
+                                        showSleepMenu = showSleepMenu,
+                                        onToggleShuffle = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            audioManager.toggleShuffle()
+                                        },
+                                        onCycleRepeat = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            audioManager.cycleRepeatMode()
+                                        },
+                                        onSkipBack = { commitSeek(displayedTime - 15.0) },
+                                        onSkipForward = { commitSeek(displayedTime + 15.0) },
+                                        onToggleSleepMenu = { showSleepMenu = !showSleepMenu },
+                                        onDismissSleepMenu = { showSleepMenu = false },
+                                        onSelectSleepMinutes = { mins ->
+                                            showSleepMenu = false
+                                            sleepRemainingSeconds = mins * 60
+                                        },
+                                        onOpenQueue = { showQueueSheet = true },
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(18.dp))
+                        }
+                    } else {
+                        // Compact phone / narrow window vertical Apple Music iOS 26 layout
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 24.dp, vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            AudioGlassDragHandle()
+
+                            AudioSheetHeaderBar(
+                                onDismiss = onDismiss,
+                                onStop = {
+                                    audioManager.stop()
+                                    onDismiss()
+                                },
+                            )
+
+                            Spacer(modifier = Modifier.height(20.dp))
+
                             AudioArtworkCard(
-                                size = 196.dp,
-                                iconSize = 72.dp,
+                                size = 236.dp,
+                                iconSize = 86.dp,
                                 isPlaying = isPlaying,
                             )
+
+                            Spacer(modifier = Modifier.height(22.dp))
+
                             if (currentTrack?.isEncrypted == true) {
                                 EncryptedAudioBadge()
+                                Spacer(modifier = Modifier.height(10.dp))
                             }
-                        }
 
-                        // Right Column: title, server/queue index, error, glass scrub bar, transport, utility pills
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
                             Text(
                                 text = currentTrack?.title.orEmpty(),
                                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                                 color = colors.label,
-                                textAlign = TextAlign.Start,
+                                textAlign = TextAlign.Center,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth(),
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
@@ -519,20 +690,18 @@ fun ExpandedAudioPlayerSheet(
                                 color = colors.secondaryLabel,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth(),
                             )
 
                             if (!errorMessage.isNullOrBlank()) {
-                                Spacer(modifier = Modifier.height(10.dp))
+                                Spacer(modifier = Modifier.height(12.dp))
                                 AudioErrorBanner(errorMessage = errorMessage.orEmpty())
                             }
 
-                            Spacer(modifier = Modifier.height(14.dp))
+                            Spacer(modifier = Modifier.height(20.dp))
 
                             AudioSeekSection(
                                 displayedTime = displayedTime,
                                 safeDur = safeDur,
-                                rimBrush = rimBrush,
                                 onValueChange = { value ->
                                     isScrubbing = true
                                     scrubTime = value.toDouble()
@@ -546,14 +715,13 @@ fun ExpandedAudioPlayerSheet(
                                 },
                             )
 
-                            Spacer(modifier = Modifier.height(14.dp))
+                            Spacer(modifier = Modifier.height(22.dp))
 
-                            AudioTransportRow(
+                            AudioTransportDock(
                                 isPlaying = isPlaying,
                                 hasTrack = currentTrack != null,
                                 canPrev = canPrev,
                                 canNext = canNext,
-                                rimBrush = rimBrush,
                                 onPrevious = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     audioManager.previous()
@@ -568,14 +736,23 @@ fun ExpandedAudioPlayerSheet(
                                 },
                             )
 
-                            Spacer(modifier = Modifier.height(14.dp))
+                            Spacer(modifier = Modifier.height(20.dp))
 
                             AudioSecondaryUtilityRow(
                                 hasDuration = safeDur > 0.0,
                                 queueSize = queue.size,
+                                shuffleEnabled = shuffleEnabled,
+                                repeatMode = repeatMode,
                                 sleepRemainingSeconds = sleepRemainingSeconds,
                                 showSleepMenu = showSleepMenu,
-                                rimBrush = rimBrush,
+                                onToggleShuffle = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    audioManager.toggleShuffle()
+                                },
+                                onCycleRepeat = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    audioManager.cycleRepeatMode()
+                                },
                                 onSkipBack = { commitSeek(displayedTime - 15.0) },
                                 onSkipForward = { commitSeek(displayedTime + 15.0) },
                                 onToggleSleepMenu = { showSleepMenu = !showSleepMenu },
@@ -586,133 +763,16 @@ fun ExpandedAudioPlayerSheet(
                                 },
                                 onOpenQueue = { showQueueSheet = true },
                             )
+
+                            Spacer(modifier = Modifier.height(20.dp))
                         }
                     }
-
-                    Spacer(modifier = Modifier.height(18.dp))
                 }
-            } else {
-                // Compact phone / narrow window vertical layout
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 10.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    AudioGlassDragHandle()
-
-                    AudioSheetHeaderBar(
-                        onDismiss = onDismiss,
-                        onStop = {
-                            audioManager.stop()
-                            onDismiss()
-                        },
-                    )
-
-                    Spacer(modifier = Modifier.height(18.dp))
-
-                    AudioArtworkCard(
-                        size = 224.dp,
-                        iconSize = 82.dp,
-                        isPlaying = isPlaying,
-                    )
-
-                    Spacer(modifier = Modifier.height(20.dp))
-
-                    if (currentTrack?.isEncrypted == true) {
-                        EncryptedAudioBadge()
-                        Spacer(modifier = Modifier.height(10.dp))
-                    }
-
-                    Text(
-                        text = currentTrack?.title.orEmpty(),
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                        color = colors.label,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = serverSub,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.secondaryLabel,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-
-                    if (!errorMessage.isNullOrBlank()) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        AudioErrorBanner(errorMessage = errorMessage.orEmpty())
-                    }
-
-                    Spacer(modifier = Modifier.height(18.dp))
-
-                    AudioSeekSection(
-                        displayedTime = displayedTime,
-                        safeDur = safeDur,
-                        rimBrush = rimBrush,
-                        onValueChange = { value ->
-                            isScrubbing = true
-                            scrubTime = value.toDouble()
-                        },
-                        onValueChangeFinished = {
-                            if (isScrubbing) {
-                                val target = scrubTime
-                                isScrubbing = false
-                                commitSeek(target)
-                            }
-                        },
-                    )
-
-                    Spacer(modifier = Modifier.height(20.dp))
-
-                    AudioTransportRow(
-                        isPlaying = isPlaying,
-                        hasTrack = currentTrack != null,
-                        canPrev = canPrev,
-                        canNext = canNext,
-                        rimBrush = rimBrush,
-                        onPrevious = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            audioManager.previous()
-                        },
-                        onTogglePlayPause = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            audioManager.togglePlayPause()
-                        },
-                        onNext = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            audioManager.next()
-                        },
-                    )
-
-                    Spacer(modifier = Modifier.height(18.dp))
-
-                    AudioSecondaryUtilityRow(
-                        hasDuration = safeDur > 0.0,
-                        queueSize = queue.size,
-                        sleepRemainingSeconds = sleepRemainingSeconds,
-                        showSleepMenu = showSleepMenu,
-                        rimBrush = rimBrush,
-                        onSkipBack = { commitSeek(displayedTime - 15.0) },
-                        onSkipForward = { commitSeek(displayedTime + 15.0) },
-                        onToggleSleepMenu = { showSleepMenu = !showSleepMenu },
-                        onDismissSleepMenu = { showSleepMenu = false },
-                        onSelectSleepMinutes = { mins ->
-                            showSleepMenu = false
-                            sleepRemainingSeconds = mins * 60
-                        },
-                        onOpenQueue = { showQueueSheet = true },
-                    )
-
-                    Spacer(modifier = Modifier.height(18.dp))
-                }
-            }
-        }
+            },
+        )
     }
 
-    // Queue Selector ModalBottomSheet
+    // Frosted Liquid Glass Queue Selector ModalBottomSheet
     if (showQueueSheet && queue.isNotEmpty()) {
         AudioQueueSheet(
             queue = queue,
@@ -733,12 +793,12 @@ private fun AudioGlassDragHandle() {
     val colors = LocalOpenListColors.current
     Box(
         modifier = Modifier
-            .padding(top = 2.dp, bottom = 6.dp)
-            .width(38.dp)
-            .height(4.dp)
+            .padding(top = 2.dp, bottom = 10.dp)
+            .width(42.dp)
+            .height(4.5.dp)
             .clip(CircleShape)
             .background(
-                if (colors.isDark) Color.White.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.16f),
+                if (colors.isDark) Color.White.copy(alpha = 0.34f) else Color.Black.copy(alpha = 0.18f),
             ),
     )
 }
@@ -750,7 +810,7 @@ private fun AudioArtworkAmbientGlow(
     modifier: Modifier = Modifier,
 ) {
     val glowStrength by animateFloatAsState(
-        targetValue = if (isPlaying) 1f else 0.55f,
+        targetValue = if (isPlaying) 1f else 0.60f,
         animationSpec = spring(stiffness = 180f, dampingRatio = 0.9f),
         label = "audioAmbientGlow",
     )
@@ -758,24 +818,40 @@ private fun AudioArtworkAmbientGlow(
         val w = size.width
         val h = size.height
         val baseDim = max(w, h).coerceAtLeast(1f)
+        // Upper-left vibrant violet/purple artwork bloom
         drawRect(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    IosPurpleDark.copy(alpha = (if (isDark) 0.24f else 0.11f) * glowStrength),
+                    IosPurpleDark.copy(alpha = (if (isDark) 0.42f else 0.22f) * glowStrength),
+                    IosPurpleDark.copy(alpha = (if (isDark) 0.16f else 0.08f) * glowStrength),
                     Color.Transparent,
                 ),
-                center = Offset(w * 0.35f, h * 0.24f),
-                radius = baseDim * 0.58f,
+                center = Offset(w * 0.28f, h * 0.20f),
+                radius = baseDim * 0.68f,
             ),
         )
+        // Mid-right luminous cyan/teal bloom for transport dock refraction
         drawRect(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    AmbientCyan.copy(alpha = (if (isDark) 0.18f else 0.08f) * glowStrength),
+                    AmbientCyan.copy(alpha = (if (isDark) 0.34f else 0.18f) * glowStrength),
+                    IosTealDark.copy(alpha = (if (isDark) 0.14f else 0.06f) * glowStrength),
                     Color.Transparent,
                 ),
-                center = Offset(w * 0.75f, h * 0.38f),
-                radius = baseDim * 0.52f,
+                center = Offset(w * 0.78f, h * 0.46f),
+                radius = baseDim * 0.62f,
+            ),
+        )
+        // Lower luminous indigo/blue bloom beneath transport dock & utility pills
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    AmbientIndigo.copy(alpha = (if (isDark) 0.32f else 0.16f) * glowStrength),
+                    AmbientBlue.copy(alpha = (if (isDark) 0.15f else 0.07f) * glowStrength),
+                    Color.Transparent,
+                ),
+                center = Offset(w * 0.44f, h * 0.84f),
+                radius = baseDim * 0.64f,
             ),
         )
     }
@@ -792,11 +868,16 @@ private fun AudioSheetHeaderBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        TextButton(onClick = onDismiss) {
+        GlassPill(
+            clear = true,
+            onClick = onDismiss,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+            chromaticAberration = true,
+        ) {
             Text(
                 text = "收起",
                 color = colors.accent,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
             )
         }
         Text(
@@ -804,11 +885,17 @@ private fun AudioSheetHeaderBar(
             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
             color = colors.label,
         )
-        TextButton(onClick = onStop) {
+        GlassPill(
+            clear = true,
+            tint = colors.danger,
+            onClick = onStop,
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+            chromaticAberration = false,
+        ) {
             Text(
                 text = "停止",
                 color = colors.danger,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
             )
         }
     }
@@ -829,9 +916,9 @@ private fun AudioArtworkCard(
     val specularRim = remember {
         Brush.linearGradient(
             colors = listOf(
-                Color.White.copy(alpha = 0.50f),
-                Color.White.copy(alpha = 0.14f),
-                Color.White.copy(alpha = 0.05f),
+                Color.White.copy(alpha = 0.56f),
+                Color.White.copy(alpha = 0.16f),
+                Color.White.copy(alpha = 0.06f),
             ),
         )
     }
@@ -843,18 +930,18 @@ private fun AudioArtworkCard(
                 scaleY = scale
             }
             .shadow(
-                elevation = if (isPlaying) 24.dp else 14.dp,
+                elevation = if (isPlaying) 28.dp else 16.dp,
                 shape = artworkShape,
-                ambientColor = IosPurpleDark.copy(alpha = 0.42f),
-                spotColor = AmbientBlue.copy(alpha = 0.36f),
+                ambientColor = IosPurpleDark.copy(alpha = 0.46f),
+                spotColor = AmbientBlue.copy(alpha = 0.40f),
             )
             .clip(artworkShape)
             .background(
                 Brush.linearGradient(
                     colors = listOf(
-                        IosPurpleDark.copy(alpha = 0.90f),
-                        AmbientBlue.copy(alpha = 0.88f),
-                        AmbientCyan.copy(alpha = 0.80f),
+                        IosPurpleDark.copy(alpha = 0.92f),
+                        AmbientBlue.copy(alpha = 0.90f),
+                        AmbientCyan.copy(alpha = 0.84f),
                     ),
                 ),
             )
@@ -873,18 +960,10 @@ private fun AudioArtworkCard(
 @Composable
 private fun EncryptedAudioBadge() {
     val colors = LocalOpenListColors.current
-    Row(
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(colors.warning.copy(alpha = if (colors.isDark) 0.22f else 0.14f))
-            .border(
-                width = 0.5.dp,
-                color = colors.warning.copy(alpha = 0.45f),
-                shape = CircleShape,
-            )
-            .padding(horizontal = 12.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    GlassPill(
+        clear = true,
+        tint = colors.warning,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp),
     ) {
         Icon(
             imageVector = Icons.Rounded.Lock,
@@ -905,40 +984,49 @@ private fun EncryptedAudioBadge() {
 @Composable
 private fun AudioErrorBanner(errorMessage: String) {
     val colors = LocalOpenListColors.current
-    Text(
-        text = errorMessage,
-        style = MaterialTheme.typography.bodySmall,
-        color = colors.danger,
-        textAlign = TextAlign.Center,
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis,
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.danger.copy(alpha = 0.12f))
-            .border(0.5.dp, colors.danger.copy(alpha = 0.30f), RoundedCornerShape(12.dp))
+            .liquidGlass(
+                shape = RoundedCornerShape(14.dp),
+                tint = colors.danger,
+                clear = true,
+                elevated = false,
+                blurRadius = 12.dp,
+            )
             .padding(horizontal = 12.dp, vertical = 8.dp),
-    )
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = errorMessage,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.danger,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @Composable
 private fun AudioSeekSection(
     displayedTime: Double,
     safeDur: Double,
-    rimBrush: Brush,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
-    val containerShape = RoundedCornerShape(18.dp)
     val remaining = (safeDur - displayedTime).coerceAtLeast(0.0)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(containerShape)
-            .background(colors.glassSurface)
-            .border(0.65.dp, rimBrush, containerShape)
+            .liquidGlass(
+                shape = RoundedCornerShape(20.dp),
+                elevated = true,
+                blurRadius = 18.dp,
+                chromaticAberration = false,
+            )
             .padding(horizontal = 14.dp, vertical = 8.dp),
     ) {
         Slider(
@@ -982,89 +1070,71 @@ private fun AudioSeekSection(
 }
 
 @Composable
-private fun AudioTransportRow(
+private fun AudioTransportDock(
     isPlaying: Boolean,
     hasTrack: Boolean,
     canPrev: Boolean,
     canNext: Boolean,
-    rimBrush: Brush,
     onPrevious: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(26.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    GlassFloatingBar(
+        shape = CircleShape,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        blurRadius = 20.dp,
+        chromaticAberration = true,
     ) {
-        Box(
-            modifier = Modifier
-                .size(54.dp)
-                .shadow(
-                    elevation = if (colors.isDark) 8.dp else 4.dp,
-                    shape = CircleShape,
-                    ambientColor = Color.Black.copy(alpha = 0.24f),
-                    spotColor = Color.Black.copy(alpha = 0.24f),
-                )
-                .clip(CircleShape)
-                .background(colors.glassCapsuleSurface)
-                .border(0.8.dp, rimBrush, CircleShape)
-                .clickable(enabled = canPrev, onClick = onPrevious),
-            contentAlignment = Alignment.Center,
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = Icons.Rounded.SkipPrevious,
-                contentDescription = "上一首",
-                tint = colors.label.copy(alpha = if (canPrev) 1f else 0.30f),
-                modifier = Modifier.size(28.dp),
-            )
-        }
+            GlassCircle(
+                size = 52.dp,
+                clear = true,
+                chromaticAberration = true,
+                onClick = if (canPrev) onPrevious else null,
+                modifier = Modifier.graphicsLayer { alpha = if (canPrev) 1f else 0.38f },
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SkipPrevious,
+                    contentDescription = "上一首",
+                    tint = colors.label,
+                    modifier = Modifier.size(28.dp),
+                )
+            }
 
-        Box(
-            modifier = Modifier
-                .size(72.dp)
-                .shadow(
-                    elevation = 14.dp,
-                    shape = CircleShape,
-                    ambientColor = colors.accent.copy(alpha = 0.42f),
-                    spotColor = colors.accent.copy(alpha = 0.42f),
+            GlassCircle(
+                size = 70.dp,
+                tint = colors.accent,
+                clear = false,
+                chromaticAberration = true,
+                onClick = if (hasTrack) onTogglePlayPause else null,
+                modifier = Modifier.graphicsLayer { alpha = if (hasTrack) 1f else 0.45f },
+            ) {
+                Icon(
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (isPlaying) "暂停" else "播放",
+                    tint = Color.White,
+                    modifier = Modifier.size(38.dp),
                 )
-                .clip(CircleShape)
-                .background(colors.accent.copy(alpha = if (colors.isDark) 0.46f else 0.24f))
-                .background(colors.glassCapsuleSurface.copy(alpha = 0.40f))
-                .border(1.dp, rimBrush, CircleShape)
-                .clickable(enabled = hasTrack, onClick = onTogglePlayPause),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                contentDescription = if (isPlaying) "暂停" else "播放",
-                tint = colors.label,
-                modifier = Modifier.size(38.dp),
-            )
-        }
+            }
 
-        Box(
-            modifier = Modifier
-                .size(54.dp)
-                .shadow(
-                    elevation = if (colors.isDark) 8.dp else 4.dp,
-                    shape = CircleShape,
-                    ambientColor = Color.Black.copy(alpha = 0.24f),
-                    spotColor = Color.Black.copy(alpha = 0.24f),
+            GlassCircle(
+                size = 52.dp,
+                clear = true,
+                chromaticAberration = true,
+                onClick = if (canNext) onNext else null,
+                modifier = Modifier.graphicsLayer { alpha = if (canNext) 1f else 0.38f },
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.SkipNext,
+                    contentDescription = "下一首",
+                    tint = colors.label,
+                    modifier = Modifier.size(28.dp),
                 )
-                .clip(CircleShape)
-                .background(colors.glassCapsuleSurface)
-                .border(0.8.dp, rimBrush, CircleShape)
-                .clickable(enabled = canNext, onClick = onNext),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.SkipNext,
-                contentDescription = "下一首",
-                tint = colors.label.copy(alpha = if (canNext) 1f else 0.30f),
-                modifier = Modifier.size(28.dp),
-            )
+            }
         }
     }
 }
@@ -1073,9 +1143,12 @@ private fun AudioTransportRow(
 private fun AudioSecondaryUtilityRow(
     hasDuration: Boolean,
     queueSize: Int,
+    shuffleEnabled: Boolean,
+    repeatMode: Int,
     sleepRemainingSeconds: Int,
     showSleepMenu: Boolean,
-    rimBrush: Brush,
+    onToggleShuffle: () -> Unit,
+    onCycleRepeat: () -> Unit,
     onSkipBack: () -> Unit,
     onSkipForward: () -> Unit,
     onToggleSleepMenu: () -> Unit,
@@ -1084,17 +1157,48 @@ private fun AudioSecondaryUtilityRow(
     onOpenQueue: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val repeatIcon = if (repeatMode == Player.REPEAT_MODE_ONE) {
+        Icons.Rounded.RepeatOne
+    } else {
+        Icons.Rounded.Repeat
+    }
+    val repeatLabel = when (repeatMode) {
+        Player.REPEAT_MODE_ONE -> "单曲"
+        Player.REPEAT_MODE_ALL -> "循环"
+        else -> "顺序"
+    }
+    val repeatActive = repeatMode != Player.REPEAT_MODE_OFF
+
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        AudioUtilityGlassPill(
+            icon = Icons.Rounded.Shuffle,
+            label = if (shuffleEnabled) "随机" else "随机",
+            enabled = true,
+            highlighted = shuffleEnabled,
+            highlightColor = IosTealDark,
+            onClick = onToggleShuffle,
+        )
+
+        AudioUtilityGlassPill(
+            icon = repeatIcon,
+            label = repeatLabel,
+            enabled = true,
+            highlighted = repeatActive,
+            highlightColor = IosTealDark,
+            onClick = onCycleRepeat,
+        )
+
         AudioUtilityGlassPill(
             icon = Icons.Rounded.Replay10,
             label = "-15s",
             enabled = hasDuration,
             highlighted = false,
-            rimBrush = rimBrush,
             onClick = onSkipBack,
         )
 
@@ -1103,7 +1207,6 @@ private fun AudioSecondaryUtilityRow(
             label = "+15s",
             enabled = hasDuration,
             highlighted = false,
-            rimBrush = rimBrush,
             onClick = onSkipForward,
         )
 
@@ -1120,14 +1223,18 @@ private fun AudioSecondaryUtilityRow(
                 enabled = true,
                 highlighted = sleepRemainingSeconds > 0,
                 highlightColor = IosOrangeDark,
-                rimBrush = rimBrush,
                 onClick = onToggleSleepMenu,
             )
 
             DropdownMenu(
                 expanded = showSleepMenu,
                 onDismissRequest = onDismissSleepMenu,
-                modifier = Modifier.background(if (colors.isDark) Color(0xF21C1D24) else colors.cardBackground),
+                modifier = Modifier.liquidGlass(
+                    shape = RoundedCornerShape(14.dp),
+                    elevated = true,
+                    blurRadius = 18.dp,
+                    disableAutoBackdrop = true,
+                ),
             ) {
                 SLEEP_TIMER_PRESETS_MIN.forEach { mins ->
                     val label = if (mins == 0) "关闭定时停止" else "${mins} 分钟后暂停"
@@ -1165,7 +1272,6 @@ private fun AudioSecondaryUtilityRow(
                 label = "队列 ($queueSize)",
                 enabled = true,
                 highlighted = false,
-                rimBrush = rimBrush,
                 onClick = onOpenQueue,
             )
         }
@@ -1178,7 +1284,6 @@ private fun AudioUtilityGlassPill(
     label: String,
     enabled: Boolean,
     highlighted: Boolean,
-    rimBrush: Brush,
     highlightColor: Color = LocalOpenListColors.current.accent,
     onClick: () -> Unit,
 ) {
@@ -1188,29 +1293,13 @@ private fun AudioUtilityGlassPill(
         highlighted -> highlightColor
         else -> colors.label
     }
-    Row(
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(
-                if (highlighted) {
-                    highlightColor.copy(alpha = if (colors.isDark) 0.22f else 0.14f)
-                } else {
-                    colors.glassCapsuleSurface
-                },
-            )
-            .border(
-                width = 0.7.dp,
-                brush = if (highlighted) {
-                    Brush.linearGradient(listOf(highlightColor.copy(alpha = 0.55f), highlightColor.copy(alpha = 0.18f)))
-                } else {
-                    rimBrush
-                },
-                shape = CircleShape,
-            )
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    GlassPill(
+        clear = !highlighted,
+        tint = if (highlighted) highlightColor else null,
+        onClick = if (enabled) onClick else null,
+        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 7.dp),
+        chromaticAberration = highlighted,
+        modifier = Modifier.graphicsLayer { alpha = if (enabled) 1f else 0.45f },
     ) {
         Icon(
             imageVector = icon,
@@ -1241,6 +1330,8 @@ private fun AudioQueueSheet(
     val colors = LocalOpenListColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = rememberLazyListState()
+    val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    val sheetBackdrop = rememberLayerBackdrop()
 
     LaunchedEffect(currentIndex) {
         if (currentIndex in queue.indices) {
@@ -1251,103 +1342,141 @@ private fun AudioQueueSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = if (colors.isDark) Color(0xF215161D) else colors.cardBackground,
+        containerColor = Color.Transparent,
         contentColor = colors.label,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = sheetShape,
+        dragHandle = null,
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp),
+                .clip(sheetShape),
         ) {
-            Row(
+            // Non-recursive sibling ambient backdrop layer for real GPU glass refraction
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .matchParentSize()
+                    .layerBackdrop(sheetBackdrop),
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(20.dp),
-                )
-                Text(
-                    text = "播放队列 (${queue.size})",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = colors.label,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "${currentIndex + 1} / ${queue.size}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = colors.secondaryLabel,
-                )
+                CompositionLocalProvider(LocalContentBackdrop provides null) {
+                    AmbientGlassBackground(modifier = Modifier.fillMaxSize())
+                }
             }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 380.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                itemsIndexed(
-                    items = queue,
-                    key = { idx, item -> "$idx|${item.id}" },
-                ) { idx, track ->
-                    val selected = idx == currentIndex
+            CompositionLocalProvider(LocalContentBackdrop provides sheetBackdrop) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlass(
+                            shape = sheetShape,
+                            elevated = true,
+                            blurRadius = 22.dp,
+                            chromaticAberration = false,
+                        )
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 10.dp, bottom = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    AudioGlassDragHandle()
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (selected) colors.accent.copy(alpha = 0.16f) else Color.Transparent)
-                            .clickable { onSelectTrack(idx) }
-                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                            .padding(bottom = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = "${idx + 1}",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                            ),
-                            color = if (selected) colors.accent else colors.secondaryLabel,
-                            modifier = Modifier.width(24.dp),
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(20.dp),
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = track.title,
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                ),
-                                color = if (selected) colors.accent else colors.label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = track.serverName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.secondaryLabel,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (selected) {
-                            Icon(
-                                imageVector = Icons.Rounded.GraphicEq,
-                                contentDescription = "正在播放",
-                                tint = colors.accent,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+                        Text(
+                            text = "播放队列 (${queue.size})",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = colors.label,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "${currentIndex + 1} / ${queue.size}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.secondaryLabel,
+                        )
                     }
-                    if (idx < queue.lastIndex) {
-                        IosHairlineDivider(startIndent = 34.dp)
+
+                    GlassCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 20.dp,
+                        useBackdrop = true,
+                        elevated = true,
+                        blurRadius = 18.dp,
+                    ) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 380.dp)
+                                .padding(vertical = 6.dp, horizontal = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            itemsIndexed(
+                                items = queue,
+                                key = { idx, item -> "$idx|${item.id}" },
+                            ) { idx, track ->
+                                val selected = idx == currentIndex
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) colors.accent.copy(alpha = 0.18f) else Color.Transparent)
+                                        .clickable { onSelectTrack(idx) }
+                                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                        ),
+                                        color = if (selected) colors.accent else colors.secondaryLabel,
+                                        modifier = Modifier.width(24.dp),
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = track.title,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            ),
+                                            color = if (selected) colors.accent else colors.label,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = track.serverName,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.secondaryLabel,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.GraphicEq,
+                                            contentDescription = "正在播放",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                                if (idx < queue.lastIndex) {
+                                    IosHairlineDivider(startIndent = 34.dp)
+                                }
+                            }
+                        }
                     }
                 }
             }

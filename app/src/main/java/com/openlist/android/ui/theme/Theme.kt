@@ -43,6 +43,14 @@ data class OpenListColors(
     val glassActivePill: Color = if (isDark) GlassActivePillDark else GlassActivePillLight,
     val glassShadow: Color = if (isDark) GlassShadowDark else GlassShadowLight,
     val glassSpecularLine: Color = if (isDark) GlassSpecularLineDark else GlassSpecularLineLight,
+    val glassLiveClear: Color = if (isDark) GlassLiveClearDark else GlassLiveClearLight,
+    val glassLiveRegular: Color = if (isDark) GlassLiveRegularDark else GlassLiveRegularLight,
+    val glassLiveElevated: Color = if (isDark) GlassLiveElevatedDark else GlassLiveElevatedLight,
+    val glassLiveBar: Color = if (isDark) GlassLiveBarDark else GlassLiveBarLight,
+    val glassLiveLock: Color = if (isDark) GlassLiveLockDark else GlassLiveLockLight,
+    val glassFallbackClear: Color = if (isDark) GlassFallbackClearDark else GlassFallbackClearLight,
+    val glassFallbackRegular: Color = if (isDark) GlassFallbackRegularDark else GlassFallbackRegularLight,
+    val glassFallbackElevated: Color = if (isDark) GlassFallbackElevatedDark else GlassFallbackElevatedLight,
 )
 
 val LightOpenListColors = OpenListColors(
@@ -73,6 +81,14 @@ val LightOpenListColors = OpenListColors(
     glassActivePill = GlassActivePillLight,
     glassShadow = GlassShadowLight,
     glassSpecularLine = GlassSpecularLineLight,
+    glassLiveClear = GlassLiveClearLight,
+    glassLiveRegular = GlassLiveRegularLight,
+    glassLiveElevated = GlassLiveElevatedLight,
+    glassLiveBar = GlassLiveBarLight,
+    glassLiveLock = GlassLiveLockLight,
+    glassFallbackClear = GlassFallbackClearLight,
+    glassFallbackRegular = GlassFallbackRegularLight,
+    glassFallbackElevated = GlassFallbackElevatedLight,
 )
 
 val DarkOpenListColors = OpenListColors(
@@ -103,6 +119,14 @@ val DarkOpenListColors = OpenListColors(
     glassActivePill = GlassActivePillDark,
     glassShadow = GlassShadowDark,
     glassSpecularLine = GlassSpecularLineDark,
+    glassLiveClear = GlassLiveClearDark,
+    glassLiveRegular = GlassLiveRegularDark,
+    glassLiveElevated = GlassLiveElevatedDark,
+    glassLiveBar = GlassLiveBarDark,
+    glassLiveLock = GlassLiveLockDark,
+    glassFallbackClear = GlassFallbackClearDark,
+    glassFallbackRegular = GlassFallbackRegularDark,
+    glassFallbackElevated = GlassFallbackElevatedDark,
 )
 
 val LocalOpenListColors = staticCompositionLocalOf { LightOpenListColors }

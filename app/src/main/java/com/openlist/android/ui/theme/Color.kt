@@ -51,18 +51,43 @@ val AmbientBlue = Color(red = 0.14f, green = 0.45f, blue = 0.98f)
 val AmbientCyan = Color(red = 0.11f, green = 0.78f, blue = 0.80f)
 val AmbientIndigo = Color(red = 0.38f, green = 0.34f, blue = 0.96f)
 
-// Apple iOS 26 Liquid Glass Translucent Frost Surfaces (balanced for ambient refraction + crisp legibility)
-val GlassSurfaceLight = Color(0xB8FFFFFF) // Luminous frosted white @ 72%
-val GlassSurfaceDark = Color(0x801A1C22)  // Smoked obsidian glass @ 50%
+// Content-Layer SpecularSurfaceCard Translucent Surfaces (matches iOS LiquidGlass.swift SpecularSurfaceCard)
+val GlassSurfaceLight = Color(0xC7FFFFFF) // Luminous translucent white @ 78% so ambient mesh glows through
+val GlassSurfaceDark = Color(0x9E1C1E26)  // Luminous smoked obsidian glass @ 62%
 
-val GlassCapsuleSurfaceLight = Color(0xCCFFFFFF) // Frosted floating capsule @ 80%
-val GlassCapsuleSurfaceDark = Color(0xAD181A22)  // Smoked floating capsule @ 68%
+val GlassCapsuleSurfaceLight = Color(0xDBFFFFFF) // Elevated fallback floating capsule @ 86%
+val GlassCapsuleSurfaceDark = Color(0xB8181B24)  // Elevated fallback floating capsule @ 72%
 
-val GlassBarSurfaceLight = Color(0xD6F6F8FC)     // Frosted navigation bar / sidebar @ 84%
-val GlassBarSurfaceDark = Color(0xBD12141B)      // Smoked navigation bar / sidebar @ 74%
+val GlassBarSurfaceLight = Color(0xD9F6F8FC)     // Fallback navigation bar / sidebar @ 85%
+val GlassBarSurfaceDark = Color(0xCC12141B)      // Fallback navigation bar / sidebar @ 80%
 
-val GlassClearSurfaceLight = Color(0x78FFFFFF)   // Ultra-thin clear glass @ 47%
-val GlassClearSurfaceDark = Color(0x4D1E2028)    // Ultra-thin clear obsidian glass @ 30%
+val GlassClearSurfaceLight = Color(0x85FFFFFF)   // Ultra-thin clear fallback glass @ 52%
+val GlassClearSurfaceDark = Color(0x6B181A22)    // Ultra-thin clear obsidian glass @ 42%
+
+// Real GPU Liquid Glass Low-Alpha Surface Tints (API 31+ RenderEffect blur + vibrancy + AGSL lens)
+// Intentionally translucent so live refracted & vibrancy-boosted backdrop colors shine clearly through.
+val GlassLiveClearLight = Color(0x1FFFFFFF)      // White @ 12%
+val GlassLiveClearDark = Color(0x38141822)       // Obsidian @ 22%
+
+val GlassLiveRegularLight = Color(0x47FFFFFF)    // White @ 28%
+val GlassLiveRegularDark = Color(0x52151822)     // Obsidian @ 32%
+
+val GlassLiveElevatedLight = Color(0x5CFFFFFF)   // White @ 36%
+val GlassLiveElevatedDark = Color(0x66141720)    // Obsidian @ 40%
+
+val GlassLiveBarLight = Color(0x4DF8FAFF)        // Cool translucent white @ 30% for bars/sidebars
+val GlassLiveBarDark = Color(0x61121520)         // Obsidian @ 38% for bars/sidebars
+
+val GlassLiveLockLight = Color(0x7AF4F7FC)       // Heavy-blur privacy lock veil @ 48% over 32dp GPU blur
+val GlassLiveLockDark = Color(0x8C0D1018)        // Heavy-blur dark lock veil @ 55% over 32dp GPU blur
+
+// API 26-30 Non-GPU-Blur Frost Fallbacks (higher alpha for crisp legibility when RenderEffect is unavailable)
+val GlassFallbackClearLight = Color(0xCCFFFFFF)    // 80%
+val GlassFallbackClearDark = Color(0xCC181B24)     // 80%
+val GlassFallbackRegularLight = Color(0xD9FFFFFF)  // 85%
+val GlassFallbackRegularDark = Color(0xD9151822)   // 85%
+val GlassFallbackElevatedLight = Color(0xE0F8FAFF) // 88%
+val GlassFallbackElevatedDark = Color(0xE0141720)  // 88%
 
 // Directional Specular Glass Rim Highlights (top-leading -> mid -> bottom-trailing chromatic catch-light)
 val GlassBorderLeadingLight = Color(0xEBFFFFFF)  // Crisp specular white @ 92%
@@ -83,9 +108,9 @@ val GlassSpecularLineLight = Color(0xD9FFFFFF)     // Top-edge 1px specular hair
 val GlassSpecularLineDark = Color(0x4DFFFFFF)      // Top-edge 1px specular hairline (Dark)
 
 // Active Sliding Glass Capsule Pill (TabBar & Segmented Control)
-val GlassActivePillLight = Color(0xF0FFFFFF)       // Luminous raised glass pill @ 94%
+val GlassActivePillLight = Color(0xD9FFFFFF)       // Luminous raised glass pill @ 85%
 val GlassActivePillDark = Color(0x38FFFFFF)        // Frosted illuminated glass pill @ 22%
 
 // Soft Ambient Shadows (cool-tinted in light mode, deep obsidian in dark mode)
-val GlassShadowLight = Color(0x1A0B2244)
-val GlassShadowDark = Color(0x66000000)
+val GlassShadowLight = Color(0x140A1E3D)
+val GlassShadowDark = Color(0x59000000)

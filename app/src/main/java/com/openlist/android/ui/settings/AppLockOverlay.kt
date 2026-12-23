@@ -47,8 +47,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -56,13 +58,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.vibrancy
 import com.openlist.android.core.util.AppLogger
 import com.openlist.android.service.AppLockManager
+import com.openlist.android.ui.theme.AmbientBlue
 import com.openlist.android.ui.theme.AmbientCyan
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassButton
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.LocalAmbientBackdrop
+import com.openlist.android.ui.theme.LocalContentBackdrop
 import com.openlist.android.ui.theme.LocalOpenListColors
 
 /**
@@ -89,6 +97,8 @@ fun AppLockOverlay(
     val colors = LocalOpenListColors.current
     val context = LocalContext.current
     val fragmentActivity = remember(context) { context.findFragmentActivity() }
+    val liveBackdrop = LocalContentBackdrop.current ?: LocalAmbientBackdrop.current
+    val supportsGpuBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
     var fallbackError by remember(isLocked) { mutableStateOf<String?>(null) }
 
@@ -228,9 +238,50 @@ fun AppLockOverlay(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            // Fully opaque ambient Liquid Glass backdrop matching iOS AppLockOverlayView:
-            // completely shields underlying screens/encrypted thumbnails while preserving luminous refraction.
-            AmbientGlassBackground()
+            // Genuine heavy-blur Liquid Glass lock veil over live app content on API 31+
+            // (completely obscures sensitive filenames/thumbnails while letting ambient light breathe),
+            // falling back to an opaque AmbientGlassBackground shield on API 26-30.
+            if (liveBackdrop != null && supportsGpuBlur) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawBackdrop(
+                            backdrop = liveBackdrop,
+                            shape = { RectangleShape },
+                            effects = {
+                                vibrancy()
+                                blur(32.dp.toPx())
+                            },
+                            highlight = null,
+                            shadow = null,
+                            onDrawSurface = {
+                                drawRect(colors.glassLiveLock)
+                                drawRect(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            AmbientBlue.copy(alpha = if (colors.isDark) 0.24f else 0.14f),
+                                            Color.Transparent,
+                                        ),
+                                        center = Offset(size.width * 0.12f, size.height * 0.10f),
+                                        radius = size.maxDimension * 0.72f,
+                                    ),
+                                )
+                                drawRect(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(
+                                            AmbientCyan.copy(alpha = if (colors.isDark) 0.18f else 0.11f),
+                                            Color.Transparent,
+                                        ),
+                                        center = Offset(size.width * 0.88f, size.height * 0.84f),
+                                        radius = size.maxDimension * 0.66f,
+                                    ),
+                                )
+                            },
+                        ),
+                )
+            } else {
+                AmbientGlassBackground()
+            }
 
             if (isLocked) {
                 val displayedError = fallbackError ?: authError
@@ -240,6 +291,11 @@ fun AppLockOverlay(
                         .widthIn(max = 380.dp)
                         .fillMaxWidth(),
                     cornerRadius = 28.dp,
+                    backdrop = liveBackdrop,
+                    useBackdrop = true,
+                    elevated = true,
+                    blurRadius = 22.dp,
+                    chromaticAberration = true,
                 ) {
                     Column(
                         modifier = Modifier
@@ -248,7 +304,11 @@ fun AppLockOverlay(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        GlassCircle(size = 94.dp) {
+                        GlassCircle(
+                            size = 94.dp,
+                            backdrop = liveBackdrop,
+                            chromaticAberration = true,
+                        ) {
                             Box(
                                 modifier = Modifier
                                     .size(64.dp)
@@ -321,6 +381,8 @@ fun AppLockOverlay(
                             prominent = true,
                             enabled = !isAuthenticating,
                             isLoading = isAuthenticating,
+                            backdrop = liveBackdrop,
+                            chromaticAberration = true,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(50.dp),
@@ -360,6 +422,7 @@ fun AppLockOverlay(
                                 onClick = { launchDeviceCredentialFallback() },
                                 prominent = false,
                                 enabled = !isAuthenticating,
+                                backdrop = liveBackdrop,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(46.dp),
@@ -381,12 +444,16 @@ fun AppLockOverlay(
                 }
             } else if (isPrivacyShieldActive) {
                 // Sleek iOS-matched centered Liquid Glass privacy shield emblem for switcher snapshots
-                GlassCircle(size = 96.dp) {
+                GlassCircle(
+                    size = 104.dp,
+                    backdrop = liveBackdrop,
+                    chromaticAberration = true,
+                ) {
                     Icon(
                         imageVector = Icons.Rounded.Shield,
                         contentDescription = "隐私保护已启用",
                         tint = colors.accent,
-                        modifier = Modifier.size(46.dp),
+                        modifier = Modifier.size(48.dp),
                     )
                 }
             }

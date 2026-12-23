@@ -1,5 +1,6 @@
 package com.openlist.android.ui.theme
 
+import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -32,6 +33,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -41,8 +43,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -50,8 +54,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -59,9 +65,69 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
+import com.kyant.backdrop.highlight.HighlightStyle
+import com.kyant.backdrop.shadow.InnerShadow
+import com.kyant.backdrop.shadow.Shadow
 import kotlin.math.max
+
+/**
+ * Non-recursive [Backdrop] provided exclusively to floating Liquid Glass chrome overlays
+ * (TabBars, TopBars, floating action pills, mini players, lock overlays).
+ *
+ * Any subtree that attaches `Modifier.layerBackdrop(backdrop)` MUST clear
+ * `LocalContentBackdrop provides null` inside that subtree so no descendant can ever
+ * self-sample its own recorded ancestor layer.
+ */
+val LocalContentBackdrop = staticCompositionLocalOf<Backdrop?> { null }
+
+/**
+ * Captured [AmbientGlassBackground] radial mesh backdrop so floating panels (sidebars,
+ * navigation rails, setup forms, or opt-in [GlassCard] surfaces) can refract live luminous
+ * ambient light without depending on scrolling content behind them.
+ */
+val LocalAmbientBackdrop = staticCompositionLocalOf<Backdrop?> { null }
+
+/**
+ * Non-recursive Liquid Glass backdrop host splitting a screen into two strict sibling layers:
+ * 1) `content`: recorded into [backdrop] via `Modifier.layerBackdrop(backdrop)` with
+ *    [LocalContentBackdrop] explicitly cleared to `null` (zero self-sampling possible).
+ * 2) `overlay`: sibling above `content` receiving `LocalContentBackdrop provides backdrop` so
+ *    floating glass chrome automatically refracts live content beneath it.
+ */
+@Composable
+fun LiquidGlassBackdropHost(
+    modifier: Modifier = Modifier,
+    backdrop: LayerBackdrop = rememberLayerBackdrop(),
+    content: @Composable BoxScope.(Backdrop) -> Unit,
+    overlay: @Composable BoxScope.(Backdrop) -> Unit,
+) {
+    Box(modifier = modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .layerBackdrop(backdrop),
+        ) {
+            CompositionLocalProvider(LocalContentBackdrop provides null) {
+                content(backdrop)
+            }
+        }
+        CompositionLocalProvider(LocalContentBackdrop provides backdrop) {
+            overlay(backdrop)
+        }
+    }
+}
 
 /**
  * Shared directional top-leading to bottom-trailing Liquid Glass specular rim brush.
@@ -97,12 +163,15 @@ fun rememberGlassSheenBrush(colors: OpenListColors = LocalOpenListColors.current
     }
 
 /**
- * Reusable Apple iOS 26 Liquid Glass surface modifier combining:
- * 1) Soft ambient elevation shadow
- * 2) Layered translucent frost base fill + vertical top-edge internal sheen
- * 3) Optional semantic glass tint
- * 4) Top-edge inner specular catch-light hairline
- * 5) Directional top-left-to-bottom-right chromatic specular rim border
+ * Reusable Apple iOS 26 / iPadOS 26 Liquid Glass surface modifier.
+ *
+ * - When an active [Backdrop] is available (explicit [backdrop] or sibling [LocalContentBackdrop]),
+ *   uses real GPU `drawBackdrop` (`vibrancy()` + `blur(px)` + corner-guarded AGSL `lens()` edge
+ *   refraction + directional `Highlight` + `Shadow` + optional `InnerShadow`) with low-alpha
+ *   translucent surface washes on API 31+ (and crisp high-alpha frost fallback on API 26-30).
+ * - When no [Backdrop] is active (content-layer `SpecularSurfaceCard` inside scrollable lists/grids),
+ *   paints a lightweight iOS `LiquidGlass.swift` specular translucent surface so the underlying
+ *   [AmbientGlassBackground] mesh glows cleanly through without GPU self-sampling overhead.
  */
 fun Modifier.liquidGlass(
     shape: Shape = RoundedCornerShape(16.dp),
@@ -111,86 +180,230 @@ fun Modifier.liquidGlass(
     elevated: Boolean = false,
     elevation: Dp = Dp.Unspecified,
     borderWidth: Dp = 0.75.dp,
+    backdrop: Backdrop? = null,
+    blurRadius: Dp = Dp.Unspecified,
+    refractionHeight: Dp = Dp.Unspecified,
+    refractionAmount: Dp = Dp.Unspecified,
+    chromaticAberration: Boolean = false,
+    disableAutoBackdrop: Boolean = false,
 ): Modifier = composed {
     val colors = LocalOpenListColors.current
-    val baseFill = when {
-        clear -> colors.glassClearSurface
-        elevated -> colors.glassCapsuleSurface
-        else -> colors.glassSurface
-    }
+    val activeBackdrop = backdrop ?: if (disableAutoBackdrop) null else LocalContentBackdrop.current
     val resolvedElevation = if (elevation != Dp.Unspecified) {
         elevation
     } else if (elevated) {
-        if (colors.isDark) 14.dp else 8.dp
+        if (colors.isDark) 14.dp else 9.dp
     } else {
         if (colors.isDark) 8.dp else 5.dp
     }
-    val rimBrush = rememberGlassRimBrush(colors)
-    val sheenBrush = rememberGlassSheenBrush(colors)
-    val specularLineColor = colors.glassSpecularLine
 
-    this
-        .then(
-            if (resolvedElevation > 0.dp) {
-                Modifier.shadow(
-                    elevation = resolvedElevation,
-                    shape = shape,
-                    clip = false,
-                    ambientColor = colors.glassShadow,
-                    spotColor = colors.glassShadow,
-                )
-            } else {
-                Modifier
-            },
-        )
-        .clip(shape)
-        .background(baseFill)
-        .background(sheenBrush)
-        .then(
-            if (tint != null) {
-                Modifier.background(
-                    tint.copy(
-                        alpha = when {
-                            elevated -> if (colors.isDark) 0.24f else 0.16f
-                            clear -> if (colors.isDark) 0.20f else 0.14f
-                            else -> if (colors.isDark) 0.18f else 0.12f
-                        },
-                    ),
-                )
-            } else {
-                Modifier
-            },
-        )
-        .drawWithContent {
-            drawContent()
-            // Subtle luminous top-edge specular catch-light simulating Liquid Glass bevel refraction
-            val inset = (size.width * 0.08f).coerceAtMost(24.dp.toPx())
-            if (size.width > inset * 2f) {
-                val y = 0.85.dp.toPx()
-                drawLine(
-                    brush = Brush.horizontalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.22f to specularLineColor.copy(alpha = specularLineColor.alpha * 0.75f),
-                            0.50f to specularLineColor,
-                            0.78f to specularLineColor.copy(alpha = specularLineColor.alpha * 0.75f),
-                            1.0f to Color.Transparent,
-                        ),
-                        startX = inset,
-                        endX = size.width - inset,
-                    ),
-                    start = Offset(inset, y),
-                    end = Offset(size.width - inset, y),
-                    strokeWidth = 1.dp.toPx(),
-                )
+    if (activeBackdrop != null) {
+        val supportsGpuBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val resolvedBlur = when {
+            blurRadius != Dp.Unspecified -> blurRadius
+            clear -> 10.dp
+            elevated -> 18.dp
+            else -> 14.dp
+        }
+        val resolvedRefractionHeight = when {
+            refractionHeight != Dp.Unspecified -> refractionHeight
+            clear -> 8.dp
+            elevated -> 14.dp
+            else -> 10.dp
+        }
+        val resolvedRefractionAmount = when {
+            refractionAmount != Dp.Unspecified -> refractionAmount
+            clear -> 16.dp
+            elevated -> 28.dp
+            else -> 20.dp
+        }
+        val surfaceFill = if (supportsGpuBlur) {
+            when {
+                clear -> colors.glassLiveClear
+                elevated -> colors.glassLiveElevated
+                else -> colors.glassLiveRegular
+            }
+        } else {
+            when {
+                clear -> colors.glassFallbackClear
+                elevated -> colors.glassFallbackElevated
+                else -> colors.glassFallbackRegular
             }
         }
-        .border(width = borderWidth, brush = rimBrush, shape = shape)
+        val topSheenColor = Color.White.copy(alpha = if (colors.isDark) 0.07f else 0.16f)
+        val semanticTintColor = tint?.copy(alpha = if (colors.isDark) 0.22f else 0.16f)
+        val highlightWidth = borderWidth.coerceAtLeast(0.75.dp)
+        val highlightBlur = if (elevated) 1.25.dp else 0.75.dp
+        val highlightAlpha = if (colors.isDark) 0.78f else 0.94f
+        val highlightColor = Color.White.copy(alpha = if (colors.isDark) 0.56f else 0.88f)
+        val shadowColor = colors.glassShadow
+        val innerShadowColor = if (colors.isDark) {
+            Color.White.copy(alpha = 0.08f)
+        } else {
+            Color.White.copy(alpha = 0.24f)
+        }
+
+        this
+            .drawBackdrop(
+                backdrop = activeBackdrop,
+                shape = { shape },
+                effects = {
+                    vibrancy()
+                    if (resolvedBlur > 0.dp) {
+                        blur(resolvedBlur.toPx())
+                    }
+                    if (shape is CornerBasedShape &&
+                        resolvedRefractionHeight > 0.dp &&
+                        resolvedRefractionAmount > 0.dp
+                    ) {
+                        lens(
+                            refractionHeight = resolvedRefractionHeight.toPx(),
+                            refractionAmount = resolvedRefractionAmount.toPx(),
+                            depthEffect = elevated,
+                            chromaticAberration = chromaticAberration,
+                        )
+                    }
+                },
+                highlight = {
+                    Highlight(
+                        width = highlightWidth,
+                        blurRadius = highlightBlur,
+                        alpha = highlightAlpha,
+                        style = HighlightStyle.Default(
+                            color = highlightColor,
+                            blendMode = BlendMode.Plus,
+                            angle = 45f,
+                            falloff = 1.0f,
+                        ),
+                    )
+                },
+                shadow = {
+                    if (resolvedElevation > 0.dp) {
+                        Shadow(
+                            radius = (resolvedElevation * 2.2f).coerceIn(10.dp, 28.dp),
+                            offset = DpOffset(0.dp, (resolvedElevation * 0.45f).coerceIn(2.dp, 10.dp)),
+                            color = shadowColor,
+                        )
+                    } else {
+                        null
+                    }
+                },
+                innerShadow = {
+                    if (elevated) {
+                        InnerShadow(
+                            radius = 8.dp,
+                            offset = DpOffset(0.dp, 1.dp),
+                            color = innerShadowColor,
+                            alpha = 1f,
+                            blendMode = BlendMode.SrcOver,
+                        )
+                    } else {
+                        null
+                    }
+                },
+                onDrawSurface = {
+                    drawRect(surfaceFill)
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.00f to topSheenColor,
+                                0.48f to topSheenColor.copy(alpha = topSheenColor.alpha * 0.25f),
+                                1.00f to Color.Transparent,
+                            ),
+                        ),
+                    )
+                    if (semanticTintColor != null) {
+                        drawRect(semanticTintColor)
+                    }
+                },
+            )
+            .clip(shape)
+    } else {
+        // Content-layer SpecularSurfaceCard (matched to iOS LiquidGlass.swift SpecularSurfaceCard)
+        val baseFill = when {
+            clear -> colors.glassClearSurface
+            elevated -> colors.glassCapsuleSurface
+            else -> colors.glassSurface
+        }
+        val rimBrush = rememberGlassRimBrush(colors)
+        val sheenBrush = rememberGlassSheenBrush(colors)
+        val specularLineColor = colors.glassSpecularLine
+
+        this
+            .then(
+                if (resolvedElevation > 0.dp) {
+                    Modifier.shadow(
+                        elevation = resolvedElevation,
+                        shape = shape,
+                        clip = false,
+                        ambientColor = colors.glassShadow,
+                        spotColor = colors.glassShadow,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .clip(shape)
+            .background(baseFill)
+            .background(
+                if (colors.isDark) {
+                    Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.00f to Color.White.copy(alpha = 0.08f),
+                            0.45f to Color.White.copy(alpha = 0.02f),
+                            1.00f to Color.Transparent,
+                        ),
+                    )
+                } else {
+                    sheenBrush
+                },
+            )
+            .then(
+                if (tint != null) {
+                    Modifier.background(
+                        tint.copy(
+                            alpha = when {
+                                elevated -> if (colors.isDark) 0.24f else 0.16f
+                                clear -> if (colors.isDark) 0.20f else 0.14f
+                                else -> if (colors.isDark) 0.18f else 0.12f
+                            },
+                        ),
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .drawWithContent {
+                drawContent()
+                val inset = (size.width * 0.08f).coerceAtMost(24.dp.toPx())
+                if (size.width > inset * 2f) {
+                    val y = 0.85.dp.toPx()
+                    drawLine(
+                        brush = Brush.horizontalGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.Transparent,
+                                0.22f to specularLineColor.copy(alpha = specularLineColor.alpha * 0.75f),
+                                0.50f to specularLineColor,
+                                0.78f to specularLineColor.copy(alpha = specularLineColor.alpha * 0.75f),
+                                1.0f to Color.Transparent,
+                            ),
+                            startX = inset,
+                            endX = size.width - inset,
+                        ),
+                        start = Offset(inset, y),
+                        end = Offset(size.width - inset, y),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                }
+            }
+            .border(width = borderWidth, brush = rimBrush, shape = shape)
+    }
 }
 
 /**
- * Subtle ambient radial mesh gradient backdrop matching iOS `AmbientGlassBackground` in LiquidGlass.swift
- * so translucent Liquid Glass surfaces have luminous depth and chromatic light to refract.
+ * Rich ambient radial mesh gradient backdrop matching iOS `AmbientGlassBackground` in LiquidGlass.swift
+ * so live Liquid Glass lenses have luminous blue, cyan, and indigo/violet light to refract in both
+ * light and dark themes.
  */
 @Composable
 fun AmbientGlassBackground(modifier: Modifier = Modifier) {
@@ -206,45 +419,62 @@ fun AmbientGlassBackground(modifier: Modifier = Modifier) {
         val h = size.height
         val baseDim = max(w, h).coerceAtLeast(1f)
 
-        val bluePeak = AmbientBlue.copy(alpha = if (isDark) 0.28f else 0.15f)
+        // Top-leading luminous Apple blue orb
+        val bluePeak = AmbientBlue.copy(alpha = if (isDark) 0.34f else 0.21f)
         drawRect(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.00f to bluePeak,
-                    0.10f to bluePeak,
-                    0.55f to bluePeak.copy(alpha = bluePeak.alpha * 0.38f),
+                    0.12f to bluePeak,
+                    0.56f to bluePeak.copy(alpha = bluePeak.alpha * 0.40f),
                     1.00f to Color.Transparent,
                 ),
-                center = Offset(0f, 0f),
-                radius = baseDim * 0.68f,
+                center = Offset(w * 0.06f, h * 0.04f),
+                radius = baseDim * 0.72f,
             ),
         )
 
-        val cyanPeak = AmbientCyan.copy(alpha = if (isDark) 0.21f else 0.13f)
+        // Top-trailing luminous cyan orb
+        val cyanPeak = AmbientCyan.copy(alpha = if (isDark) 0.28f else 0.18f)
         drawRect(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.00f to cyanPeak,
-                    0.08f to cyanPeak,
-                    0.52f to cyanPeak.copy(alpha = cyanPeak.alpha * 0.36f),
+                    0.10f to cyanPeak,
+                    0.54f to cyanPeak.copy(alpha = cyanPeak.alpha * 0.38f),
                     1.00f to Color.Transparent,
                 ),
-                center = Offset(w, 0f),
-                radius = baseDim * 0.58f,
+                center = Offset(w * 0.96f, h * 0.08f),
+                radius = baseDim * 0.62f,
             ),
         )
 
-        val indigoPeak = AmbientIndigo.copy(alpha = if (isDark) 0.17f else 0.08f)
+        // Mid-leading soft atmospheric aqua-blue drift for sidebars & centered glass cards
+        val midPeak = AmbientBlue.copy(alpha = if (isDark) 0.16f else 0.09f)
+        drawRect(
+            brush = Brush.radialGradient(
+                colorStops = arrayOf(
+                    0.00f to midPeak,
+                    0.48f to midPeak.copy(alpha = midPeak.alpha * 0.35f),
+                    1.00f to Color.Transparent,
+                ),
+                center = Offset(w * 0.16f, h * 0.56f),
+                radius = baseDim * 0.52f,
+            ),
+        )
+
+        // Bottom luminous indigo-violet orb giving bottom floating TabBars rich chromatic refraction
+        val indigoPeak = AmbientIndigo.copy(alpha = if (isDark) 0.25f else 0.14f)
         drawRect(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.00f to indigoPeak,
-                    0.10f to indigoPeak,
-                    0.56f to indigoPeak.copy(alpha = indigoPeak.alpha * 0.34f),
+                    0.12f to indigoPeak,
+                    0.58f to indigoPeak.copy(alpha = indigoPeak.alpha * 0.36f),
                     1.00f to Color.Transparent,
                 ),
-                center = Offset(w * 0.5f, h),
-                radius = baseDim * 0.65f,
+                center = Offset(w * 0.56f, h * 0.96f),
+                radius = baseDim * 0.70f,
             ),
         )
     }
@@ -261,6 +491,10 @@ fun GlassSurface(
     clear: Boolean = false,
     elevated: Boolean = false,
     elevation: Dp = Dp.Unspecified,
+    backdrop: Backdrop? = null,
+    blurRadius: Dp = Dp.Unspecified,
+    chromaticAberration: Boolean = false,
+    disableAutoBackdrop: Boolean = false,
     contentAlignment: Alignment = Alignment.TopStart,
     content: @Composable BoxScope.() -> Unit,
 ) {
@@ -271,6 +505,10 @@ fun GlassSurface(
             clear = clear,
             elevated = elevated,
             elevation = elevation,
+            backdrop = backdrop,
+            blurRadius = blurRadius,
+            chromaticAberration = chromaticAberration,
+            disableAutoBackdrop = disableAutoBackdrop,
         ),
         contentAlignment = contentAlignment,
         content = content,
@@ -278,24 +516,42 @@ fun GlassSurface(
 }
 
 /**
- * Translucent rounded card with layered frost fill, top inner specular catch-light,
- * directional top-leading-to-bottom-trailing glass rim, and soft ambient elevation,
- * matching iOS `SpecularSurfaceCard` / `adaptiveGlassRect`.
+ * Translucent rounded card matching iOS `SpecularSurfaceCard` / `adaptiveGlassRect`.
+ *
+ * By default (`useBackdrop = false`, `backdrop = null`), renders as a lightweight content-layer
+ * specular card that never auto-samples [LocalContentBackdrop] (preventing self-sampling or
+ * expensive per-row GPU blur inside scrollable lists). Pass `useBackdrop = true` or an explicit
+ * [backdrop] (such as `LocalAmbientBackdrop.current` or a sibling `LiquidGlassBackdropHost`
+ * backdrop) to enable live GPU blur, vibrancy, and lens refraction.
  */
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 16.dp,
     tint: Color? = null,
+    backdrop: Backdrop? = null,
+    useBackdrop: Boolean = false,
+    elevated: Boolean = false,
+    blurRadius: Dp = Dp.Unspecified,
+    chromaticAberration: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(cornerRadius)
+    val resolvedBackdrop = backdrop ?: if (useBackdrop) {
+        LocalContentBackdrop.current ?: LocalAmbientBackdrop.current
+    } else {
+        null
+    }
     Column(
         modifier = modifier.liquidGlass(
             shape = shape,
             tint = tint,
             clear = false,
-            elevated = false,
+            elevated = elevated,
+            backdrop = resolvedBackdrop,
+            blurRadius = blurRadius,
+            chromaticAberration = chromaticAberration,
+            disableAutoBackdrop = true,
         ),
         content = content,
     )
@@ -303,11 +559,17 @@ fun GlassCard(
 
 /**
  * Pill-shaped translucent floating control bar or badge, matching iOS `adaptiveGlassCapsule`.
+ * Automatically inherits [LocalContentBackdrop] for real GPU blur, vibrancy, and chromatic lens
+ * refraction when hosted inside a sibling overlay.
  */
 @Composable
 fun FloatingGlassCapsule(
     modifier: Modifier = Modifier,
     tint: Color? = null,
+    clear: Boolean = false,
+    backdrop: Backdrop? = null,
+    chromaticAberration: Boolean = true,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
     content: @Composable RowScope.() -> Unit,
 ) {
     Row(
@@ -315,12 +577,38 @@ fun FloatingGlassCapsule(
             .liquidGlass(
                 shape = CircleShape,
                 tint = tint,
-                clear = false,
+                clear = clear,
                 elevated = true,
+                backdrop = backdrop,
+                chromaticAberration = chromaticAberration,
             )
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
+        content = content,
+    )
+}
+
+/**
+ * Alias for [FloatingGlassCapsule] matching Wave 0/Wave 1 naming conventions.
+ */
+@Composable
+fun GlassCapsule(
+    modifier: Modifier = Modifier,
+    tint: Color? = null,
+    clear: Boolean = false,
+    backdrop: Backdrop? = null,
+    chromaticAberration: Boolean = true,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    FloatingGlassCapsule(
+        modifier = modifier,
+        tint = tint,
+        clear = clear,
+        backdrop = backdrop,
+        chromaticAberration = chromaticAberration,
+        contentPadding = contentPadding,
         content = content,
     )
 }
@@ -335,6 +623,8 @@ fun GlassPill(
     clear: Boolean = false,
     onClick: (() -> Unit)? = null,
     contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+    backdrop: Backdrop? = null,
+    chromaticAberration: Boolean = false,
     content: @Composable RowScope.() -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -356,6 +646,8 @@ fun GlassPill(
                 tint = tint,
                 clear = clear,
                 elevated = true,
+                backdrop = backdrop,
+                chromaticAberration = chromaticAberration,
             )
             .then(
                 if (onClick != null) {
@@ -376,7 +668,46 @@ fun GlassPill(
 }
 
 /**
+ * Compact Liquid Glass pill badge for counters, file tags, and status chips.
+ */
+@Composable
+fun GlassBadge(
+    text: String,
+    modifier: Modifier = Modifier,
+    tint: Color? = null,
+    contentColor: Color = tint ?: LocalOpenListColors.current.accent,
+    backdrop: Backdrop? = null,
+) {
+    Box(
+        modifier = modifier
+            .liquidGlass(
+                shape = CircleShape,
+                tint = tint,
+                clear = true,
+                elevated = false,
+                elevation = 0.dp,
+                borderWidth = 0.75.dp,
+                backdrop = backdrop,
+                blurRadius = 10.dp,
+                refractionHeight = 6.dp,
+                refractionAmount = 12.dp,
+            )
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
  * Circular Liquid Glass orb / icon container matching iOS `adaptiveGlassCircle`.
+ * Automatically inherits [LocalContentBackdrop] with real GPU blur, vibrancy, and chromatic edge lens.
  */
 @Composable
 fun GlassCircle(
@@ -385,6 +716,8 @@ fun GlassCircle(
     tint: Color? = null,
     clear: Boolean = false,
     onClick: (() -> Unit)? = null,
+    backdrop: Backdrop? = null,
+    chromaticAberration: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
@@ -407,6 +740,8 @@ fun GlassCircle(
                 tint = tint,
                 clear = clear,
                 elevated = true,
+                backdrop = backdrop,
+                chromaticAberration = chromaticAberration,
             )
             .then(
                 if (onClick != null) {
@@ -426,8 +761,9 @@ fun GlassCircle(
 
 /**
  * Apple iOS 26 Liquid Glass capsule button matching `adaptiveGlassButton(prominent:)`.
- * - `prominent = true`: Luminous accent glass fill with top specular reflection and soft blue ambient glow.
- * - `prominent = false`: Translucent frosted glass pill with specular rim and accent/label content.
+ * - `prominent = true`: Luminous blue-tinted Liquid Glass with live GPU edge refraction when a
+ *   [Backdrop] is present (or vibrant specular gradient fallback when none is active).
+ * - `prominent = false`: Translucent frosted Liquid Glass pill inheriting [LocalContentBackdrop].
  */
 @Composable
 fun GlassButton(
@@ -438,9 +774,12 @@ fun GlassButton(
     isLoading: Boolean = false,
     shape: Shape = CircleShape,
     contentPadding: PaddingValues = PaddingValues(horizontal = 20.dp, vertical = 13.dp),
+    backdrop: Backdrop? = null,
+    chromaticAberration: Boolean = false,
     content: @Composable RowScope.() -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val activeBackdrop = backdrop ?: LocalContentBackdrop.current
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -451,43 +790,121 @@ fun GlassButton(
     val effectiveEnabled = enabled && !isLoading
 
     val buttonModifier = if (prominent) {
-        val fillAlpha = if (effectiveEnabled) 1f else 0.44f
+        val supportsGpuBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val fillAlpha = if (effectiveEnabled) {
+            if (activeBackdrop != null && supportsGpuBlur) 0.80f else 1f
+        } else {
+            0.44f
+        }
         val topBlue = colors.accent.copy(alpha = fillAlpha)
-        val bottomBlue = colors.brandAccent.copy(alpha = fillAlpha)
-        val glowColor = colors.accent.copy(alpha = if (effectiveEnabled) (if (colors.isDark) 0.44f else 0.32f) else 0f)
-        val prominentRim = Brush.linearGradient(
-            colors = listOf(
-                Color.White.copy(alpha = if (effectiveEnabled) 0.62f else 0.25f),
-                Color.White.copy(alpha = if (effectiveEnabled) 0.16f else 0.08f),
-                Color.White.copy(alpha = if (effectiveEnabled) 0.26f else 0.10f),
-            ),
-            start = Offset.Zero,
-            end = Offset.Infinite,
+        val bottomBlue = colors.brandAccent.copy(alpha = (fillAlpha + 0.06f).coerceAtMost(1f))
+        val glowColor = colors.accent.copy(
+            alpha = if (effectiveEnabled) (if (colors.isDark) 0.44f else 0.30f) else 0f,
         )
-        modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .shadow(
-                elevation = if (effectiveEnabled) 12.dp else 0.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = glowColor,
-                spotColor = glowColor,
-            )
-            .clip(shape)
-            .background(Brush.verticalGradient(colors = listOf(topBlue, bottomBlue)))
-            .background(
-                Brush.verticalGradient(
-                    colorStops = arrayOf(
-                        0.0f to Color.White.copy(alpha = if (effectiveEnabled) 0.28f else 0.10f),
-                        0.45f to Color.White.copy(alpha = 0.04f),
-                        1.0f to Color.Transparent,
-                    ),
+
+        if (activeBackdrop != null) {
+            modifier
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .drawBackdrop(
+                    backdrop = activeBackdrop,
+                    shape = { shape },
+                    effects = {
+                        vibrancy()
+                        blur(14.dp.toPx())
+                        if (shape is CornerBasedShape) {
+                            lens(
+                                refractionHeight = 12.dp.toPx(),
+                                refractionAmount = 22.dp.toPx(),
+                                depthEffect = true,
+                                chromaticAberration = chromaticAberration,
+                            )
+                        }
+                    },
+                    highlight = {
+                        Highlight(
+                            width = 0.85.dp,
+                            blurRadius = 1.dp,
+                            alpha = if (effectiveEnabled) 0.92f else 0.40f,
+                            style = HighlightStyle.Default(
+                                color = Color.White.copy(alpha = if (effectiveEnabled) 0.72f else 0.30f),
+                                blendMode = BlendMode.Plus,
+                                angle = 45f,
+                                falloff = 1.0f,
+                            ),
+                        )
+                    },
+                    shadow = {
+                        if (effectiveEnabled) {
+                            Shadow(
+                                radius = 18.dp,
+                                offset = DpOffset(0.dp, 6.dp),
+                                color = glowColor,
+                            )
+                        } else {
+                            null
+                        }
+                    },
+                    innerShadow = {
+                        InnerShadow(
+                            radius = 6.dp,
+                            offset = DpOffset(0.dp, 1.dp),
+                            color = Color.White.copy(alpha = if (effectiveEnabled) 0.24f else 0.08f),
+                            alpha = 1f,
+                            blendMode = BlendMode.SrcOver,
+                        )
+                    },
+                    onDrawSurface = {
+                        drawRect(Brush.verticalGradient(colors = listOf(topBlue, bottomBlue)))
+                        drawRect(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.0f to Color.White.copy(alpha = if (effectiveEnabled) 0.26f else 0.08f),
+                                    0.45f to Color.White.copy(alpha = 0.04f),
+                                    1.0f to Color.Transparent,
+                                ),
+                            ),
+                        )
+                    },
+                )
+                .clip(shape)
+        } else {
+            val prominentRim = Brush.linearGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = if (effectiveEnabled) 0.62f else 0.25f),
+                    Color.White.copy(alpha = if (effectiveEnabled) 0.16f else 0.08f),
+                    Color.White.copy(alpha = if (effectiveEnabled) 0.26f else 0.10f),
                 ),
+                start = Offset.Zero,
+                end = Offset.Infinite,
             )
-            .border(width = 0.85.dp, brush = prominentRim, shape = shape)
+            modifier
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .shadow(
+                    elevation = if (effectiveEnabled) 12.dp else 0.dp,
+                    shape = shape,
+                    clip = false,
+                    ambientColor = glowColor,
+                    spotColor = glowColor,
+                )
+                .clip(shape)
+                .background(Brush.verticalGradient(colors = listOf(topBlue, bottomBlue)))
+                .background(
+                    Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color.White.copy(alpha = if (effectiveEnabled) 0.28f else 0.10f),
+                            0.45f to Color.White.copy(alpha = 0.04f),
+                            1.0f to Color.Transparent,
+                        ),
+                    ),
+                )
+                .border(width = 0.85.dp, brush = prominentRim, shape = shape)
+        }
     } else {
         modifier
             .graphicsLayer {
@@ -499,6 +916,8 @@ fun GlassButton(
                 shape = shape,
                 elevated = true,
                 borderWidth = 0.75.dp,
+                backdrop = backdrop,
+                chromaticAberration = chromaticAberration,
             )
     }
 
@@ -526,8 +945,8 @@ fun GlassButton(
 }
 
 /**
- * Translucent Liquid Glass top navigation bar with status-bar inset handling,
- * subtle frosted sheen, and a crisp bottom specular hairline.
+ * Translucent Liquid Glass top navigation bar with live GPU backdrop vibrancy & blur when hosted
+ * in a sibling overlay, status-bar inset handling, and a crisp bottom specular hairline.
  */
 @Composable
 fun GlassTopBar(
@@ -537,15 +956,47 @@ fun GlassTopBar(
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable RowScope.() -> Unit)? = null,
     centerTitle: Boolean = true,
+    backdrop: Backdrop? = null,
+    blurRadius: Dp = 18.dp,
 ) {
     val colors = LocalOpenListColors.current
     val sheenBrush = rememberGlassSheenBrush(colors)
+    val activeBackdrop = backdrop ?: LocalContentBackdrop.current
+    val supportsGpuBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+    val barSurfaceModifier = if (activeBackdrop != null) {
+        val liveFill = if (supportsGpuBlur) colors.glassLiveBar else colors.glassBarSurface
+        val topSheen = Color.White.copy(alpha = if (colors.isDark) 0.06f else 0.14f)
+        Modifier.drawBackdrop(
+            backdrop = activeBackdrop,
+            shape = { RectangleShape },
+            effects = {
+                vibrancy()
+                if (blurRadius > 0.dp) {
+                    blur(blurRadius.toPx())
+                }
+            },
+            highlight = null,
+            shadow = null,
+            onDrawSurface = {
+                drawRect(liveFill)
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(topSheen, Color.Transparent),
+                    ),
+                )
+            },
+        )
+    } else {
+        Modifier
+            .background(colors.glassBarSurface)
+            .background(sheenBrush)
+    }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(colors.glassBarSurface)
-            .background(sheenBrush)
+            .then(barSurfaceModifier)
             .statusBarsPadding(),
     ) {
         Box(
@@ -602,7 +1053,7 @@ fun GlassTopBar(
                     Brush.horizontalGradient(
                         colors = listOf(
                             colors.separator.copy(alpha = 0.25f),
-                            colors.glassBorder.copy(alpha = if (colors.isDark) 0.28f else 0.65f),
+                            colors.glassBorder.copy(alpha = if (colors.isDark) 0.34f else 0.72f),
                             colors.separator.copy(alpha = 0.25f),
                         ),
                     ),
@@ -613,20 +1064,29 @@ fun GlassTopBar(
 
 /**
  * Floating Liquid Glass pill bar container for bottom navigation bars and floating action docks.
+ * Automatically inherits [LocalContentBackdrop] with real GPU vibrancy, blur, and chromatic edge lens.
  */
 @Composable
 fun GlassFloatingBar(
     modifier: Modifier = Modifier,
     shape: Shape = CircleShape,
     contentPadding: PaddingValues = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+    tint: Color? = null,
+    backdrop: Backdrop? = null,
+    blurRadius: Dp = 18.dp,
+    chromaticAberration: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
     Box(
         modifier = modifier
             .liquidGlass(
                 shape = shape,
+                tint = tint,
                 elevated = true,
                 borderWidth = 0.85.dp,
+                backdrop = backdrop,
+                blurRadius = blurRadius,
+                chromaticAberration = chromaticAberration,
             )
             .padding(contentPadding),
         content = content,
@@ -644,14 +1104,23 @@ fun EmptyStateGlassCard(
     modifier: Modifier = Modifier,
     actionTitle: String? = null,
     onAction: (() -> Unit)? = null,
+    backdrop: Backdrop? = null,
+    useBackdrop: Boolean = false,
 ) {
     val colors = LocalOpenListColors.current
+    val resolvedBackdrop = backdrop ?: if (useBackdrop) {
+        LocalContentBackdrop.current ?: LocalAmbientBackdrop.current
+    } else {
+        null
+    }
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
     ) {
         GlassCard(
             cornerRadius = 24.dp,
+            backdrop = resolvedBackdrop,
+            useBackdrop = useBackdrop,
             modifier = Modifier
                 .padding(horizontal = 28.dp)
                 .fillMaxWidth(),
@@ -663,7 +1132,7 @@ fun EmptyStateGlassCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                GlassCircle(size = 78.dp, clear = false) {
+                GlassCircle(size = 78.dp, clear = false, backdrop = resolvedBackdrop) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
@@ -696,6 +1165,7 @@ fun EmptyStateGlassCard(
                     GlassButton(
                         onClick = onAction,
                         prominent = true,
+                        backdrop = resolvedBackdrop,
                     ) {
                         Text(
                             text = actionTitle,
@@ -710,30 +1180,77 @@ fun EmptyStateGlassCard(
 }
 
 /**
+ * Alias for [EmptyStateGlassCard] matching Wave 0/Wave 1 naming conventions.
+ */
+@Composable
+fun GlassEmptyState(
+    icon: ImageVector,
+    title: String,
+    description: String,
+    modifier: Modifier = Modifier,
+    actionTitle: String? = null,
+    onAction: (() -> Unit)? = null,
+    backdrop: Backdrop? = null,
+    useBackdrop: Boolean = false,
+) {
+    EmptyStateGlassCard(
+        icon = icon,
+        title = title,
+        description = description,
+        modifier = modifier,
+        actionTitle = actionTitle,
+        onAction = onAction,
+        backdrop = backdrop,
+        useBackdrop = useBackdrop,
+    )
+}
+
+/**
+ * Section header label matching iOS inset-grouped list typography.
+ */
+@Composable
+fun GlassSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalOpenListColors.current
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelMedium.copy(
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 0.2.sp,
+        ),
+        color = colors.secondaryLabel,
+        modifier = modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+    )
+}
+
+/**
  * iOS `InsetGroupedListStyle` Liquid Glass rounded section container with optional header and footer.
+ * Defaults to lightweight content-layer specular glass; pass `useBackdrop = true` or [backdrop]
+ * to refract live ambient mesh (e.g. on setup or modal forms).
  */
 @Composable
 fun IosGroupedSection(
     title: String? = null,
     footer: String? = null,
     modifier: Modifier = Modifier,
+    backdrop: Backdrop? = null,
+    useBackdrop: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = LocalOpenListColors.current
     val cardShape = RoundedCornerShape(18.dp)
+    val resolvedBackdrop = backdrop ?: if (useBackdrop) {
+        LocalContentBackdrop.current ?: LocalAmbientBackdrop.current
+    } else {
+        null
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         if (!title.isNullOrBlank()) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.2.sp,
-                ),
-                color = colors.secondaryLabel,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
-            )
+            GlassSectionHeader(title = title)
         }
 
         Column(
@@ -745,6 +1262,8 @@ fun IosGroupedSection(
                     elevated = false,
                     elevation = if (colors.isDark) 6.dp else 4.dp,
                     borderWidth = 0.75.dp,
+                    backdrop = resolvedBackdrop,
+                    disableAutoBackdrop = true,
                 ),
             content = content,
         )
@@ -761,6 +1280,28 @@ fun IosGroupedSection(
 }
 
 /**
+ * Alias for [IosGroupedSection] matching Wave 0/Wave 1 naming conventions.
+ */
+@Composable
+fun GlassGroupedSection(
+    title: String? = null,
+    footer: String? = null,
+    modifier: Modifier = Modifier,
+    backdrop: Backdrop? = null,
+    useBackdrop: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    IosGroupedSection(
+        title = title,
+        footer = footer,
+        modifier = modifier,
+        backdrop = backdrop,
+        useBackdrop = useBackdrop,
+        content = content,
+    )
+}
+
+/**
  * Subtle hairline divider aligned to iOS Settings row text inset.
  */
 @Composable
@@ -773,6 +1314,20 @@ fun IosHairlineDivider(
         modifier = modifier.padding(start = startIndent),
         thickness = 0.5.dp,
         color = colors.separator,
+    )
+}
+
+/**
+ * Alias for [IosHairlineDivider] matching Wave 0/Wave 1 naming conventions.
+ */
+@Composable
+fun GlassListDivider(
+    modifier: Modifier = Modifier,
+    startIndent: Dp = 56.dp,
+) {
+    IosHairlineDivider(
+        modifier = modifier,
+        startIndent = startIndent,
     )
 }
 
@@ -893,7 +1448,8 @@ fun IosSettingsRow(
 
 /**
  * Apple iOS 26 Liquid Glass capsule segmented picker with a smooth spring-animated
- * sliding luminous glass capsule thumb and specular rim border.
+ * sliding luminous glass capsule thumb and live GPU backdrop refraction when hosted
+ * over a sibling [Backdrop].
  */
 @Composable
 fun IosSegmentedControl(
@@ -901,10 +1457,12 @@ fun IosSegmentedControl(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    backdrop: Backdrop? = null,
 ) {
     if (items.isEmpty()) return
 
     val colors = LocalOpenListColors.current
+    val activeBackdrop = backdrop ?: LocalContentBackdrop.current
     val safeSelected = selectedIndex.coerceIn(0, items.lastIndex)
     val trackShape = CircleShape
     val thumbShape = CircleShape
@@ -915,8 +1473,25 @@ fun IosSegmentedControl(
         Color(0x18767680)
     }
 
-    BoxWithConstraints(
-        modifier = modifier
+    val trackModifier = if (activeBackdrop != null) {
+        modifier
+            .fillMaxWidth()
+            .height(38.dp)
+            .liquidGlass(
+                shape = trackShape,
+                clear = true,
+                elevated = false,
+                elevation = 0.dp,
+                borderWidth = 0.75.dp,
+                backdrop = activeBackdrop,
+                blurRadius = 12.dp,
+                refractionHeight = 6.dp,
+                refractionAmount = 14.dp,
+            )
+            .background(trackBg)
+            .padding(3.dp)
+    } else {
+        modifier
             .fillMaxWidth()
             .height(38.dp)
             .clip(trackShape)
@@ -926,8 +1501,10 @@ fun IosSegmentedControl(
                 color = if (colors.isDark) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.55f),
                 shape = trackShape,
             )
-            .padding(3.dp),
-    ) {
+            .padding(3.dp)
+    }
+
+    BoxWithConstraints(modifier = trackModifier) {
         val segmentWidth = maxWidth / items.size
         val thumbOffset by animateDpAsState(
             targetValue = segmentWidth * safeSelected,
@@ -1004,4 +1581,24 @@ fun IosSegmentedControl(
             }
         }
     }
+}
+
+/**
+ * Alias for [IosSegmentedControl] matching Wave 0/Wave 1 naming conventions.
+ */
+@Composable
+fun GlassSegmentedControl(
+    items: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    backdrop: Backdrop? = null,
+) {
+    IosSegmentedControl(
+        items = items,
+        selectedIndex = selectedIndex,
+        onSelect = onSelect,
+        modifier = modifier,
+        backdrop = backdrop,
+    )
 }

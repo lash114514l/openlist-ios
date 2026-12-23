@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,13 +50,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.openlist.android.core.model.CryptDirectContext
 import com.openlist.android.core.model.FilePreviewCategory
 import com.openlist.android.core.model.OpenListObject
@@ -71,9 +76,11 @@ import com.openlist.android.ui.theme.GlassButton
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.GlassCircle
 import com.openlist.android.ui.theme.GlassPill
+import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSettingsRow
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
@@ -102,6 +109,7 @@ internal fun FileDetailFallbackScreen(
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
     val normalizedPath = remember(path) { PathUtils.normalizePath(path) }
@@ -163,6 +171,7 @@ internal fun FileDetailFallbackScreen(
     var downloadedBytes by remember { mutableLongStateOf(0L) }
     var totalBytes by remember(hydratedSize) { mutableLongStateOf(hydratedSize) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
+    var topBarHeightPx by remember { mutableStateOf(0) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -246,339 +255,398 @@ internal fun FileDetailFallbackScreen(
         else -> Icons.Rounded.InsertDriveFile to colors.accent
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        AmbientGlassBackground()
+    val topBarHeightDp = with(density) {
+        if (topBarHeightPx > 0) topBarHeightPx.toDp() else 92.dp
+    }
+    val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
+    val verticalPad = if (layoutInfo.isTabletOrWide) 24.dp else 18.dp
+    val readableMaxWidth = if (layoutInfo.isTabletOrWide) 600.dp else Dp.Unspecified
 
-        Column(modifier = Modifier.fillMaxSize()) {
-            PreviewTopBar(
-                title = "文件详情",
-                subtitle = obj.name,
-                isEncrypted = cryptContext != null,
-                onDismiss = {
-                    activeJob?.cancel()
-                    onDismiss()
-                },
-            )
+    // Separate ambient backdrop so the hero GlassCard refracts the live radial mesh with zero self-sampling
+    val ambientBackdrop = rememberLayerBackdrop()
 
-            val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
-            val verticalPad = if (layoutInfo.isTabletOrWide) 24.dp else 18.dp
-            val readableMaxWidth = if (layoutInfo.isTabletOrWide) 600.dp else Dp.Unspecified
+    LiquidGlassBackdropHost(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            Box(modifier = Modifier.fillMaxSize()) {
+                AmbientGlassBackground(
+                    modifier = Modifier.layerBackdrop(ambientBackdrop),
+                )
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .windowInsetsPadding(WindowInsets.navigationBars),
-                contentAlignment = Alignment.TopCenter,
-            ) {
-                ReadableContentContainer(maxWidth = readableMaxWidth) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = horizontalPad, vertical = verticalPad),
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
-                    ) {
-                        // Hero Liquid Glass Card matching iOS FileDetailFallbackSheet
-                        GlassCard(
-                            modifier = Modifier.fillMaxWidth(),
-                            cornerRadius = 24.dp,
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    ReadableContentContainer(maxWidth = readableMaxWidth) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    start = horizontalPad,
+                                    end = horizontalPad,
+                                    top = topBarHeightDp + verticalPad,
+                                    bottom = verticalPad,
+                                )
+                                .windowInsetsPadding(WindowInsets.navigationBars),
+                            verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 20.dp, vertical = 24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            // Hero GPU Lens-Refracted Liquid Glass Card matching iOS 26 FileDetailFallbackSheet
+                            GlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                cornerRadius = 24.dp,
+                                backdrop = ambientBackdrop,
+                                useBackdrop = true,
+                                elevated = true,
+                                chromaticAberration = true,
                             ) {
-                                GlassCircle(
-                                    size = 84.dp,
-                                    tint = iconTint,
-                                    clear = false,
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    Icon(
-                                        imageVector = iconVector,
-                                        contentDescription = null,
+                                    GlassCircle(
+                                        size = 84.dp,
                                         tint = iconTint,
-                                        modifier = Modifier.size(40.dp),
-                                    )
-                                }
-
-                                SelectionContainer {
-                                    Text(
-                                        text = obj.name,
-                                        style = MaterialTheme.typography.titleMedium.copy(
-                                            fontSize = 18.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = colors.label,
-                                        textAlign = TextAlign.Center,
-                                    )
-                                }
-
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    if (ext.isNotEmpty()) {
-                                        GlassPill(
+                                        clear = false,
+                                        backdrop = ambientBackdrop,
+                                    ) {
+                                        Icon(
+                                            imageVector = iconVector,
+                                            contentDescription = null,
                                             tint = iconTint,
-                                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp),
-                                        ) {
+                                            modifier = Modifier.size(40.dp),
+                                        )
+                                    }
+
+                                    SelectionContainer {
+                                        Text(
+                                            text = obj.name,
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontSize = 18.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = colors.label,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                    }
+
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (ext.isNotEmpty()) {
+                                            GlassPill(
+                                                tint = iconTint,
+                                                backdrop = ambientBackdrop,
+                                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp),
+                                            ) {
+                                                Text(
+                                                    text = ext.uppercase(Locale.ROOT),
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = FontFamily.Monospace,
+                                                    ),
+                                                    color = iconTint,
+                                                )
+                                            }
+                                        }
+                                        if (hydratedSize > 0L) {
                                             Text(
-                                                text = ext.uppercase(Locale.ROOT),
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontWeight = FontWeight.Bold,
+                                                text = Formatters.formatBytes(hydratedSize),
+                                                style = MaterialTheme.typography.labelMedium.copy(
                                                     fontFamily = FontFamily.Monospace,
                                                 ),
-                                                color = iconTint,
+                                                color = colors.secondaryLabel,
+                                            )
+                                        }
+                                        if (hydratedModifiedMs > 0L) {
+                                            Text(
+                                                text = "· ${Formatters.formatDate(hydratedModifiedMs)}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = colors.secondaryLabel,
                                             )
                                         }
                                     }
-                                    if (hydratedSize > 0L) {
-                                        Text(
-                                            text = Formatters.formatBytes(hydratedSize),
-                                            style = MaterialTheme.typography.labelMedium.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                            ),
-                                            color = colors.secondaryLabel,
-                                        )
-                                    }
-                                    if (hydratedModifiedMs > 0L) {
-                                        Text(
-                                            text = "· ${Formatters.formatDate(hydratedModifiedMs)}",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = colors.secondaryLabel,
-                                        )
-                                    }
-                                }
 
-                                if (isDownloadingForAction) {
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    val progress = if (totalBytes > 0L) {
-                                        (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                                    } else {
-                                        null
+                                    if (isDownloadingForAction) {
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        val progress = if (totalBytes > 0L) {
+                                            (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                        } else {
+                                            null
+                                        }
+                                        val progressTrack = colors.label.copy(alpha = if (colors.isDark) 0.14f else 0.10f)
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            if (progress != null) {
+                                                LinearProgressIndicator(
+                                                    progress = { progress },
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(4.dp)),
+                                                    color = colors.accent,
+                                                    trackColor = progressTrack,
+                                                )
+                                            } else {
+                                                LinearProgressIndicator(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(4.dp)),
+                                                    color = colors.accent,
+                                                    trackColor = progressTrack,
+                                                )
+                                            }
+                                            Text(
+                                                text = "$actionLabel · ${Formatters.formatBytes(downloadedBytes)}" +
+                                                    if (totalBytes > 0L) " / ${Formatters.formatBytes(totalBytes)}" else "",
+                                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                                color = colors.secondaryLabel,
+                                            )
+                                        }
                                     }
-                                    Column(
+
+                                    // Optional built-in media action when a decrypted video/image lands here
+                                    if (onOpenVideo != null) {
+                                        GlassButton(
+                                            onClick = onOpenVideo,
+                                            prominent = true,
+                                            backdrop = ambientBackdrop,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PlayArrow,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = "使用内置播放器播放",
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = Color.White,
+                                            )
+                                        }
+                                    } else if (onOpenImages != null) {
+                                        GlassButton(
+                                            onClick = onOpenImages,
+                                            prominent = true,
+                                            backdrop = ambientBackdrop,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Image,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = "使用内置画廊查看",
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = Color.White,
+                                            )
+                                        }
+                                    }
+
+                                    // Primary CTA: Open externally via FileProvider
+                                    GlassButton(
+                                        onClick = {
+                                            runFileAction("准备打开文件") { file ->
+                                                openLocalFileExternally(context, container, file, obj.name)
+                                            }
+                                        },
+                                        prominent = onOpenVideo == null && onOpenImages == null,
+                                        enabled = !isDownloadingForAction,
+                                        isLoading = isDownloadingForAction,
+                                        backdrop = ambientBackdrop,
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        if (progress != null) {
-                                            LinearProgressIndicator(
-                                                progress = { progress },
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(4.dp)),
-                                                color = colors.accent,
-                                                trackColor = colors.elevatedSurface,
+                                        val isProminent = onOpenVideo == null && onOpenImages == null
+                                        val contentTint = if (isProminent) Color.White else colors.accent
+                                        if (isDownloadingForAction) {
+                                            Text(
+                                                text = "正在准备文件…",
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = contentTint,
                                             )
                                         } else {
-                                            LinearProgressIndicator(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(4.dp)),
-                                                color = colors.accent,
-                                                trackColor = colors.elevatedSurface,
+                                            Icon(
+                                                imageVector = Icons.Rounded.OpenInNew,
+                                                contentDescription = null,
+                                                tint = contentTint,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Text(
+                                                text = if (resolvedLocalFile != null) "用系统应用打开" else "下载并用系统应用打开",
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = contentTint,
                                             )
                                         }
-                                        Text(
-                                            text = "$actionLabel · ${Formatters.formatBytes(downloadedBytes)}" +
-                                                if (totalBytes > 0L) " / ${Formatters.formatBytes(totalBytes)}" else "",
-                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                            color = colors.secondaryLabel,
-                                        )
-                                    }
-                                }
-
-                                // Optional built-in media action when a decrypted video/image lands here
-                                if (onOpenVideo != null) {
-                                    GlassButton(
-                                        onClick = onOpenVideo,
-                                        prominent = true,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.PlayArrow,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = "使用内置播放器播放",
-                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                            color = Color.White,
-                                        )
-                                    }
-                                } else if (onOpenImages != null) {
-                                    GlassButton(
-                                        onClick = onOpenImages,
-                                        prominent = true,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Image,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = "使用内置画廊查看",
-                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                            color = Color.White,
-                                        )
-                                    }
-                                }
-
-                                // Primary CTA: Open externally via FileProvider
-                                GlassButton(
-                                    onClick = {
-                                        runFileAction("准备打开文件") { file ->
-                                            openLocalFileExternally(context, container, file, obj.name)
-                                        }
-                                    },
-                                    prominent = onOpenVideo == null && onOpenImages == null,
-                                    enabled = !isDownloadingForAction,
-                                    isLoading = isDownloadingForAction,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    val isProminent = onOpenVideo == null && onOpenImages == null
-                                    val contentTint = if (isProminent) Color.White else colors.accent
-                                    if (isDownloadingForAction) {
-                                        Text(
-                                            text = "正在准备文件…",
-                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                            color = contentTint,
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.OpenInNew,
-                                            contentDescription = null,
-                                            tint = contentTint,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = if (resolvedLocalFile != null) "用系统应用打开" else "下载并用系统应用打开",
-                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                            color = contentTint,
-                                        )
                                     }
                                 }
                             }
-                        }
 
-                        // Secondary actions in Translucent Liquid Glass Grouped Section
-                        IosGroupedSection(
-                            title = "更多操作",
-                            footer = if (isEbook) {
-                                "提示：电子书可点击「分享文件」导入外部阅读器应用。"
-                            } else {
-                                null
-                            },
-                        ) {
-                            IosSettingsRow(
-                                icon = Icons.Rounded.TextFields,
-                                iconTint = colors.teal,
-                                title = "尝试以纯文本打开",
-                                subtitle = "适用于日志、配置、脚本或无后缀文本文件",
-                                onClick = onOpenAsText,
-                            )
+                            // Secondary actions in Translucent Liquid Glass Grouped Section
+                            IosGroupedSection(
+                                title = "更多操作",
+                                footer = if (isEbook) {
+                                    "提示：电子书可点击「分享文件」导入外部阅读器应用。"
+                                } else {
+                                    null
+                                },
+                            ) {
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.TextFields,
+                                    iconTint = colors.teal,
+                                    title = "尝试以纯文本打开",
+                                    subtitle = "适用于日志、配置、脚本或无后缀文本文件",
+                                    onClick = onOpenAsText,
+                                )
 
-                            if (directUrlOverride == null && localFile == null) {
+                                if (directUrlOverride == null && localFile == null) {
+                                    IosHairlineDivider()
+                                    IosSettingsRow(
+                                        icon = if (isOfflineDownloaded) Icons.Rounded.CloudDone else Icons.Rounded.CloudDownload,
+                                        iconTint = if (isOfflineDownloaded) colors.success else colors.accent,
+                                        title = when {
+                                            isOfflineDownloaded -> "已离线保存"
+                                            isOfflineDownloading -> "正在离线下载…"
+                                            else -> "离线下载"
+                                        },
+                                        subtitle = if (cryptContext != null) "复用 UCDP 本地解密并落盘" else null,
+                                        showChevron = !isOfflineDownloaded && !isOfflineDownloading,
+                                        onClick = {
+                                            if (!isOfflineDownloaded && !isOfflineDownloading) {
+                                                container.offlineManager.enqueue(server, normalizedPath, obj)
+                                                Toast.makeText(context, "已加入离线下载队列", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                    )
+                                }
+
                                 IosHairlineDivider()
                                 IosSettingsRow(
-                                    icon = if (isOfflineDownloaded) Icons.Rounded.CloudDone else Icons.Rounded.CloudDownload,
-                                    iconTint = if (isOfflineDownloaded) colors.success else colors.accent,
-                                    title = when {
-                                        isOfflineDownloaded -> "已离线保存"
-                                        isOfflineDownloading -> "正在离线下载…"
-                                        else -> "离线下载"
-                                    },
-                                    subtitle = if (cryptContext != null) "复用 UCDP 本地解密并落盘" else null,
-                                    showChevron = !isOfflineDownloaded && !isOfflineDownloading,
+                                    icon = Icons.Rounded.ContentCopy,
+                                    iconTint = colors.purple,
+                                    title = "复制直链",
+                                    subtitle = if (cryptContext != null) "加密盘文件将复制服务端访问链接" else null,
                                     onClick = {
-                                        if (!isOfflineDownloaded && !isOfflineDownloading) {
-                                            container.offlineManager.enqueue(server, normalizedPath, obj)
-                                            Toast.makeText(context, "已加入离线下载队列", Toast.LENGTH_SHORT).show()
+                                        scope.launch {
+                                            try {
+                                                val target = resolveRemoteFileTarget(
+                                                    container = container,
+                                                    server = server,
+                                                    path = normalizedPath,
+                                                    obj = obj,
+                                                    directUrlOverride = directUrlOverride,
+                                                )
+                                                copyTextToClipboard(context, "直链", target.url, "已复制文件直链")
+                                            } catch (ex: Exception) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "获取直链失败：${ex.message ?: "未知错误"}",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                        }
+                                    },
+                                )
+
+                                IosHairlineDivider()
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.Share,
+                                    iconTint = colors.success,
+                                    title = "分享文件",
+                                    onClick = {
+                                        runFileAction("准备分享文件") { file ->
+                                            shareLocalFile(context, container, file, obj.name)
                                         }
                                     },
                                 )
                             }
 
-                            IosHairlineDivider()
-                            IosSettingsRow(
-                                icon = Icons.Rounded.ContentCopy,
-                                iconTint = colors.purple,
-                                title = "复制直链",
-                                subtitle = if (cryptContext != null) "加密盘文件将复制服务端访问链接" else null,
-                                onClick = {
-                                    scope.launch {
-                                        try {
-                                            val target = resolveRemoteFileTarget(
-                                                container = container,
-                                                server = server,
-                                                path = normalizedPath,
-                                                obj = obj,
-                                                directUrlOverride = directUrlOverride,
-                                            )
-                                            copyTextToClipboard(context, "直链", target.url, "已复制文件直链")
-                                        } catch (ex: Exception) {
-                                            Toast.makeText(
-                                                context,
-                                                "获取直链失败：${ex.message ?: "未知错误"}",
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
-                                        }
-                                    }
-                                },
-                            )
-
-                            IosHairlineDivider()
-                            IosSettingsRow(
-                                icon = Icons.Rounded.Share,
-                                iconTint = colors.success,
-                                title = "分享文件",
-                                onClick = {
-                                    runFileAction("准备分享文件") { file ->
-                                        shareLocalFile(context, container, file, obj.name)
-                                    }
-                                },
-                            )
-                        }
-
-                        // File metadata section (tap path to copy)
-                        IosGroupedSection(title = "文件属性") {
-                            IosSettingsRow(
-                                title = "路径",
-                                value = normalizedPath,
-                                showChevron = false,
-                                onClick = {
-                                    copyTextToClipboard(context, "文件路径", normalizedPath, "已复制文件路径")
-                                },
-                            )
-                            IosHairlineDivider(startIndent = 16.dp)
-                            IosSettingsRow(
-                                title = "MIME 类型",
-                                value = PathUtils.mimeTypeForName(obj.name),
-                                showChevron = false,
-                            )
-                            IosHairlineDivider(startIndent = 16.dp)
-                            IosSettingsRow(
-                                title = "大小",
-                                value = if (hydratedSize > 0L) Formatters.formatBytes(hydratedSize) else "未知",
-                                showChevron = false,
-                            )
-                            IosHairlineDivider(startIndent = 16.dp)
-                            IosSettingsRow(
-                                title = "修改时间",
-                                value = if (hydratedModifiedMs > 0L) Formatters.formatDate(hydratedModifiedMs) else "未知",
-                                showChevron = false,
-                            )
+                            // File metadata section (tap path to copy)
+                            IosGroupedSection(title = "文件属性") {
+                                IosSettingsRow(
+                                    title = "路径",
+                                    value = normalizedPath,
+                                    showChevron = false,
+                                    onClick = {
+                                        copyTextToClipboard(context, "文件路径", normalizedPath, "已复制文件路径")
+                                    },
+                                )
+                                IosHairlineDivider(startIndent = 16.dp)
+                                IosSettingsRow(
+                                    title = "MIME 类型",
+                                    value = PathUtils.mimeTypeForName(obj.name),
+                                    showChevron = false,
+                                )
+                                IosHairlineDivider(startIndent = 16.dp)
+                                IosSettingsRow(
+                                    title = "大小",
+                                    value = if (hydratedSize > 0L) Formatters.formatBytes(hydratedSize) else "未知",
+                                    showChevron = false,
+                                )
+                                IosHairlineDivider(startIndent = 16.dp)
+                                IosSettingsRow(
+                                    title = "修改时间",
+                                    value = if (hydratedModifiedMs > 0L) Formatters.formatDate(hydratedModifiedMs) else "未知",
+                                    showChevron = false,
+                                )
+                            }
                         }
                     }
                 }
             }
-        }
-    }
+        },
+        overlay = {
+            GlassTopBar(
+                title = "文件详情",
+                subtitle = obj.name,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .onSizeChanged { size -> topBarHeightPx = size.height },
+                leading = {
+                    GlassCircle(
+                        size = 36.dp,
+                        clear = true,
+                        onClick = {
+                            activeJob?.cancel()
+                            onDismiss()
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                },
+                trailing = if (cryptContext != null) {
+                    {
+                        GlassCircle(
+                            size = 32.dp,
+                            tint = colors.brandAccent,
+                            clear = true,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = "加密直连",
+                                tint = colors.brandAccent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
+        },
+    )
 }

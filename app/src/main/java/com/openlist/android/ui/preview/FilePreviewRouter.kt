@@ -4,14 +4,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -25,16 +25,12 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -49,16 +45,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.vibrancy
 import com.openlist.android.core.crypt.RcloneCryptEngine
-import com.openlist.android.core.model.CryptDirectContext
 import com.openlist.android.core.model.FilePreviewCategory
 import com.openlist.android.core.model.OpenListObject
 import com.openlist.android.core.model.ServerConfig
@@ -66,8 +66,14 @@ import com.openlist.android.core.util.AppLogger
 import com.openlist.android.core.util.PathUtils
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.AmbientGlassBackground
+import com.openlist.android.ui.theme.GlassButton
 import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassPill
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
+import com.openlist.android.ui.theme.LocalContentBackdrop
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.rememberGlassSheenBrush
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -192,20 +198,21 @@ fun FilePreviewRouter(
     }
 
     if (!isNameResolved) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            AmbientGlassBackground()
-            Column(modifier = Modifier.fillMaxSize()) {
+        LiquidGlassBackdropHost(
+            content = {
+                AmbientGlassBackground()
+                PreviewLoadingView(message = "正在解密文件类型…")
+            },
+            overlay = {
                 PreviewTopBar(
                     title = normalizedBaseObj.name.ifBlank { "文件预览" },
                     subtitle = "正在解析加密文件名…",
                     isEncrypted = true,
                     onDismiss = onDismiss,
+                    modifier = Modifier.align(Alignment.TopCenter),
                 )
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    PreviewLoadingView(message = "正在解密文件类型…")
-                }
-            }
-        }
+            },
+        )
         return
     }
 
@@ -473,8 +480,9 @@ internal fun openLocalFileExternally(context: Context, container: AppContainer, 
 }
 
 /**
- * Apple iOS 26 / iPadOS 26 Liquid Glass translucent navigation header bar with
- * specular circular close button and trailing action slot.
+ * Apple iOS 26 / iPadOS 26 Liquid Glass translucent navigation header bar with real GPU
+ * `drawBackdrop` vibrancy & blur when hosted inside a sibling `LiquidGlassBackdropHost` overlay,
+ * specular circular close button, encrypted lock badge, and trailing action slot.
  */
 @Composable
 internal fun PreviewTopBar(
@@ -482,17 +490,49 @@ internal fun PreviewTopBar(
     subtitle: String? = null,
     isEncrypted: Boolean = false,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    backdrop: Backdrop? = null,
+    blurRadius: Dp = 18.dp,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val colors = LocalOpenListColors.current
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
-    )
+    val sheenBrush = rememberGlassSheenBrush(colors)
+    val activeBackdrop = backdrop ?: LocalContentBackdrop.current
+    val supportsGpuBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+    val barSurfaceModifier = if (activeBackdrop != null) {
+        val liveFill = if (supportsGpuBlur) colors.glassLiveBar else colors.glassBarSurface
+        val topSheen = Color.White.copy(alpha = if (colors.isDark) 0.06f else 0.14f)
+        Modifier.drawBackdrop(
+            backdrop = activeBackdrop,
+            shape = { RectangleShape },
+            effects = {
+                vibrancy()
+                if (blurRadius > 0.dp) {
+                    blur(blurRadius.toPx())
+                }
+            },
+            highlight = null,
+            shadow = null,
+            onDrawSurface = {
+                drawRect(liveFill)
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(topSheen, Color.Transparent),
+                    ),
+                )
+            },
+        )
+    } else {
+        Modifier
+            .background(colors.glassBarSurface)
+            .background(sheenBrush)
+    }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .background(colors.glassCapsuleSurface)
+            .then(barSurfaceModifier)
             .windowInsetsPadding(WindowInsets.statusBars),
     ) {
         Row(
@@ -503,20 +543,10 @@ internal fun PreviewTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .shadow(
-                        elevation = if (colors.isDark) 4.dp else 2.dp,
-                        shape = CircleShape,
-                        ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.30f else 0.08f),
-                        spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.30f else 0.08f),
-                    )
-                    .clip(CircleShape)
-                    .background(colors.glassSurface)
-                    .border(width = 0.6.dp, brush = rimBrush, shape = CircleShape)
-                    .clickable(onClick = onDismiss),
-                contentAlignment = Alignment.Center,
+            GlassCircle(
+                size = 34.dp,
+                clear = true,
+                onClick = onDismiss,
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
@@ -579,9 +609,19 @@ internal fun PreviewTopBar(
                 content = actions,
             )
         }
-        HorizontalDivider(
-            thickness = 0.5.dp,
-            color = if (colors.isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.07f),
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(0.6.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(
+                            colors.separator.copy(alpha = 0.25f),
+                            colors.glassBorder.copy(alpha = if (colors.isDark) 0.34f else 0.72f),
+                            colors.separator.copy(alpha = 0.25f),
+                        ),
+                    ),
+                ),
         )
     }
 }
@@ -592,11 +632,13 @@ internal fun PreviewLoadingView(
     progress: Float? = null,
     detail: String? = null,
     onCancel: (() -> Unit)? = null,
+    topPadding: Dp = 0.dp,
 ) {
     val colors = LocalOpenListColors.current
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .padding(top = topPadding)
             .padding(horizontal = 28.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -617,7 +659,7 @@ internal fun PreviewLoadingView(
                     CircularProgressIndicator(
                         progress = { progress },
                         color = colors.accent,
-                        trackColor = colors.elevatedSurface,
+                        trackColor = colors.glassClearSurface,
                         strokeWidth = 3.dp,
                         modifier = Modifier.size(44.dp),
                     )
@@ -646,15 +688,16 @@ internal fun PreviewLoadingView(
                 }
 
                 if (onCancel != null) {
-                    Button(
+                    GlassPill(
+                        tint = colors.danger,
                         onClick = onCancel,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.danger.copy(alpha = if (colors.isDark) 0.20f else 0.12f),
-                            contentColor = colors.danger,
-                        ),
-                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
                     ) {
-                        Text("取消", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "取消",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.danger,
+                        )
                     }
                 }
             }
@@ -671,11 +714,13 @@ internal fun PreviewErrorView(
     onSecondaryAction: (() -> Unit)? = null,
     tertiaryActionLabel: String? = null,
     onTertiaryAction: (() -> Unit)? = null,
+    topPadding: Dp = 0.dp,
 ) {
     val colors = LocalOpenListColors.current
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .padding(top = topPadding)
             .padding(horizontal = 24.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -692,12 +737,10 @@ internal fun PreviewErrorView(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(60.dp)
-                        .clip(CircleShape)
-                        .background(colors.warning.copy(alpha = if (colors.isDark) 0.22f else 0.14f)),
-                    contentAlignment = Alignment.Center,
+                GlassCircle(
+                    size = 64.dp,
+                    tint = colors.warning,
+                    clear = false,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ErrorOutline,
@@ -724,46 +767,49 @@ internal fun PreviewErrorView(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (onRetry != null) {
-                        Button(
+                        GlassButton(
                             onClick = onRetry,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = Color.White,
-                            ),
-                            shape = CircleShape,
+                            prominent = true,
+                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Refresh,
                                 contentDescription = null,
+                                tint = Color.White,
                                 modifier = Modifier.size(16.dp),
                             )
-                            Spacer(modifier = Modifier.size(6.dp))
-                            Text("重试", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = "重试",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                            )
                         }
                     }
                     if (secondaryActionLabel != null && onSecondaryAction != null) {
-                        Button(
+                        GlassButton(
                             onClick = onSecondaryAction,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.elevatedSurface,
-                                contentColor = colors.label,
-                            ),
-                            shape = CircleShape,
+                            prominent = onRetry == null,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                         ) {
-                            Text(secondaryActionLabel, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = secondaryActionLabel,
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (onRetry == null) Color.White else colors.label,
+                            )
                         }
                     }
                 }
                 if (tertiaryActionLabel != null && onTertiaryAction != null) {
-                    Button(
+                    GlassPill(
+                        tint = colors.accent,
                         onClick = onTertiaryAction,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.accent.copy(alpha = if (colors.isDark) 0.20f else 0.12f),
-                            contentColor = colors.accent,
-                        ),
-                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     ) {
-                        Text(tertiaryActionLabel, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = tertiaryActionLabel,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.accent,
+                        )
                     }
                 }
             }

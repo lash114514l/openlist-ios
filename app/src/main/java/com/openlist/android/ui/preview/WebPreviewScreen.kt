@@ -14,7 +14,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -35,7 +34,10 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Warning
@@ -62,7 +64,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -78,7 +82,9 @@ import com.openlist.android.core.util.TextEncodingDetector
 import com.openlist.android.data.network.OpenListApi
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.AmbientGlassBackground
-import com.openlist.android.ui.theme.FloatingGlassCapsule
+import com.openlist.android.ui.theme.GlassCapsule
+import com.openlist.android.ui.theme.GlassFloatingBar
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -105,6 +111,7 @@ internal fun WebPreviewScreen(
 ) {
     val colors = LocalOpenListColors.current
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val settings by container.appState.settings.collectAsState()
     val api = remember(server.id, server.baseUrlString) { container.appState.api(server) }
@@ -127,7 +134,9 @@ internal fun WebPreviewScreen(
 
     var webLoadProgress by remember { mutableIntStateOf(0) }
     var canGoBack by remember { mutableStateOf(false) }
+    var canGoForward by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var topChromeHeightPx by remember { mutableIntStateOf(0) }
 
     val isSvg = remember(obj.name) { obj.extension.equals("svg", ignoreCase = true) }
 
@@ -137,6 +146,7 @@ internal fun WebPreviewScreen(
         if (wv != null && wv.canGoBack()) {
             wv.goBack()
             canGoBack = wv.canGoBack()
+            canGoForward = wv.canGoForward()
         } else {
             canGoBack = false
         }
@@ -224,207 +234,316 @@ internal fun WebPreviewScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        AmbientGlassBackground()
-
-        Column(modifier = Modifier.fillMaxSize()) {
-            PreviewTopBar(
-                title = obj.name,
-                subtitle = if (isSvg) "SVG 矢量图 · 沙箱预览" else "HTML 沙箱预览",
-                isEncrypted = cryptContext != null,
-                onDismiss = onDismiss,
-            ) {
-                if (canGoBack) {
-                    IconButton(
-                        onClick = {
-                            webViewRef?.let { wv ->
-                                if (wv.canGoBack()) {
-                                    wv.goBack()
-                                    canGoBack = wv.canGoBack()
-                                }
-                            }
-                        },
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "网页后退",
-                            tint = colors.accent,
-                        )
+    fun prepareAndRunExternal(openExternally: Boolean) {
+        val bytes = rawBytes
+        if (localFile != null && localFile.exists()) {
+            if (openExternally) {
+                openLocalFileExternally(context, container, localFile, obj.name)
+            } else {
+                shareLocalFile(context, container, localFile, obj.name)
+            }
+        } else if (bytes != null) {
+            scope.launch {
+                try {
+                    val cached = container.previewFileCache.saveBytes(
+                        key = previewCacheKey(server, path, obj, directUrlOverride) + "|web",
+                        extension = obj.extension.ifEmpty { "html" },
+                        bytes = bytes,
+                    )
+                    if (openExternally) {
+                        openLocalFileExternally(context, container, cached, obj.name)
+                    } else {
+                        shareLocalFile(context, container, cached, obj.name)
                     }
-                }
-
-                TextButton(
-                    onClick = onOpenSource,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Code,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = " 查看源码",
-                        color = colors.accent,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-
-                IconButton(
-                    onClick = {
-                        val bytes = rawBytes
-                        if (localFile != null && localFile.exists()) {
-                            shareLocalFile(context, container, localFile, obj.name)
-                        } else if (bytes != null) {
-                            scope.launch {
-                                try {
-                                    val cached = container.previewFileCache.saveBytes(
-                                        key = previewCacheKey(server, path, obj, directUrlOverride) + "|web",
-                                        extension = obj.extension.ifEmpty { "html" },
-                                        bytes = bytes,
-                                    )
-                                    shareLocalFile(context, container, cached, obj.name)
-                                } catch (ex: Exception) {
-                                    AppLogger.w("WebPreview", "Share web file failed: ${ex.message}")
-                                    Toast.makeText(context, "准备分享文件失败", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        } else {
-                            Toast.makeText(context, "内容尚未加载完成", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Share,
-                        contentDescription = "分享",
-                        tint = colors.accent,
-                    )
+                } catch (ex: Exception) {
+                    AppLogger.w("WebPreview", "Prepare web file failed: ${ex.message}")
+                    Toast.makeText(
+                        context,
+                        if (openExternally) "外部打开失败" else "准备分享文件失败",
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 }
             }
+        } else {
+            Toast.makeText(context, "内容尚未加载完成", Toast.LENGTH_SHORT).show()
+        }
+    }
 
-            // Liquid Glass security status bar (green when JS disabled, orange when JS enabled)
-            val bannerColor = if (allowJs) colors.warning else colors.success
-            val rimBrush = Brush.linearGradient(
-                colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
-            )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.glassSurface)
-                    .background(bannerColor.copy(alpha = if (colors.isDark) 0.16f else 0.10f))
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = if (allowJs) Icons.Rounded.Warning else Icons.Rounded.Shield,
-                    contentDescription = null,
-                    tint = bannerColor,
-                    modifier = Modifier.size(17.dp),
-                )
-                Text(
-                    text = if (allowJs) "已启用 JavaScript（仅限沙箱预览）" else "沙箱安全模式：已禁用 JavaScript",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = bannerColor,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = if (allowJs) "禁用 JS" else "启用 JS",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = Color.White,
+    val topChromeDp = with(density) {
+        if (topChromeHeightPx > 0) topChromeHeightPx.toDp() else 128.dp
+    }
+
+    LiquidGlassBackdropHost(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            Box(modifier = Modifier.fillMaxSize()) {
+                AmbientGlassBackground()
+
+                Box(
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .background(bannerColor)
-                        .border(width = 0.5.dp, brush = rimBrush, shape = CircleShape)
-                        .clickable {
-                            allowJs = !allowJs
-                            canGoBack = false
-                            webLoadProgress = 0
+                        .fillMaxSize()
+                        .padding(top = topChromeDp),
+                ) {
+                    when {
+                        isLoading -> {
+                            PreviewLoadingView(message = "正在安全加载网页内容…")
                         }
-                        .padding(horizontal = 12.dp, vertical = 5.dp),
-                )
-            }
-            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars),
-            ) {
-                when {
-                    isLoading -> {
-                        PreviewLoadingView(message = "正在安全加载网页内容…")
-                    }
-
-                    exceedsSizeCap -> {
-                        PreviewErrorView(
-                            title = "文件超过 10 MB 网页预览限制",
-                            message = "当前文件大小为 ${Formatters.formatBytes(knownDisplaySize)}，为保护内存安全已阻止 WebView 渲染，可改用源码模式分段查看。",
-                            onRetry = null,
-                            secondaryActionLabel = "查看源码",
-                            onSecondaryAction = onOpenSource,
-                        )
-                    }
-
-                    errorMessage != null -> {
-                        PreviewErrorView(
-                            title = "网页预览失败",
-                            message = errorMessage ?: "未知错误",
-                            onRetry = { reloadNonce += 1 },
-                            secondaryActionLabel = "查看源码",
-                            onSecondaryAction = onOpenSource,
-                        )
-                    }
-
-                    htmlPayload != null -> {
-                        val contentToRender = htmlPayload ?: ""
-                        // Cleanly recreate WebView whenever allowJs toggles
-                        key(allowJs) {
-                            SandboxedWebView(
-                                html = contentToRender,
-                                allowJs = allowJs,
-                                api = api,
-                                serverBase = serverBase,
-                                onWebViewReady = { wv -> webViewRef = wv },
-                                onProgressChanged = { p -> webLoadProgress = p },
-                                onCanGoBackChanged = { back -> canGoBack = back },
+                        exceedsSizeCap -> {
+                            PreviewErrorView(
+                                title = "文件超过 10 MB 网页预览限制",
+                                message = "当前文件大小为 ${Formatters.formatBytes(knownDisplaySize)}，为保护内存安全已阻止 WebView 渲染，可改用源码模式分段查看。",
+                                onRetry = null,
+                                secondaryActionLabel = "查看源码",
+                                onSecondaryAction = onOpenSource,
                             )
                         }
 
-                        // Floating Liquid Glass loading progress pill
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = webLoadProgress in 1..99,
-                            enter = fadeIn(),
-                            exit = fadeOut(),
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = 12.dp),
-                        ) {
-                            FloatingGlassCapsule {
-                                CircularProgressIndicator(
-                                    progress = { (webLoadProgress / 100f).coerceIn(0f, 1f) },
-                                    color = colors.accent,
-                                    trackColor = colors.elevatedSurface,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = "正在渲染 $webLoadProgress%",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    color = colors.label,
+                        errorMessage != null -> {
+                            PreviewErrorView(
+                                title = "网页预览失败",
+                                message = errorMessage ?: "未知错误",
+                                onRetry = { reloadNonce += 1 },
+                                secondaryActionLabel = "查看源码",
+                                onSecondaryAction = onOpenSource,
+                            )
+                        }
+
+                        htmlPayload != null -> {
+                            val contentToRender = htmlPayload ?: ""
+                            // Cleanly recreate WebView whenever allowJs toggles
+                            key(allowJs) {
+                                SandboxedWebView(
+                                    html = contentToRender,
+                                    allowJs = allowJs,
+                                    api = api,
+                                    serverBase = serverBase,
+                                    onWebViewReady = { wv -> webViewRef = wv },
+                                    onProgressChanged = { p -> webLoadProgress = p },
+                                    onCanGoBackChanged = { back -> canGoBack = back },
+                                    onCanGoForwardChanged = { forward -> canGoForward = forward },
                                 )
                             }
                         }
                     }
                 }
             }
-        }
-    }
+        },
+        overlay = {
+            // Floating GPU-refracting Top Bar + Sandboxed JS Security Banner
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { size -> topChromeHeightPx = size.height },
+            ) {
+                PreviewTopBar(
+                    title = obj.name,
+                    subtitle = if (isSvg) "SVG 矢量图 · 沙箱预览" else "HTML 沙箱预览",
+                    isEncrypted = cryptContext != null,
+                    onDismiss = onDismiss,
+                ) {
+                    TextButton(
+                        onClick = onOpenSource,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Code,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = " 源码",
+                            color = colors.accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { prepareAndRunExternal(openExternally = false) },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "分享",
+                            tint = colors.accent,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                }
+
+                // Liquid Glass security status bar (green when JS disabled, orange when JS enabled)
+                val bannerColor = if (allowJs) colors.warning else colors.success
+                val rimBrush = Brush.linearGradient(
+                    colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.glassLiveBar)
+                        .background(bannerColor.copy(alpha = if (colors.isDark) 0.16f else 0.10f))
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (allowJs) Icons.Rounded.Warning else Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = bannerColor,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    Text(
+                        text = if (allowJs) "已启用 JavaScript（仅限沙箱预览）" else "沙箱安全模式：已禁用 JavaScript",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = bannerColor,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = if (allowJs) "禁用 JS" else "启用 JS",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(bannerColor)
+                            .border(width = 0.5.dp, brush = rimBrush, shape = CircleShape)
+                            .clickable {
+                                allowJs = !allowJs
+                                canGoBack = false
+                                canGoForward = false
+                                webLoadProgress = 0
+                            }
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
+                }
+                HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+            }
+
+            // Floating Liquid Glass loading progress pill
+            androidx.compose.animation.AnimatedVisibility(
+                visible = htmlPayload != null && webLoadProgress in 1..99,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = topChromeDp + 10.dp),
+            ) {
+                GlassCapsule(chromaticAberration = true) {
+                    CircularProgressIndicator(
+                        progress = { (webLoadProgress / 100f).coerceIn(0f, 1f) },
+                        color = colors.accent,
+                        trackColor = colors.label.copy(alpha = if (colors.isDark) 0.16f else 0.10f),
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "正在渲染 $webLoadProgress%",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = colors.label,
+                    )
+                }
+            }
+
+            // Floating bottom Safari-style Liquid Glass browser navigation bar
+            androidx.compose.animation.AnimatedVisibility(
+                visible = htmlPayload != null && !isLoading && errorMessage == null && !exceedsSizeCap,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                GlassFloatingBar(
+                    chromaticAberration = true,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        IconButton(
+                            enabled = canGoBack,
+                            onClick = {
+                                webViewRef?.let { wv ->
+                                    if (wv.canGoBack()) {
+                                        wv.goBack()
+                                        canGoBack = wv.canGoBack()
+                                        canGoForward = wv.canGoForward()
+                                    }
+                                }
+                            },
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "后退",
+                                tint = if (canGoBack) colors.accent else colors.tertiaryLabel,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+
+                        IconButton(
+                            enabled = canGoForward,
+                            onClick = {
+                                webViewRef?.let { wv ->
+                                    if (wv.canGoForward()) {
+                                        wv.goForward()
+                                        canGoBack = wv.canGoBack()
+                                        canGoForward = wv.canGoForward()
+                                    }
+                                }
+                            },
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                contentDescription = "前进",
+                                tint = if (canGoForward) colors.accent else colors.tertiaryLabel,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                val wv = webViewRef
+                                if (wv != null) {
+                                    webLoadProgress = 10
+                                    wv.reload()
+                                } else {
+                                    reloadNonce += 1
+                                }
+                            },
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "重新加载",
+                                tint = colors.accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { prepareAndRunExternal(openExternally = true) },
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenInNew,
+                                contentDescription = "外部应用打开",
+                                tint = colors.accent,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    )
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -437,6 +556,7 @@ private fun SandboxedWebView(
     onWebViewReady: (WebView?) -> Unit,
     onProgressChanged: (Int) -> Unit,
     onCanGoBackChanged: (Boolean) -> Unit,
+    onCanGoForwardChanged: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     var localRef by remember { mutableStateOf<WebView?>(null) }
@@ -457,6 +577,7 @@ private fun SandboxedWebView(
             localRef = null
             onWebViewReady(null)
             onCanGoBackChanged(false)
+            onCanGoForwardChanged(false)
             onProgressChanged(0)
         }
     }
@@ -496,15 +617,18 @@ private fun SandboxedWebView(
                 webViewClient = object : WebViewClient() {
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         onCanGoBackChanged(view?.canGoBack() == true)
+                        onCanGoForwardChanged(view?.canGoForward() == true)
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         onProgressChanged(100)
                         onCanGoBackChanged(view?.canGoBack() == true)
+                        onCanGoForwardChanged(view?.canGoForward() == true)
                     }
 
                     override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                         onCanGoBackChanged(view?.canGoBack() == true)
+                        onCanGoForwardChanged(view?.canGoForward() == true)
                     }
 
                     override fun shouldOverrideUrlLoading(

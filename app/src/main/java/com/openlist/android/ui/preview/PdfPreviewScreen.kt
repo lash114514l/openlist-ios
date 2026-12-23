@@ -8,7 +8,6 @@ import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -28,8 +27,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -48,6 +47,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
@@ -58,14 +58,18 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material.icons.rounded.ViewModule
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -84,17 +88,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -106,8 +110,11 @@ import com.openlist.android.core.util.Formatters
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.AdaptiveLayoutMath
 import com.openlist.android.ui.theme.AmbientGlassBackground
-import com.openlist.android.ui.theme.FloatingGlassCapsule
 import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassFloatingBar
+import com.openlist.android.ui.theme.GlassTopBar
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import kotlinx.coroutines.CancellationException
@@ -253,6 +260,12 @@ internal fun PdfPreviewScreen(
     var showThumbnailStrip by remember(layoutInfo.isExpanded) { mutableStateOf(layoutInfo.isExpanded) }
     var showChrome by remember { mutableStateOf(true) }
     var currentPage by remember { mutableIntStateOf(0) }
+    var pageZoomStep by remember { mutableFloatStateOf(1f) }
+    var showJumpDialog by remember { mutableStateOf(false) }
+    var jumpPageInput by remember { mutableStateOf("") }
+
+    var topChromeHeightPx by remember { mutableIntStateOf(0) }
+    var bottomChromeHeightPx by remember { mutableIntStateOf(0) }
 
     val offlineRecords by container.offlineManager.records.collectAsState()
     val activeOfflineTasks by container.offlineManager.activeTasks.collectAsState()
@@ -399,211 +412,367 @@ internal fun PdfPreviewScreen(
     val engine = renderEngine
     val totalPages = engine?.pageCount ?: 0
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        AmbientGlassBackground()
+    val listState = rememberLazyListState()
+    val thumbListState = rememberLazyListState()
+    val pagerState = rememberPagerState(
+        initialPage = 0,
+        pageCount = { totalPages.coerceAtLeast(1) },
+    )
 
-        // Main PDF content canvas
-        Box(modifier = Modifier.fillMaxSize()) {
-            when {
-                isLoading -> {
-                    val progressFraction = if (totalBytes > 0L) {
-                        (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                    } else {
-                        null
-                    }
-                    val detailText = when {
-                        totalBytes > 0L && downloadedBytes > 0L ->
-                            "${Formatters.formatBytes(downloadedBytes)} / ${Formatters.formatBytes(totalBytes)}"
-                        downloadedBytes > 0L -> Formatters.formatBytes(downloadedBytes)
-                        else -> if (cryptContext != null) "正在解密并缓存 PDF…" else "正在下载 PDF…"
-                    }
-                    PreviewLoadingView(
-                        message = if (cryptContext != null) "正在本地解密 PDF" else "正在准备 PDF 文档",
-                        progress = progressFraction,
-                        detail = detailText,
-                        onCancel = {
-                            activeDownloadJob?.cancel()
-                            onDismiss()
-                        },
-                    )
-                }
+    if (totalPages > 0) {
+        if (!isSinglePageMode) {
+            val visiblePage by remember(totalPages) {
+                derivedStateOf { listState.firstVisibleItemIndex.coerceIn(0, totalPages - 1) }
+            }
+            LaunchedEffect(visiblePage) {
+                currentPage = visiblePage
+            }
+        } else {
+            LaunchedEffect(pagerState.currentPage, totalPages) {
+                currentPage = pagerState.currentPage.coerceIn(0, totalPages - 1)
+            }
+        }
 
-                errorMessage != null -> {
-                    PreviewErrorView(
-                        title = "PDF 加载失败",
-                        message = errorMessage ?: "未知错误",
-                        onRetry = {
-                            errorMessage = null
-                            renderEngine = null
-                            resolvedPdfFile = null
-                            reloadNonce += 1
-                        },
-                        secondaryActionLabel = if (resolvedPdfFile != null) "用外部应用打开" else null,
-                        onSecondaryAction = if (resolvedPdfFile != null) {
-                            {
-                                resolvedPdfFile?.let { openLocalFileExternally(context, container, it, obj.name) }
-                            }
+        // Keep scroll position synchronized when toggling single-page vs continuous mode
+        LaunchedEffect(isSinglePageMode, totalPages) {
+            val target = currentPage.coerceIn(0, totalPages - 1)
+            if (isSinglePageMode) {
+                pagerState.scrollToPage(target)
+            } else {
+                listState.scrollToItem(target)
+            }
+        }
+
+        LaunchedEffect(currentPage, showThumbnailStrip, totalPages) {
+            if (showThumbnailStrip && currentPage in 0 until totalPages) {
+                thumbListState.animateScrollToItem(currentPage)
+            }
+        }
+    }
+
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val topChromeDp = with(density) { topChromeHeightPx.toDp() }
+    val bottomChromeDp = with(density) { bottomChromeHeightPx.toDp() }
+    val resolvedTopPadding = if (topChromeDp > 0.dp) topChromeDp + 10.dp else statusBarTop + 72.dp
+    val resolvedBottomPadding = if (bottomChromeDp > 0.dp) bottomChromeDp + 14.dp else navBarBottom + 116.dp
+    val effectiveRenderWidthPx = remember(targetPageWidthPx, pageZoomStep) {
+        (targetPageWidthPx * pageZoomStep.coerceIn(1f, 2f)).toInt().coerceIn(400, 2200)
+    }
+
+    LiquidGlassBackdropHost(
+        content = {
+            AmbientGlassBackground()
+
+            Box(modifier = Modifier.fillMaxSize()) {
+                when {
+                    isLoading -> {
+                        val progressFraction = if (totalBytes > 0L) {
+                            (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
                         } else {
                             null
-                        },
-                    )
-                }
-
-                engine != null && totalPages > 0 -> {
-                    val listState = rememberLazyListState(initialFirstVisibleItemIndex = currentPage.coerceIn(0, totalPages - 1))
-                    val pagerState = rememberPagerState(
-                        initialPage = currentPage.coerceIn(0, totalPages - 1),
-                        pageCount = { totalPages },
-                    )
-                    val thumbListState = rememberLazyListState()
-
-                    if (!isSinglePageMode) {
-                        val visiblePage by remember {
-                            derivedStateOf { listState.firstVisibleItemIndex.coerceIn(0, totalPages - 1) }
                         }
-                        LaunchedEffect(visiblePage) {
-                            currentPage = visiblePage
+                        val detailText = when {
+                            totalBytes > 0L && downloadedBytes > 0L ->
+                                "${Formatters.formatBytes(downloadedBytes)} / ${Formatters.formatBytes(totalBytes)}"
+                            downloadedBytes > 0L -> Formatters.formatBytes(downloadedBytes)
+                            else -> if (cryptContext != null) "正在解密并缓存 PDF…" else "正在下载 PDF…"
                         }
-                    } else {
-                        LaunchedEffect(pagerState.currentPage) {
-                            currentPage = pagerState.currentPage.coerceIn(0, totalPages - 1)
-                        }
+                        PreviewLoadingView(
+                            message = if (cryptContext != null) "正在本地解密 PDF" else "正在准备 PDF 文档",
+                            progress = progressFraction,
+                            detail = detailText,
+                            topPadding = resolvedTopPadding,
+                            onCancel = {
+                                activeDownloadJob?.cancel()
+                                onDismiss()
+                            },
+                        )
                     }
 
-                    // Keep scroll position synchronized when toggling single-page vs continuous mode
-                    LaunchedEffect(isSinglePageMode) {
-                        val target = currentPage.coerceIn(0, totalPages - 1)
+                    errorMessage != null -> {
+                        PreviewErrorView(
+                            title = "PDF 加载失败",
+                            message = errorMessage ?: "未知错误",
+                            topPadding = resolvedTopPadding,
+                            onRetry = {
+                                errorMessage = null
+                                renderEngine = null
+                                resolvedPdfFile = null
+                                reloadNonce += 1
+                            },
+                            secondaryActionLabel = if (resolvedPdfFile != null) "用外部应用打开" else null,
+                            onSecondaryAction = if (resolvedPdfFile != null) {
+                                {
+                                    resolvedPdfFile?.let { openLocalFileExternally(context, container, it, obj.name) }
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                    }
+
+                    engine != null && totalPages > 0 -> {
+                        val pdfMaxPageWidth = if (layoutInfo.isTabletOrWide) 880.dp else Dp.Unspecified
+                        val pdfHorizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 12.dp
+
                         if (isSinglePageMode) {
-                            pagerState.scrollToPage(target)
-                        } else {
-                            listState.scrollToItem(target)
-                        }
-                    }
-
-                    LaunchedEffect(currentPage, showThumbnailStrip) {
-                        if (showThumbnailStrip && currentPage in 0 until totalPages) {
-                            thumbListState.animateScrollToItem(currentPage)
-                        }
-                    }
-
-                    val pdfMaxPageWidth = if (layoutInfo.isTabletOrWide) 880.dp else Dp.Unspecified
-                    val pdfHorizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 12.dp
-                    val topClearance = if (showChrome) 86.dp else 16.dp
-                    val bottomClearance = when {
-                        showChrome && showThumbnailStrip -> 212.dp
-                        showChrome && totalPages > 1 -> 124.dp
-                        showChrome -> 78.dp
-                        else -> 20.dp
-                    }
-
-                    if (isSinglePageMode) {
-                        HorizontalPager(
-                            state = pagerState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .windowInsetsPadding(WindowInsets.statusBars)
-                                .windowInsetsPadding(WindowInsets.navigationBars),
-                            beyondViewportPageCount = 1,
-                        ) { pageIndex ->
-                            PdfZoomablePageView(
-                                engine = engine,
-                                pageIndex = pageIndex,
-                                targetWidthPx = targetPageWidthPx,
-                                maxPageWidth = pdfMaxPageWidth,
-                                onSingleTap = { showChrome = !showChrome },
-                            )
-                        }
-                    } else {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .windowInsetsPadding(WindowInsets.statusBars)
-                                .windowInsetsPadding(WindowInsets.navigationBars),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            contentPadding = PaddingValues(
-                                start = pdfHorizontalPad,
-                                end = pdfHorizontalPad,
-                                top = topClearance,
-                                bottom = bottomClearance,
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            items(
-                                count = totalPages,
-                                key = { it },
+                            HorizontalPager(
+                                state = pagerState,
+                                modifier = Modifier.fillMaxSize(),
+                                beyondViewportPageCount = 1,
                             ) { pageIndex ->
-                                PdfContinuousPageItem(
+                                PdfZoomablePageView(
                                     engine = engine,
                                     pageIndex = pageIndex,
-                                    targetWidthPx = targetPageWidthPx,
+                                    targetWidthPx = effectiveRenderWidthPx,
                                     maxPageWidth = pdfMaxPageWidth,
-                                    onTap = { showChrome = !showChrome },
+                                    externalZoomStep = pageZoomStep,
+                                    topClearance = resolvedTopPadding,
+                                    bottomClearance = resolvedBottomPadding,
+                                    onSingleTap = { showChrome = !showChrome },
                                 )
+                            }
+                        } else {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                contentPadding = PaddingValues(
+                                    start = pdfHorizontalPad,
+                                    end = pdfHorizontalPad,
+                                    top = resolvedTopPadding,
+                                    bottom = resolvedBottomPadding,
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                items(
+                                    count = totalPages,
+                                    key = { it },
+                                ) { pageIndex ->
+                                    PdfContinuousPageItem(
+                                        engine = engine,
+                                        pageIndex = pageIndex,
+                                        targetWidthPx = effectiveRenderWidthPx,
+                                        maxPageWidth = pdfMaxPageWidth,
+                                        zoomScale = pageZoomStep,
+                                        onTap = { showChrome = !showChrome },
+                                    )
+                                }
                             }
                         }
                     }
 
-                    // Bottom Liquid Glass floating scrubber + thumbnail pill
-                    AnimatedVisibility(
-                        visible = showChrome,
-                        enter = slideInVertically { it / 2 } + fadeIn(),
-                        exit = slideOutVertically { it / 2 } + fadeOut(),
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .windowInsetsPadding(WindowInsets.navigationBars)
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            // Expandable Liquid Glass thumbnail strip
-                            AnimatedVisibility(
-                                visible = showThumbnailStrip,
-                                enter = slideInVertically { it / 2 } + fadeIn(),
-                                exit = slideOutVertically { it / 2 } + fadeOut(),
+                    else -> {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = colors.accent)
+                        }
+                    }
+                }
+            }
+        },
+        overlay = {
+            // Floating GPU-refracting GlassTopBar
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showChrome || isLoading || errorMessage != null,
+                enter = slideInVertically { -it } + fadeIn(),
+                exit = slideOutVertically { -it } + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { topChromeHeightPx = it.height },
+            ) {
+                val sub = buildString {
+                    if (cryptContext != null) append("加密盘 · ")
+                    when {
+                        totalPages > 0 -> append("共 $totalPages 页 · ${Formatters.formatBytes(resolvedPdfFile?.length() ?: obj.size)}")
+                        obj.size > 0L -> append(Formatters.formatBytes(obj.size))
+                        else -> append("PDF 文档")
+                    }
+                }
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    GlassTopBar(
+                        title = obj.name,
+                        subtitle = sub,
+                        centerTitle = true,
+                        leading = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                GlassCard(
-                                    modifier = Modifier
-                                        .widthIn(max = 760.dp)
-                                        .fillMaxWidth(),
-                                    cornerRadius = 20.dp,
+                                GlassCircle(
+                                    size = 34.dp,
+                                    clear = true,
+                                    onClick = {
+                                        activeDownloadJob?.cancel()
+                                        onDismiss()
+                                    },
                                 ) {
-                                    LazyRow(
-                                        state = thumbListState,
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        items(count = totalPages, key = { "thumb_$it" }) { idx ->
-                                            PdfThumbnailCell(
-                                                engine = engine,
-                                                pageIndex = idx,
-                                                selected = idx == currentPage,
-                                                onClick = {
-                                                    currentPage = idx
-                                                    scope.launch {
-                                                        if (isSinglePageMode) {
-                                                            pagerState.animateScrollToPage(idx)
-                                                        } else {
-                                                            listState.animateScrollToItem(idx)
-                                                        }
-                                                    }
-                                                },
-                                            )
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "关闭",
+                                        tint = colors.label,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                if (cryptContext != null) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = "加密盘内容",
+                                        tint = colors.success,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+                        },
+                        trailing = {
+                            if (resolvedPdfFile != null) {
+                                IconButton(
+                                    onClick = {
+                                        resolvedPdfFile?.let { openLocalFileExternally(context, container, it, obj.name) }
+                                    },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.OpenInNew,
+                                        contentDescription = "用外部应用打开",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        resolvedPdfFile?.let { shareLocalFile(context, container, it, obj.name) }
+                                    },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Share,
+                                        contentDescription = "分享",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                            } else if (directUrlOverride == null) {
+                                IconButton(
+                                    onClick = {
+                                        if (!isOfflineDownloaded && !isOfflineDownloading) {
+                                            container.offlineManager.enqueue(server, path, obj)
+                                            Toast.makeText(context, "已加入离线下载队列", Toast.LENGTH_SHORT).show()
+                                        } else if (isOfflineDownloaded) {
+                                            Toast.makeText(context, "该文件已保存在离线存储", Toast.LENGTH_SHORT).show()
                                         }
+                                    },
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isOfflineDownloaded) Icons.Rounded.CloudDone else Icons.Rounded.CloudDownload,
+                                        contentDescription = "离线下载",
+                                        tint = if (isOfflineDownloaded) colors.success else colors.accent,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                            }
+                        },
+                    )
+
+                    if (isLoading && totalBytes > 0L) {
+                        LinearProgressIndicator(
+                            progress = { (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.5.dp),
+                            color = colors.accent,
+                            trackColor = Color.Transparent,
+                        )
+                    }
+                }
+            }
+
+            // Floating Liquid Glass bottom page-counter / zoom / jump-to-page pill & thumbnail strip
+            if (engine != null && totalPages > 0) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showChrome,
+                    enter = slideInVertically { it / 2 } + fadeIn(),
+                    exit = slideOutVertically { it / 2 } + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.navigationBars)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .onSizeChanged { bottomChromeHeightPx = it.height },
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        // Expandable GPU-refracting Liquid Glass thumbnail strip
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showThumbnailStrip,
+                            enter = slideInVertically { it / 2 } + fadeIn(),
+                            exit = slideOutVertically { it / 2 } + fadeOut(),
+                        ) {
+                            GlassCard(
+                                modifier = Modifier
+                                    .widthIn(max = 760.dp)
+                                    .fillMaxWidth(),
+                                cornerRadius = 20.dp,
+                                useBackdrop = true,
+                                elevated = true,
+                            ) {
+                                LazyRow(
+                                    state = thumbListState,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    items(count = totalPages, key = { "thumb_$it" }) { idx ->
+                                        PdfThumbnailCell(
+                                            engine = engine,
+                                            pageIndex = idx,
+                                            selected = idx == currentPage,
+                                            onClick = {
+                                                currentPage = idx
+                                                scope.launch {
+                                                    if (isSinglePageMode) {
+                                                        pagerState.animateScrollToPage(idx)
+                                                    } else {
+                                                        listState.animateScrollToItem(idx)
+                                                    }
+                                                }
+                                            },
+                                        )
                                     }
                                 }
                             }
+                        }
 
-                            // Floating Liquid Glass page scrubber pill
-                            if (totalPages > 1) {
-                                FloatingGlassCapsule(
+                        // Floating chromatic Liquid Glass bottom control bar (page counter + jump + zoom + mode + thumbnails)
+                        GlassFloatingBar(
+                            modifier = Modifier
+                                .widthIn(max = 600.dp)
+                                .fillMaxWidth(),
+                            chromaticAberration = true,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                // Page counter chip (tap to jump to page)
+                                Box(
                                     modifier = Modifier
-                                        .widthIn(max = 520.dp)
-                                        .fillMaxWidth(),
+                                        .clip(CircleShape)
+                                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.12f))
+                                        .clickable {
+                                            if (totalPages > 1) {
+                                                jumpPageInput = "${currentPage + 1}"
+                                                showJumpDialog = true
+                                            }
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
                                         text = "${currentPage + 1} / $totalPages",
@@ -611,12 +780,11 @@ internal fun PdfPreviewScreen(
                                             fontFamily = FontFamily.Monospace,
                                             fontWeight = FontWeight.SemiBold,
                                         ),
-                                        color = colors.label,
-                                        modifier = Modifier
-                                            .clickable { showThumbnailStrip = !showThumbnailStrip }
-                                            .padding(horizontal = 4.dp),
+                                        color = colors.accent,
                                     )
+                                }
 
+                                if (totalPages > 1) {
                                     Slider(
                                         value = currentPage.toFloat(),
                                         onValueChange = { raw ->
@@ -642,233 +810,166 @@ internal fun PdfPreviewScreen(
                                             inactiveTrackColor = colors.separator,
                                         ),
                                     )
+                                } else {
+                                    Box(modifier = Modifier.weight(1f))
+                                }
 
+                                // Zoom step pill (1.0x -> 1.25x -> 1.5x -> 2.0x -> 1.0x)
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (pageZoomStep > 1.01f) {
+                                                colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.14f)
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                        )
+                                        .clickable {
+                                            pageZoomStep = when {
+                                                pageZoomStep < 1.15f -> 1.25f
+                                                pageZoomStep < 1.40f -> 1.5f
+                                                pageZoomStep < 1.85f -> 2.0f
+                                                else -> 1.0f
+                                            }
+                                        }
+                                        .padding(horizontal = 7.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ZoomIn,
+                                        contentDescription = "缩放倍率",
+                                        tint = if (pageZoomStep > 1.01f) colors.accent else colors.secondaryLabel,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "${(pageZoomStep * 100).toInt()}%",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = if (pageZoomStep > 1.01f) colors.accent else colors.secondaryLabel,
+                                    )
+                                }
+
+                                // Single-page vs continuous scroll toggle
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .clickable { isSinglePageMode = !isSinglePageMode },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSinglePageMode) Icons.Rounded.ViewAgenda else Icons.Rounded.ViewCarousel,
+                                        contentDescription = if (isSinglePageMode) "连续垂直滚动" else "单页翻页模式",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+
+                                // Offline download action
+                                if (directUrlOverride == null) {
                                     Box(
                                         modifier = Modifier
                                             .size(30.dp)
                                             .clip(CircleShape)
-                                            .background(
-                                                if (showThumbnailStrip) {
-                                                    colors.accent.copy(alpha = if (colors.isDark) 0.28f else 0.16f)
-                                                } else {
-                                                    Color.Transparent
-                                                },
-                                            )
-                                            .clickable { showThumbnailStrip = !showThumbnailStrip },
+                                            .clickable {
+                                                if (!isOfflineDownloaded && !isOfflineDownloading) {
+                                                    container.offlineManager.enqueue(server, path, obj)
+                                                    Toast.makeText(context, "已加入离线下载队列", Toast.LENGTH_SHORT).show()
+                                                } else if (isOfflineDownloaded) {
+                                                    Toast.makeText(context, "该文件已保存在离线存储", Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.ViewModule,
-                                            contentDescription = "页面缩略图",
-                                            tint = if (showThumbnailStrip) colors.accent else colors.secondaryLabel,
+                                            imageVector = if (isOfflineDownloaded) Icons.Rounded.CloudDone else Icons.Rounded.CloudDownload,
+                                            contentDescription = "离线下载",
+                                            tint = if (isOfflineDownloaded) colors.success else colors.secondaryLabel,
                                             modifier = Modifier.size(18.dp),
                                         )
                                     }
                                 }
-                            } else {
-                                FloatingGlassCapsule(
-                                    modifier = Modifier.clickable { showThumbnailStrip = !showThumbnailStrip },
+
+                                // Thumbnail strip toggle
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (showThumbnailStrip) {
+                                                colors.accent.copy(alpha = if (colors.isDark) 0.28f else 0.16f)
+                                            } else {
+                                                Color.Transparent
+                                            },
+                                        )
+                                        .clickable { showThumbnailStrip = !showThumbnailStrip },
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(
-                                        text = "1 / 1",
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = colors.label,
+                                    Icon(
+                                        imageVector = Icons.Rounded.ViewModule,
+                                        contentDescription = "页面缩略图",
+                                        tint = if (showThumbnailStrip) colors.accent else colors.secondaryLabel,
+                                        modifier = Modifier.size(18.dp),
                                     )
                                 }
                             }
                         }
                     }
                 }
-
-                else -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = colors.accent)
-                    }
-                }
             }
-        }
+        },
+    )
 
-        // Floating Liquid Glass top pill bar
-        AnimatedVisibility(
-            visible = showChrome || isLoading || errorMessage != null,
-            enter = slideInVertically { -it } + fadeIn(),
-            exit = slideOutVertically { -it } + fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.statusBars)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-        ) {
-            val rimBrush = Brush.linearGradient(
-                colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
-            )
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .widthIn(max = 960.dp)
-                        .fillMaxWidth()
-                        .shadow(
-                            elevation = if (colors.isDark) 12.dp else 6.dp,
-                            shape = CircleShape,
-                            ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.36f else 0.10f),
-                            spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.36f else 0.10f),
-                        )
-                        .clip(CircleShape)
-                        .background(colors.glassCapsuleSurface)
-                        .border(width = 0.75.dp, brush = rimBrush, shape = CircleShape)
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(colors.glassSurface)
-                            .border(width = 0.5.dp, brush = rimBrush, shape = CircleShape)
-                            .clickable {
-                                activeDownloadJob?.cancel()
-                                onDismiss()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭",
-                            tint = colors.label,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 4.dp),
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            if (cryptContext != null) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Lock,
-                                    contentDescription = "加密盘内容",
-                                    tint = colors.success,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                            }
-                            Text(
-                                text = obj.name,
-                                style = MaterialTheme.typography.titleSmall.copy(
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                                color = colors.label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        val sub = when {
-                            totalPages > 0 -> "共 $totalPages 页 · ${Formatters.formatBytes(resolvedPdfFile?.length() ?: obj.size)}"
-                            obj.size > 0L -> Formatters.formatBytes(obj.size)
-                            else -> "PDF 文档"
-                        }
-                        Text(
-                            text = sub,
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                            color = colors.secondaryLabel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-
-                    if (totalPages > 0) {
-                        IconButton(
-                            onClick = { isSinglePageMode = !isSinglePageMode },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (isSinglePageMode) Icons.Rounded.ViewAgenda else Icons.Rounded.ViewCarousel,
-                                contentDescription = if (isSinglePageMode) "连续垂直滚动" else "单页翻页模式",
-                                tint = colors.accent,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-
-                    if (directUrlOverride == null) {
-                        IconButton(
-                            onClick = {
-                                if (!isOfflineDownloaded && !isOfflineDownloading) {
-                                    container.offlineManager.enqueue(server, path, obj)
-                                    Toast.makeText(context, "已加入离线下载队列", Toast.LENGTH_SHORT).show()
-                                } else if (isOfflineDownloaded) {
-                                    Toast.makeText(context, "该文件已保存在离线存储", Toast.LENGTH_SHORT).show()
+    // Jump-to-page modal dialog
+    if (showJumpDialog && totalPages > 1) {
+        AlertDialog(
+            onDismissRequest = { showJumpDialog = false },
+            containerColor = colors.glassCapsuleSurface,
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("跳转到指定页码", color = colors.label) },
+            text = {
+                OutlinedTextField(
+                    value = jumpPageInput,
+                    onValueChange = { raw -> jumpPageInput = raw.filter { it.isDigit() } },
+                    label = { Text("页码（1 - $totalPages）") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val parsed = jumpPageInput.toIntOrNull()
+                        if (parsed != null && parsed in 1..totalPages) {
+                            val target = parsed - 1
+                            currentPage = target
+                            showJumpDialog = false
+                            scope.launch {
+                                if (isSinglePageMode) {
+                                    pagerState.animateScrollToPage(target)
+                                } else {
+                                    listState.animateScrollToItem(target)
                                 }
-                            },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (isOfflineDownloaded) Icons.Rounded.CloudDone else Icons.Rounded.CloudDownload,
-                                contentDescription = "离线下载",
-                                tint = if (isOfflineDownloaded) colors.success else colors.accent,
-                                modifier = Modifier.size(20.dp),
-                            )
+                            }
+                        } else {
+                            Toast.makeText(context, "请输入 1 到 $totalPages 之间的页码", Toast.LENGTH_SHORT).show()
                         }
-                    }
-
-                    if (resolvedPdfFile != null) {
-                        IconButton(
-                            onClick = {
-                                resolvedPdfFile?.let { openLocalFileExternally(context, container, it, obj.name) }
-                            },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.OpenInNew,
-                                contentDescription = "用外部应用打开",
-                                tint = colors.accent,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                resolvedPdfFile?.let { shareLocalFile(context, container, it, obj.name) }
-                            },
-                            modifier = Modifier.size(36.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Share,
-                                contentDescription = "分享",
-                                tint = colors.accent,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
+                    },
+                ) {
+                    Text("跳转", color = colors.accent, fontWeight = FontWeight.SemiBold)
                 }
-
-                if (isLoading && totalBytes > 0L) {
-                    LinearProgressIndicator(
-                        progress = { (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .widthIn(max = 920.dp)
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .clip(CircleShape),
-                        color = colors.accent,
-                        trackColor = colors.elevatedSurface,
-                    )
+            },
+            dismissButton = {
+                TextButton(onClick = { showJumpDialog = false }) {
+                    Text("取消", color = colors.secondaryLabel)
                 }
-            }
-        }
+            },
+        )
     }
 }
 
@@ -878,6 +979,7 @@ private fun PdfContinuousPageItem(
     pageIndex: Int,
     targetWidthPx: Int,
     maxPageWidth: Dp = Dp.Unspecified,
+    zoomScale: Float = 1f,
     onTap: () -> Unit = {},
 ) {
     val colors = LocalOpenListColors.current
@@ -903,6 +1005,10 @@ private fun PdfContinuousPageItem(
         }
         Box(
             modifier = pageModifier
+                .graphicsLayer(
+                    scaleX = zoomScale.coerceIn(1f, 2f),
+                    scaleY = zoomScale.coerceIn(1f, 2f),
+                )
                 .shadow(elevation = 4.dp, shape = RoundedCornerShape(10.dp))
                 .clip(RoundedCornerShape(10.dp))
                 .background(Color.White),
@@ -942,12 +1048,15 @@ private fun PdfZoomablePageView(
     pageIndex: Int,
     targetWidthPx: Int,
     maxPageWidth: Dp = Dp.Unspecified,
+    externalZoomStep: Float = 1f,
+    topClearance: Dp = 12.dp,
+    bottomClearance: Dp = 12.dp,
     onSingleTap: () -> Unit = {},
 ) {
     val colors = LocalOpenListColors.current
     var bitmap by remember(engine, pageIndex, targetWidthPx) { mutableStateOf<Bitmap?>(null) }
-    var scale by remember(pageIndex) { mutableFloatStateOf(1f) }
-    var offset by remember(pageIndex) { mutableStateOf(Offset.Zero) }
+    var scale by remember(pageIndex, externalZoomStep) { mutableFloatStateOf(externalZoomStep.coerceIn(1f, 4f)) }
+    var offset by remember(pageIndex, externalZoomStep) { mutableStateOf(Offset.Zero) }
 
     LaunchedEffect(engine, pageIndex, targetWidthPx) {
         bitmap = engine.renderPage(pageIndex, targetWidthPx)
@@ -956,7 +1065,12 @@ private fun PdfZoomablePageView(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp)
+            .padding(
+                start = 12.dp,
+                end = 12.dp,
+                top = topClearance,
+                bottom = bottomClearance,
+            )
             .pointerInput(pageIndex) {
                 detectTapGestures(
                     onTap = { onSingleTap() },

@@ -1,5 +1,6 @@
 package com.openlist.android.ui.navigation
 
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -11,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -56,6 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -79,6 +82,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.openlist.android.R
 import com.openlist.android.core.model.FavoriteItem
 import com.openlist.android.core.model.OpenListObject
@@ -101,12 +107,14 @@ import com.openlist.android.ui.setup.ServerSetupScreen
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassCircle
 import com.openlist.android.ui.theme.GlassFloatingBar
+import com.openlist.android.ui.theme.LocalAmbientBackdrop
+import com.openlist.android.ui.theme.LocalContentBackdrop
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ProvideWindowLayoutInfo
 import com.openlist.android.ui.theme.WindowWidthTier
+import com.openlist.android.ui.theme.liquidGlass
 import com.openlist.android.ui.theme.rememberGlassRimBrush
-import com.openlist.android.ui.theme.rememberGlassSheenBrush
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -217,456 +225,491 @@ fun OpenListRootApp(
             WindowWidthTier.MEDIUM, WindowWidthTier.EXPANDED -> navBarBottom + if (currentAudioTrack != null) 98.dp else 28.dp
         }
 
+        val ambientBackdrop = rememberLayerBackdrop()
+        val rootContentBackdrop = rememberLayerBackdrop()
+        val appLockBackdrop = rememberLayerBackdrop()
+
         Box(modifier = Modifier.fillMaxSize()) {
-            val currentServer = activeServer
-            when {
-                !isLoaded -> {
-                    AmbientGlassBackground()
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        GlassCircle(size = 76.dp) {
-                            CircularProgressIndicator(
-                                color = colors.accent,
-                                strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(30.dp),
+            // Everything beneath AppLockOverlay is recorded into appLockBackdrop so the lock screen
+            // renders genuine heavy-blur Liquid Glass over live app content with zero self-sampling.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .layerBackdrop(appLockBackdrop),
+            ) {
+                CompositionLocalProvider(
+                    LocalAmbientBackdrop provides ambientBackdrop,
+                    LocalContentBackdrop provides null,
+                ) {
+                    val currentServer = activeServer
+                    when {
+                        !isLoaded -> {
+                            AmbientGlassBackground(
+                                modifier = Modifier.layerBackdrop(ambientBackdrop),
                             )
-                        }
-                    }
-                }
-
-                currentServer == null -> {
-                    ServerSetupScreen(
-                        container = container,
-                        editingServer = null,
-                        isInitialSetup = true,
-                        onDone = {},
-                    )
-                }
-
-                else -> {
-                    // Return to primary Browse tab before exiting app when on secondary tabs
-                    BackHandler(enabled = selectedTab != RootTab.BROWSE.ordinal) {
-                        selectedTab = RootTab.BROWSE.ordinal
-                    }
-
-                    val pendingBrowsePath = pendingBrowseTarget
-                        ?.takeIf { it.first == currentServer.id }
-                        ?.second
-
-                    val renderActiveTab: @Composable () -> Unit = {
-                        RootTabContent(
-                            selectedTab = selectedTab,
-                            container = container,
-                            server = currentServer,
-                            pendingBrowsePath = pendingBrowsePath,
-                            onConsumeExternalNavigate = { pendingBrowseTarget = null },
-                            bottomContentPadding = bottomContentPadding,
-                            onNavigateToFolder = { targetServer, folderPath ->
-                                pendingBrowseTarget = targetServer.id to folderPath
-                                selectedTab = RootTab.BROWSE.ordinal
-                                if (targetServer.id != currentServer.id) {
-                                    scope.launch {
-                                        container.appState.selectServer(targetServer.id)
-                                    }
-                                }
-                            },
-                            onNavigateCurrentServerFolder = { folderPath ->
-                                pendingBrowseTarget = currentServer.id to folderPath
-                                selectedTab = RootTab.BROWSE.ordinal
-                            },
-                            onOpenVideo = { targetServer, path, obj, playlist, localFile ->
-                                videoOverlay = VideoOverlayState(
-                                    server = targetServer,
-                                    initialPath = path,
-                                    initialObject = obj,
-                                    playlist = playlist,
-                                    localFile = localFile,
-                                )
-                            },
-                            onOpenImages = { targetServer, images, initialIndex, localFile ->
-                                imageGalleryOverlay = ImageGalleryOverlayState(
-                                    server = targetServer,
-                                    images = images,
-                                    initialIndex = initialIndex,
-                                    localFile = localFile,
-                                )
-                            },
-                            onOpenFilePreview = { targetServer, path, obj, localFile ->
-                                filePreviewOverlay = FilePreviewOverlayState(
-                                    server = targetServer,
-                                    path = path,
-                                    obj = obj,
-                                    localFile = localFile,
-                                )
-                            },
-                            onOpenSearch = { currentPath ->
-                                scopedSearchPath = currentPath
-                            },
-                            onOpenMediaLibrary = {
-                                showMediaLibrary = true
-                            },
-                            onOpenServerSetup = { editing ->
-                                serverSetupModal = ServerSetupModalState(editingServer = editing)
-                            },
-                            onOpenCryptSettings = {
-                                showCryptSettings = true
-                            },
-                            onOpenLogViewer = {
-                                showLogViewer = true
-                            },
-                        )
-                    }
-
-                    // Adaptive root navigation shell:
-                    // COMPACT (<600dp): iOS 26 floating Liquid Glass 3-tab capsule + detached Search orb + docked mini player
-                    // MEDIUM (600..839dp): sleek left Liquid Glass Navigation Rail
-                    // EXPANDED (>=840dp): iPadOS 26 NavigationSplitView-style permanent Liquid Glass sidebar
-                    when (layoutInfo.widthTier) {
-                        WindowWidthTier.COMPACT -> {
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                AmbientGlassBackground()
-                                renderActiveTab()
-
-                                Column(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .fillMaxWidth()
-                                        .navigationBarsPadding()
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                            CompositionLocalProvider(LocalContentBackdrop provides ambientBackdrop) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    if (currentAudioTrack != null) {
-                                        MiniAudioPlayerBar(
-                                            audioManager = container.audioPlayerManager,
-                                            onExpand = { showExpandedAudioSheet = true },
-                                            modifier = Modifier.fillMaxWidth(),
+                                    GlassCircle(
+                                        size = 76.dp,
+                                        backdrop = ambientBackdrop,
+                                        chromaticAberration = true,
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = colors.accent,
+                                            strokeWidth = 2.5.dp,
+                                            modifier = Modifier.size(30.dp),
                                         )
                                     }
-
-                                    IosFloatingTabBar(
-                                        selectedIndex = selectedTab,
-                                        onSelect = { selectedTab = it },
-                                    )
                                 }
                             }
                         }
 
-                        WindowWidthTier.MEDIUM -> {
+                        currentServer == null -> {
+                            ServerSetupScreen(
+                                container = container,
+                                editingServer = null,
+                                isInitialSetup = true,
+                                onDone = {},
+                            )
+                        }
+
+                        else -> {
+                            // Return to primary Browse tab before exiting app when on secondary tabs
+                            BackHandler(enabled = selectedTab != RootTab.BROWSE.ordinal) {
+                                selectedTab = RootTab.BROWSE.ordinal
+                            }
+
+                            val pendingBrowsePath = pendingBrowseTarget
+                                ?.takeIf { it.first == currentServer.id }
+                                ?.second
+
+                            val renderActiveTab: @Composable () -> Unit = {
+                                RootTabContent(
+                                    selectedTab = selectedTab,
+                                    container = container,
+                                    server = currentServer,
+                                    pendingBrowsePath = pendingBrowsePath,
+                                    onConsumeExternalNavigate = { pendingBrowseTarget = null },
+                                    bottomContentPadding = bottomContentPadding,
+                                    onNavigateToFolder = { targetServer, folderPath ->
+                                        pendingBrowseTarget = targetServer.id to folderPath
+                                        selectedTab = RootTab.BROWSE.ordinal
+                                        if (targetServer.id != currentServer.id) {
+                                            scope.launch {
+                                                container.appState.selectServer(targetServer.id)
+                                            }
+                                        }
+                                    },
+                                    onNavigateCurrentServerFolder = { folderPath ->
+                                        pendingBrowseTarget = currentServer.id to folderPath
+                                        selectedTab = RootTab.BROWSE.ordinal
+                                    },
+                                    onOpenVideo = { targetServer, path, obj, playlist, localFile ->
+                                        videoOverlay = VideoOverlayState(
+                                            server = targetServer,
+                                            initialPath = path,
+                                            initialObject = obj,
+                                            playlist = playlist,
+                                            localFile = localFile,
+                                        )
+                                    },
+                                    onOpenImages = { targetServer, images, initialIndex, localFile ->
+                                        imageGalleryOverlay = ImageGalleryOverlayState(
+                                            server = targetServer,
+                                            images = images,
+                                            initialIndex = initialIndex,
+                                            localFile = localFile,
+                                        )
+                                    },
+                                    onOpenFilePreview = { targetServer, path, obj, localFile ->
+                                        filePreviewOverlay = FilePreviewOverlayState(
+                                            server = targetServer,
+                                            path = path,
+                                            obj = obj,
+                                            localFile = localFile,
+                                        )
+                                    },
+                                    onOpenSearch = { currentPath ->
+                                        scopedSearchPath = currentPath
+                                    },
+                                    onOpenMediaLibrary = {
+                                        showMediaLibrary = true
+                                    },
+                                    onOpenServerSetup = { editing ->
+                                        serverSetupModal = ServerSetupModalState(editingServer = editing)
+                                    },
+                                    onOpenCryptSettings = {
+                                        showCryptSettings = true
+                                    },
+                                    onOpenLogViewer = {
+                                        showLogViewer = true
+                                    },
+                                )
+                            }
+
+                            val startChromePadding = when (layoutInfo.widthTier) {
+                                WindowWidthTier.COMPACT -> 0.dp
+                                WindowWidthTier.MEDIUM -> 96.dp
+                                WindowWidthTier.EXPANDED -> 262.dp
+                            }
+
+                            // Adaptive root navigation shell:
+                            // Layer 1 (captured into rootContentBackdrop): AmbientGlassBackground + active tab content
+                            // Layer 2 (strict sibling outside rootContentBackdrop): floating Liquid Glass TabBar /
+                            //   Search Orb / MiniAudioPlayerBar / Pad Navigation Rail / Pad Sidebar
                             Box(modifier = Modifier.fillMaxSize()) {
-                                AmbientGlassBackground()
-                                Row(modifier = Modifier.fillMaxSize()) {
-                                    PadGlassNavigationRail(
-                                        selectedIndex = selectedTab,
-                                        onSelect = { selectedTab = it },
-                                    )
-
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxHeight(),
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .layerBackdrop(rootContentBackdrop),
+                                ) {
+                                    CompositionLocalProvider(
+                                        LocalAmbientBackdrop provides ambientBackdrop,
+                                        LocalContentBackdrop provides null,
                                     ) {
-                                        renderActiveTab()
+                                        AmbientGlassBackground(
+                                            modifier = Modifier.layerBackdrop(ambientBackdrop),
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(start = startChromePadding),
+                                        ) {
+                                            renderActiveTab()
+                                        }
+                                    }
+                                }
 
-                                        if (currentAudioTrack != null) {
-                                            MiniAudioPlayerBar(
-                                                audioManager = container.audioPlayerManager,
-                                                onExpand = { showExpandedAudioSheet = true },
+                                // Strict sibling overlay layer receiving rootContentBackdrop for real GPU
+                                // blur + vibrancy + lens refraction with zero self-sampling recursion.
+                                CompositionLocalProvider(
+                                    LocalContentBackdrop provides rootContentBackdrop,
+                                    LocalAmbientBackdrop provides ambientBackdrop,
+                                ) {
+                                    when (layoutInfo.widthTier) {
+                                        WindowWidthTier.COMPACT -> {
+                                            Column(
                                                 modifier = Modifier
-                                                    .align(Alignment.BottomEnd)
+                                                    .align(Alignment.BottomCenter)
+                                                    .fillMaxWidth()
                                                     .navigationBarsPadding()
-                                                    .padding(end = 20.dp, bottom = 16.dp)
-                                                    .widthIn(max = 400.dp),
+                                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                if (currentAudioTrack != null) {
+                                                    MiniAudioPlayerBar(
+                                                        audioManager = container.audioPlayerManager,
+                                                        onExpand = { showExpandedAudioSheet = true },
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                    )
+                                                }
+
+                                                IosFloatingTabBar(
+                                                    selectedIndex = selectedTab,
+                                                    onSelect = { selectedTab = it },
+                                                )
+                                            }
+                                        }
+
+                                        WindowWidthTier.MEDIUM -> {
+                                            PadGlassNavigationRail(
+                                                selectedIndex = selectedTab,
+                                                onSelect = { selectedTab = it },
+                                                backdrop = rootContentBackdrop,
+                                                modifier = Modifier.align(Alignment.CenterStart),
                                             )
+
+                                            if (currentAudioTrack != null) {
+                                                MiniAudioPlayerBar(
+                                                    audioManager = container.audioPlayerManager,
+                                                    onExpand = { showExpandedAudioSheet = true },
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .navigationBarsPadding()
+                                                        .padding(end = 20.dp, bottom = 16.dp)
+                                                        .widthIn(max = 400.dp),
+                                                )
+                                            }
+                                        }
+
+                                        WindowWidthTier.EXPANDED -> {
+                                            val serverFolderFavorites = remember(favorites, currentServer.id) {
+                                                favorites
+                                                    .filter { it.serverId == currentServer.id && it.isFolder }
+                                                    .take(6)
+                                            }
+
+                                            PadGlassSidebar(
+                                                selectedIndex = selectedTab,
+                                                onSelectTab = { selectedTab = it },
+                                                activeServer = currentServer,
+                                                servers = servers,
+                                                onSelectServer = { srvId ->
+                                                    scope.launch { container.appState.selectServer(srvId) }
+                                                },
+                                                onAddServer = {
+                                                    serverSetupModal = ServerSetupModalState(editingServer = null)
+                                                },
+                                                favoriteFolders = serverFolderFavorites,
+                                                onOpenFavoriteFolder = { folderPath ->
+                                                    pendingBrowseTarget = currentServer.id to folderPath
+                                                    selectedTab = RootTab.BROWSE.ordinal
+                                                },
+                                                backdrop = rootContentBackdrop,
+                                                modifier = Modifier.align(Alignment.CenterStart),
+                                            )
+
+                                            if (currentAudioTrack != null) {
+                                                MiniAudioPlayerBar(
+                                                    audioManager = container.audioPlayerManager,
+                                                    onExpand = { showExpandedAudioSheet = true },
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .navigationBarsPadding()
+                                                        .padding(end = 22.dp, bottom = 18.dp)
+                                                        .widthIn(max = 420.dp),
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        WindowWidthTier.EXPANDED -> {
-                            val serverFolderFavorites = remember(favorites, currentServer.id) {
-                                favorites
-                                    .filter { it.serverId == currentServer.id && it.isFolder }
-                                    .take(6)
-                            }
-
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                AmbientGlassBackground()
-                                Row(modifier = Modifier.fillMaxSize()) {
-                                    PadGlassSidebar(
-                                        selectedIndex = selectedTab,
-                                        onSelectTab = { selectedTab = it },
-                                        activeServer = currentServer,
-                                        servers = servers,
-                                        onSelectServer = { srvId ->
-                                            scope.launch { container.appState.selectServer(srvId) }
-                                        },
-                                        onAddServer = {
-                                            serverSetupModal = ServerSetupModalState(editingServer = null)
-                                        },
-                                        favoriteFolders = serverFolderFavorites,
-                                        onOpenFavoriteFolder = { folderPath ->
+                            // Scoped GlobalSearch overlay launched from Browse screen's search action
+                            scopedSearchPath?.let { scopeDir ->
+                                BackHandler { scopedSearchPath = null }
+                                OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
+                                    GlobalSearchScreen(
+                                        container = container,
+                                        server = currentServer,
+                                        initialScopePath = scopeDir,
+                                        showBackButton = true,
+                                        onBack = { scopedSearchPath = null },
+                                        bottomContentPadding = navBarBottom + 32.dp,
+                                        onNavigateToFolder = { folderPath ->
+                                            scopedSearchPath = null
                                             pendingBrowseTarget = currentServer.id to folderPath
                                             selectedTab = RootTab.BROWSE.ordinal
                                         },
+                                        onOpenVideo = { path, obj, playlist, localFile ->
+                                            videoOverlay = VideoOverlayState(
+                                                server = currentServer,
+                                                initialPath = path,
+                                                initialObject = obj,
+                                                playlist = playlist,
+                                                localFile = localFile,
+                                            )
+                                        },
+                                        onOpenImages = { images, initialIndex, localFile ->
+                                            imageGalleryOverlay = ImageGalleryOverlayState(
+                                                server = currentServer,
+                                                images = images,
+                                                initialIndex = initialIndex,
+                                                localFile = localFile,
+                                            )
+                                        },
+                                        onOpenFilePreview = { path, obj, localFile ->
+                                            filePreviewOverlay = FilePreviewOverlayState(
+                                                server = currentServer,
+                                                path = path,
+                                                obj = obj,
+                                                localFile = localFile,
+                                            )
+                                        },
                                     )
+                                }
+                            }
 
+                            // Media Library full-screen overlay
+                            if (showMediaLibrary) {
+                                BackHandler { showMediaLibrary = false }
+                                OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
+                                    MediaLibraryScreen(
+                                        container = container,
+                                        server = currentServer,
+                                        onBack = { showMediaLibrary = false },
+                                        onOpenVideo = { path, obj, directUrl ->
+                                            videoOverlay = VideoOverlayState(
+                                                server = currentServer,
+                                                initialPath = path,
+                                                initialObject = obj,
+                                                playlist = listOf(path to obj),
+                                                localFile = null,
+                                                directUrlOverride = directUrl,
+                                            )
+                                        },
+                                        onOpenImages = { images, index, directUrls ->
+                                            imageGalleryOverlay = ImageGalleryOverlayState(
+                                                server = currentServer,
+                                                images = images,
+                                                initialIndex = index,
+                                                localFile = null,
+                                                directUrlOverrides = directUrls,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+
+                            // Settings sub-pages (Crypt Settings, Log Viewer, Server Setup Modal)
+                            if (showCryptSettings) {
+                                BackHandler { showCryptSettings = false }
+                                OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
+                                    CryptSettingsScreen(
+                                        container = container,
+                                        onBack = { showCryptSettings = false },
+                                    )
+                                }
+                            }
+
+                            if (showLogViewer) {
+                                BackHandler { showLogViewer = false }
+                                OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
+                                    LogViewerScreen(
+                                        onBack = { showLogViewer = false },
+                                    )
+                                }
+                            }
+
+                            serverSetupModal?.let { modal ->
+                                BackHandler { serverSetupModal = null }
+                                if (layoutInfo.isTabletOrWide) {
+                                    val sheetShape = RoundedCornerShape(28.dp)
+                                    val rimBrush = rememberGlassRimBrush(colors)
                                     Box(
                                         modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxHeight(),
+                                            .fillMaxSize()
+                                            .background(Color.Black.copy(alpha = if (colors.isDark) 0.58f else 0.34f))
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null,
+                                                onClick = { serverSetupModal = null },
+                                            )
+                                            .imePadding()
+                                            .padding(24.dp),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        renderActiveTab()
-
-                                        if (currentAudioTrack != null) {
-                                            MiniAudioPlayerBar(
-                                                audioManager = container.audioPlayerManager,
-                                                onExpand = { showExpandedAudioSheet = true },
-                                                modifier = Modifier
-                                                    .align(Alignment.BottomEnd)
-                                                    .navigationBarsPadding()
-                                                    .padding(end = 22.dp, bottom = 18.dp)
-                                                    .widthIn(max = 420.dp),
+                                        Surface(
+                                            modifier = Modifier
+                                                .widthIn(max = 620.dp)
+                                                .heightIn(max = 760.dp)
+                                                .fillMaxSize()
+                                                .shadow(
+                                                    elevation = if (colors.isDark) 26.dp else 18.dp,
+                                                    shape = sheetShape,
+                                                    ambientColor = colors.glassShadow,
+                                                    spotColor = colors.glassShadow,
+                                                )
+                                                .clip(sheetShape)
+                                                .border(width = 0.85.dp, brush = rimBrush, shape = sheetShape)
+                                                .clickable(
+                                                    interactionSource = remember { MutableInteractionSource() },
+                                                    indication = null,
+                                                    onClick = {},
+                                                ),
+                                            shape = sheetShape,
+                                            color = colors.groupedBackground,
+                                        ) {
+                                            ServerSetupScreen(
+                                                container = container,
+                                                editingServer = modal.editingServer,
+                                                isInitialSetup = false,
+                                                onDone = { serverSetupModal = null },
                                             )
                                         }
                                     }
-                                }
-                            }
-                        }
-                    }
-
-                    // Scoped GlobalSearch overlay launched from Browse screen's search action
-                    scopedSearchPath?.let { scopeDir ->
-                        BackHandler { scopedSearchPath = null }
-                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
-                            GlobalSearchScreen(
-                                container = container,
-                                server = currentServer,
-                                initialScopePath = scopeDir,
-                                showBackButton = true,
-                                onBack = { scopedSearchPath = null },
-                                bottomContentPadding = navBarBottom + 32.dp,
-                                onNavigateToFolder = { folderPath ->
-                                    scopedSearchPath = null
-                                    pendingBrowseTarget = currentServer.id to folderPath
-                                    selectedTab = RootTab.BROWSE.ordinal
-                                },
-                                onOpenVideo = { path, obj, playlist, localFile ->
-                                    videoOverlay = VideoOverlayState(
-                                        server = currentServer,
-                                        initialPath = path,
-                                        initialObject = obj,
-                                        playlist = playlist,
-                                        localFile = localFile,
-                                    )
-                                },
-                                onOpenImages = { images, initialIndex, localFile ->
-                                    imageGalleryOverlay = ImageGalleryOverlayState(
-                                        server = currentServer,
-                                        images = images,
-                                        initialIndex = initialIndex,
-                                        localFile = localFile,
-                                    )
-                                },
-                                onOpenFilePreview = { path, obj, localFile ->
-                                    filePreviewOverlay = FilePreviewOverlayState(
-                                        server = currentServer,
-                                        path = path,
-                                        obj = obj,
-                                        localFile = localFile,
-                                    )
-                                },
-                            )
-                        }
-                    }
-
-                    // Media Library full-screen overlay
-                    if (showMediaLibrary) {
-                        BackHandler { showMediaLibrary = false }
-                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
-                            MediaLibraryScreen(
-                                container = container,
-                                server = currentServer,
-                                onBack = { showMediaLibrary = false },
-                                onOpenVideo = { path, obj, directUrl ->
-                                    videoOverlay = VideoOverlayState(
-                                        server = currentServer,
-                                        initialPath = path,
-                                        initialObject = obj,
-                                        playlist = listOf(path to obj),
-                                        localFile = null,
-                                        directUrlOverride = directUrl,
-                                    )
-                                },
-                                onOpenImages = { images, index, directUrls ->
-                                    imageGalleryOverlay = ImageGalleryOverlayState(
-                                        server = currentServer,
-                                        images = images,
-                                        initialIndex = index,
-                                        localFile = null,
-                                        directUrlOverrides = directUrls,
-                                    )
-                                },
-                            )
-                        }
-                    }
-
-                    // Settings sub-pages (Crypt Settings, Log Viewer, Server Setup Modal)
-                    if (showCryptSettings) {
-                        BackHandler { showCryptSettings = false }
-                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
-                            CryptSettingsScreen(
-                                container = container,
-                                onBack = { showCryptSettings = false },
-                            )
-                        }
-                    }
-
-                    if (showLogViewer) {
-                        BackHandler { showLogViewer = false }
-                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
-                            LogViewerScreen(
-                                onBack = { showLogViewer = false },
-                            )
-                        }
-                    }
-
-                    serverSetupModal?.let { modal ->
-                        BackHandler { serverSetupModal = null }
-                        if (layoutInfo.isTabletOrWide) {
-                            val sheetShape = RoundedCornerShape(28.dp)
-                            val rimBrush = rememberGlassRimBrush(colors)
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = if (colors.isDark) 0.58f else 0.34f))
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null,
-                                        onClick = { serverSetupModal = null },
-                                    )
-                                    .imePadding()
-                                    .padding(24.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Surface(
-                                    modifier = Modifier
-                                        .widthIn(max = 620.dp)
-                                        .heightIn(max = 760.dp)
-                                        .fillMaxSize()
-                                        .shadow(
-                                            elevation = if (colors.isDark) 26.dp else 18.dp,
-                                            shape = sheetShape,
-                                            ambientColor = colors.glassShadow,
-                                            spotColor = colors.glassShadow,
+                                } else {
+                                    OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
+                                        ServerSetupScreen(
+                                            container = container,
+                                            editingServer = modal.editingServer,
+                                            isInitialSetup = false,
+                                            onDone = { serverSetupModal = null },
                                         )
-                                        .clip(sheetShape)
-                                        .border(width = 0.85.dp, brush = rimBrush, shape = sheetShape)
-                                        .clickable(
-                                            interactionSource = remember { MutableInteractionSource() },
-                                            indication = null,
-                                            onClick = {},
-                                        ),
-                                    shape = sheetShape,
-                                    color = colors.groupedBackground,
-                                ) {
-                                    ServerSetupScreen(
+                                    }
+                                }
+                            }
+
+                            // File Preview Router full-screen overlay (PDF, Office, Code/Text, Web, Archive)
+                            filePreviewOverlay?.let { preview ->
+                                BackHandler { filePreviewOverlay = null }
+                                OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
+                                    FilePreviewRouter(
                                         container = container,
-                                        editingServer = modal.editingServer,
-                                        isInitialSetup = false,
-                                        onDone = { serverSetupModal = null },
+                                        server = preview.server,
+                                        path = preview.path,
+                                        obj = preview.obj,
+                                        localFile = preview.localFile,
+                                        directUrlOverride = preview.directUrlOverride,
+                                        onOpenVideo = { vPath, vObj, directUrl ->
+                                            videoOverlay = VideoOverlayState(
+                                                server = preview.server,
+                                                initialPath = vPath,
+                                                initialObject = vObj,
+                                                playlist = listOf(vPath to vObj),
+                                                localFile = null,
+                                                directUrlOverride = directUrl,
+                                            )
+                                        },
+                                        onOpenImages = { images, idx, directUrls ->
+                                            imageGalleryOverlay = ImageGalleryOverlayState(
+                                                server = preview.server,
+                                                images = images,
+                                                initialIndex = idx,
+                                                localFile = null,
+                                                directUrlOverrides = directUrls,
+                                            )
+                                        },
+                                        onDismiss = { filePreviewOverlay = null },
                                     )
                                 }
                             }
-                        } else {
-                            OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
-                                ServerSetupScreen(
-                                    container = container,
-                                    editingServer = modal.editingServer,
-                                    isInitialSetup = false,
-                                    onDone = { serverSetupModal = null },
+
+                            // Image Gallery full-screen overlay
+                            imageGalleryOverlay?.let { gallery ->
+                                BackHandler { imageGalleryOverlay = null }
+                                OverlaySurfaceContainer(backgroundColor = Color.Black) {
+                                    ImageGalleryScreen(
+                                        container = container,
+                                        server = gallery.server,
+                                        images = gallery.images,
+                                        initialIndex = gallery.initialIndex,
+                                        localFile = gallery.localFile,
+                                        directUrlOverrides = gallery.directUrlOverrides,
+                                        onDismiss = { imageGalleryOverlay = null },
+                                    )
+                                }
+                            }
+
+                            // Video Player full-screen overlay
+                            videoOverlay?.let { player ->
+                                BackHandler { videoOverlay = null }
+                                OverlaySurfaceContainer(backgroundColor = Color.Black) {
+                                    VideoPlayerScreen(
+                                        container = container,
+                                        server = player.server,
+                                        initialPath = player.initialPath,
+                                        initialObject = player.initialObject,
+                                        playlist = player.playlist,
+                                        localFile = player.localFile,
+                                        directUrlOverride = player.directUrlOverride,
+                                        onDismiss = { videoOverlay = null },
+                                    )
+                                }
+                            }
+
+                            // Expanded Audio Player Sheet (suppressed while locked/shielded so its Dialog window
+                            // can never appear above AppLockOverlay)
+                            if (showExpandedAudioSheet && currentAudioTrack != null && !isLocked && !isPrivacyShieldActive) {
+                                ExpandedAudioPlayerSheet(
+                                    audioManager = container.audioPlayerManager,
+                                    onDismiss = { showExpandedAudioSheet = false },
                                 )
                             }
                         }
-                    }
-
-                    // File Preview Router full-screen overlay (PDF, Office, Code/Text, Web, Archive)
-                    filePreviewOverlay?.let { preview ->
-                        BackHandler { filePreviewOverlay = null }
-                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
-                            FilePreviewRouter(
-                                container = container,
-                                server = preview.server,
-                                path = preview.path,
-                                obj = preview.obj,
-                                localFile = preview.localFile,
-                                directUrlOverride = preview.directUrlOverride,
-                                onOpenVideo = { vPath, vObj, directUrl ->
-                                    videoOverlay = VideoOverlayState(
-                                        server = preview.server,
-                                        initialPath = vPath,
-                                        initialObject = vObj,
-                                        playlist = listOf(vPath to vObj),
-                                        localFile = null,
-                                        directUrlOverride = directUrl,
-                                    )
-                                },
-                                onOpenImages = { images, idx, directUrls ->
-                                    imageGalleryOverlay = ImageGalleryOverlayState(
-                                        server = preview.server,
-                                        images = images,
-                                        initialIndex = idx,
-                                        localFile = null,
-                                        directUrlOverrides = directUrls,
-                                    )
-                                },
-                                onDismiss = { filePreviewOverlay = null },
-                            )
-                        }
-                    }
-
-                    // Image Gallery full-screen overlay
-                    imageGalleryOverlay?.let { gallery ->
-                        BackHandler { imageGalleryOverlay = null }
-                        OverlaySurfaceContainer(backgroundColor = Color.Black) {
-                            ImageGalleryScreen(
-                                container = container,
-                                server = gallery.server,
-                                images = gallery.images,
-                                initialIndex = gallery.initialIndex,
-                                localFile = gallery.localFile,
-                                directUrlOverrides = gallery.directUrlOverrides,
-                                onDismiss = { imageGalleryOverlay = null },
-                            )
-                        }
-                    }
-
-                    // Video Player full-screen overlay
-                    videoOverlay?.let { player ->
-                        BackHandler { videoOverlay = null }
-                        OverlaySurfaceContainer(backgroundColor = Color.Black) {
-                            VideoPlayerScreen(
-                                container = container,
-                                server = player.server,
-                                initialPath = player.initialPath,
-                                initialObject = player.initialObject,
-                                playlist = player.playlist,
-                                localFile = player.localFile,
-                                directUrlOverride = player.directUrlOverride,
-                                onDismiss = { videoOverlay = null },
-                            )
-                        }
-                    }
-
-                    // Expanded Audio Player Sheet (suppressed while locked/shielded so its Dialog window
-                    // can never appear above AppLockOverlay)
-                    if (showExpandedAudioSheet && currentAudioTrack != null && !isLocked && !isPrivacyShieldActive) {
-                        ExpandedAudioPlayerSheet(
-                            audioManager = container.audioPlayerManager,
-                            onDismiss = { showExpandedAudioSheet = false },
-                        )
                     }
                 }
             }
@@ -700,12 +743,17 @@ fun OpenListRootApp(
                 }
             }
 
-            // Top-level AppLock / Privacy Shield overlay always composed at the top of the Z-stack
-            // so AnimatedVisibility fadeIn/fadeOut transitions work smoothly on lock and unlock.
-            AppLockOverlay(
-                appLockManager = container.appLockManager,
-                onRequestBiometric = onRequestBiometric,
-            )
+            // Top-level AppLock / Privacy Shield overlay always composed strictly OUTSIDE
+            // appLockBackdrop so it blurs the live underlying app screen with zero recursion.
+            CompositionLocalProvider(
+                LocalContentBackdrop provides appLockBackdrop,
+                LocalAmbientBackdrop provides ambientBackdrop,
+            ) {
+                AppLockOverlay(
+                    appLockManager = container.appLockManager,
+                    onRequestBiometric = onRequestBiometric,
+                )
+            }
         }
     }
 }
@@ -820,8 +868,9 @@ private fun RootTabContent(
 
 /**
  * Apple iOS 26 floating Liquid Glass TabBar matching `ContentView.swift` (`TabView` with `Tab(role: .search)`):
- * - Primary 3-tab floating Liquid Glass capsule with a smooth spring-animated sliding luminous glass active pill
- * - Detached circular Liquid Glass Search orb on the trailing edge
+ * - Primary 3-tab floating Liquid Glass capsule with real GPU `drawBackdrop` + `lens(chromaticAberration = true)`
+ *   and a smooth spring-animated sliding luminous glass active pill with press bounce
+ * - Detached circular Liquid Glass Search orb on the trailing edge with chromatic edge refraction
  */
 @Composable
 private fun IosFloatingTabBar(
@@ -830,22 +879,32 @@ private fun IosFloatingTabBar(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalOpenListColors.current
+    val contentBackdrop = LocalContentBackdrop.current
+    val supportsGpuBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val rimBrush = rememberGlassRimBrush(colors)
     val isSearchSelected = selectedIndex == RootTab.SEARCH.ordinal
     val primarySelectedIdx = selectedIndex.coerceIn(0, PrimaryCompactTabs.lastIndex)
+
+    // Pre-allocate interaction sources so the active sliding pill can bounce smoothly on press.
+    val tabInteractions = remember { List(PrimaryCompactTabs.size) { MutableInteractionSource() } }
+    val pressedStates = tabInteractions.map { it.collectIsPressedAsState().value }
+    val anyTabPressed = pressedStates.any { it }
 
     Row(
         modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Primary 3-tab Liquid Glass floating pill with animated sliding active glass capsule
+        // Primary 3-tab Liquid Glass floating pill with GPU vibrancy, blur, and chromatic lens
         GlassFloatingBar(
             modifier = Modifier
                 .weight(1f)
                 .height(62.dp),
             shape = CircleShape,
             contentPadding = PaddingValues(5.dp),
+            backdrop = contentBackdrop,
+            blurRadius = 18.dp,
+            chromaticAberration = true,
         ) {
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val tabWidth = maxWidth / PrimaryCompactTabs.size
@@ -853,7 +912,7 @@ private fun IosFloatingTabBar(
                     targetValue = tabWidth * primarySelectedIdx,
                     animationSpec = spring(
                         stiffness = Spring.StiffnessMediumLow,
-                        dampingRatio = 0.80f,
+                        dampingRatio = 0.78f,
                     ),
                     label = "tab_sliding_capsule_offset",
                 )
@@ -862,14 +921,43 @@ private fun IosFloatingTabBar(
                     animationSpec = spring(stiffness = Spring.StiffnessMedium),
                     label = "tab_sliding_capsule_alpha",
                 )
+                val pillScaleX by animateFloatAsState(
+                    targetValue = if (anyTabPressed) 1.04f else 1f,
+                    animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.68f),
+                    label = "tab_sliding_capsule_scale_x",
+                )
+                val pillScaleY by animateFloatAsState(
+                    targetValue = if (anyTabPressed) 0.94f else 1f,
+                    animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.68f),
+                    label = "tab_sliding_capsule_scale_y",
+                )
 
-                // Sliding luminous Liquid Glass active capsule
-                Box(
-                    modifier = Modifier
-                        .offset(x = indicatorOffset)
-                        .width(tabWidth)
-                        .fillMaxHeight()
-                        .graphicsLayer { alpha = indicatorAlpha }
+                // Sliding luminous Liquid Glass active capsule with live refraction & specular highlight
+                val activePillModifier = if (contentBackdrop != null && supportsGpuBlur) {
+                    Modifier
+                        .liquidGlass(
+                            shape = CircleShape,
+                            tint = colors.accent,
+                            clear = false,
+                            elevated = true,
+                            elevation = 4.dp,
+                            borderWidth = 0.75.dp,
+                            backdrop = contentBackdrop,
+                            blurRadius = 10.dp,
+                            refractionHeight = 8.dp,
+                            refractionAmount = 16.dp,
+                            chromaticAberration = false,
+                        )
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = if (colors.isDark) 0.16f else 0.42f),
+                                    Color.Transparent,
+                                ),
+                            ),
+                        )
+                } else {
+                    Modifier
                         .shadow(
                             elevation = if (colors.isDark) 4.dp else 3.dp,
                             shape = CircleShape,
@@ -882,7 +970,20 @@ private fun IosFloatingTabBar(
                         .background(
                             colors.accent.copy(alpha = if (colors.isDark) 0.18f else 0.08f),
                         )
-                        .border(width = 0.75.dp, brush = rimBrush, shape = CircleShape),
+                        .border(width = 0.75.dp, brush = rimBrush, shape = CircleShape)
+                }
+
+                Box(
+                    modifier = Modifier
+                        .offset(x = indicatorOffset)
+                        .width(tabWidth)
+                        .fillMaxHeight()
+                        .graphicsLayer {
+                            alpha = indicatorAlpha
+                            scaleX = pillScaleX
+                            scaleY = pillScaleY
+                        }
+                        .then(activePillModifier),
                 )
 
                 Row(
@@ -891,19 +992,23 @@ private fun IosFloatingTabBar(
                 ) {
                     PrimaryCompactTabs.forEachIndexed { idx, tab ->
                         val selected = idx == selectedIndex
+                        val pressed = pressedStates[idx]
                         val tint by animateColorAsState(
                             targetValue = if (selected) colors.accent else colors.secondaryLabel,
                             label = "tab_tint_$idx",
                         )
                         val iconScale by animateFloatAsState(
-                            targetValue = if (selected) 1.06f else 1.0f,
+                            targetValue = when {
+                                pressed -> 0.92f
+                                selected -> 1.07f
+                                else -> 1.0f
+                            },
                             animationSpec = spring(
                                 stiffness = Spring.StiffnessMedium,
-                                dampingRatio = 0.72f,
+                                dampingRatio = 0.70f,
                             ),
                             label = "tab_scale_$idx",
                         )
-                        val interactionSource = remember { MutableInteractionSource() }
 
                         Column(
                             modifier = Modifier
@@ -911,7 +1016,7 @@ private fun IosFloatingTabBar(
                                 .fillMaxHeight()
                                 .clip(CircleShape)
                                 .clickable(
-                                    interactionSource = interactionSource,
+                                    interactionSource = tabInteractions[idx],
                                     indication = null,
                                     onClick = { onSelect(idx) },
                                 ),
@@ -953,6 +1058,8 @@ private fun IosFloatingTabBar(
         GlassCircle(
             size = 62.dp,
             tint = if (isSearchSelected) colors.accent else null,
+            backdrop = contentBackdrop,
+            chromaticAberration = true,
             onClick = { onSelect(RootTab.SEARCH.ordinal) },
         ) {
             Box(
@@ -960,11 +1067,12 @@ private fun IosFloatingTabBar(
                     .fillMaxSize()
                     .then(
                         if (isSearchSelected) {
+                            val selectedAlpha = if (contentBackdrop != null && supportsGpuBlur) 0.66f else 0.90f
                             Modifier.background(
                                 Brush.verticalGradient(
                                     colors = listOf(
-                                        colors.accent.copy(alpha = 0.92f),
-                                        colors.brandAccent.copy(alpha = 0.92f),
+                                        colors.accent.copy(alpha = selectedAlpha),
+                                        colors.brandAccent.copy(alpha = (selectedAlpha + 0.08f).coerceAtMost(0.95f)),
                                     ),
                                 ),
                             )
@@ -989,32 +1097,37 @@ private fun IosFloatingTabBar(
 private fun PadGlassNavigationRail(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
+    backdrop: Backdrop? = LocalContentBackdrop.current,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalOpenListColors.current
     val rimBrush = rememberGlassRimBrush(colors)
-    val sheenBrush = rememberGlassSheenBrush(colors)
-    val trailingDividerBrush = Brush.verticalGradient(
-        colors = listOf(
-            colors.glassBorder.copy(alpha = if (colors.isDark) 0.40f else 0.85f),
-            colors.separator.copy(alpha = if (colors.isDark) 0.65f else 0.50f),
-            colors.glassBorderTrailing,
-        ),
-    )
+    val panelShape = RoundedCornerShape(24.dp)
 
     Box(
         modifier = modifier
-            .width(86.dp)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(start = 10.dp, top = 8.dp, bottom = 8.dp)
+            .width(80.dp)
             .fillMaxHeight()
-            .background(colors.glassBarSurface)
-            .background(sheenBrush),
+            .liquidGlass(
+                shape = panelShape,
+                clear = false,
+                elevated = true,
+                elevation = if (colors.isDark) 14.dp else 8.dp,
+                borderWidth = 0.85.dp,
+                backdrop = backdrop,
+                blurRadius = 20.dp,
+                refractionHeight = 14.dp,
+                refractionAmount = 26.dp,
+                chromaticAberration = false,
+            ),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 9.dp, vertical = 14.dp),
+                .padding(horizontal = 8.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1039,8 +1152,14 @@ private fun PadGlassNavigationRail(
 
             RootTab.entries.forEachIndexed { idx, tab ->
                 val selected = idx == selectedIndex
-                val capsuleShape = RoundedCornerShape(18.dp)
+                val capsuleShape = RoundedCornerShape(16.dp)
                 val interactionSource = remember { MutableInteractionSource() }
+                val pressed by interactionSource.collectIsPressedAsState()
+                val scale by animateFloatAsState(
+                    targetValue = if (pressed) 0.94f else 1f,
+                    animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.72f),
+                    label = "rail_scale_$idx",
+                )
                 val tint by animateColorAsState(
                     targetValue = if (selected) colors.accent else colors.secondaryLabel,
                     label = "rail_tint_$idx",
@@ -1049,6 +1168,10 @@ private fun PadGlassNavigationRail(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                        }
                         .then(
                             if (selected) {
                                 Modifier.shadow(
@@ -1104,15 +1227,6 @@ private fun PadGlassNavigationRail(
                 }
             }
         }
-
-        // Subtle trailing specular hairline border
-        Box(
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxHeight()
-                .width(0.75.dp)
-                .background(trailingDividerBrush),
-        )
     }
 }
 
@@ -1126,31 +1240,36 @@ private fun PadGlassSidebar(
     onAddServer: () -> Unit,
     favoriteFolders: List<FavoriteItem>,
     onOpenFavoriteFolder: (String) -> Unit,
+    backdrop: Backdrop? = LocalContentBackdrop.current,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalOpenListColors.current
     val rimBrush = rememberGlassRimBrush(colors)
-    val sheenBrush = rememberGlassSheenBrush(colors)
-    val trailingDividerBrush = Brush.verticalGradient(
-        colors = listOf(
-            colors.glassBorder.copy(alpha = if (colors.isDark) 0.40f else 0.85f),
-            colors.separator.copy(alpha = if (colors.isDark) 0.65f else 0.50f),
-            colors.glassBorderTrailing,
-        ),
-    )
+    val panelShape = RoundedCornerShape(24.dp)
 
     Box(
         modifier = modifier
-            .width(248.dp)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(start = 10.dp, top = 8.dp, bottom = 8.dp)
+            .width(244.dp)
             .fillMaxHeight()
-            .background(colors.glassBarSurface)
-            .background(sheenBrush),
+            .liquidGlass(
+                shape = panelShape,
+                clear = false,
+                elevated = true,
+                elevation = if (colors.isDark) 16.dp else 9.dp,
+                borderWidth = 0.85.dp,
+                backdrop = backdrop,
+                blurRadius = 20.dp,
+                refractionHeight = 14.dp,
+                refractionAmount = 26.dp,
+                chromaticAberration = false,
+            ),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 14.dp, vertical = 16.dp),
         ) {
@@ -1206,6 +1325,12 @@ private fun PadGlassSidebar(
                     val selected = idx == selectedIndex
                     val pillShape = RoundedCornerShape(14.dp)
                     val interactionSource = remember { MutableInteractionSource() }
+                    val pressed by interactionSource.collectIsPressedAsState()
+                    val scale by animateFloatAsState(
+                        targetValue = if (pressed) 0.97f else 1f,
+                        animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.74f),
+                        label = "sidebar_scale_$idx",
+                    )
                     val tint by animateColorAsState(
                         targetValue = if (selected) colors.accent else colors.secondaryLabel,
                         label = "sidebar_tint_$idx",
@@ -1214,6 +1339,10 @@ private fun PadGlassSidebar(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                            }
                             .then(
                                 if (selected) {
                                     Modifier.shadow(
@@ -1408,14 +1537,5 @@ private fun PadGlassSidebar(
                 }
             }
         }
-
-        // Trailing specular hairline divider
-        Box(
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .fillMaxHeight()
-                .width(0.75.dp)
-                .background(trailingDividerBrush),
-        )
     }
 }

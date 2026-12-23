@@ -13,7 +13,6 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -21,6 +20,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -82,8 +82,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -107,8 +107,11 @@ import androidx.compose.ui.unit.sp
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import com.openlist.android.core.util.Formatters
+import com.openlist.android.ui.theme.GlassCapsule
+import com.openlist.android.ui.theme.GlassCircle
 import com.openlist.android.ui.theme.IosOrangeDark
 import com.openlist.android.ui.theme.IosTealDark
+import com.openlist.android.ui.theme.liquidGlass
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -143,17 +146,6 @@ private enum class TheaterDragMode {
 }
 
 private val PLAYBACK_RATES = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f)
-
-private val TheaterGlassFill = Color(0x9E12141A)
-private val TheaterGlassDarkFill = Color(0xBD101218)
-
-private fun theaterSpecularRimBrush(): Brush = Brush.linearGradient(
-    colors = listOf(
-        Color.White.copy(alpha = 0.44f),
-        Color.White.copy(alpha = 0.16f),
-        Color.White.copy(alpha = 0.06f),
-    ),
-)
 
 /**
  * Full-featured iOS 26 Liquid Glass theater gesture & HUD overlay over the ExoPlayer surface.
@@ -357,8 +349,6 @@ fun TheaterGestureOverlay(
         return
     }
 
-    val specularRim = remember { theaterSpecularRimBrush() }
-
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -516,7 +506,7 @@ fun TheaterGestureOverlay(
                 },
         )
 
-        // 2. Top & bottom subtle gradient scrims
+        // 2. Top & bottom subtle gradient scrims (lightened to keep real Liquid Glass refraction vivid)
         androidx.compose.animation.AnimatedVisibility(
             visible = showControls && !isLocked,
             enter = fadeIn(),
@@ -527,10 +517,10 @@ fun TheaterGestureOverlay(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (isFullscreen) 96.dp else 58.dp)
+                        .height(if (isFullscreen) 92.dp else 56.dp)
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent),
+                                colors = listOf(Color.Black.copy(alpha = 0.56f), Color.Transparent),
                             ),
                         ),
                 )
@@ -538,10 +528,10 @@ fun TheaterGestureOverlay(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (isFullscreen) 114.dp else 72.dp)
+                        .height(if (isFullscreen) 110.dp else 70.dp)
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.80f)),
+                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.64f)),
                             ),
                         ),
                 )
@@ -577,7 +567,7 @@ fun TheaterGestureOverlay(
             }
         }
 
-        // 5. Floating Liquid Glass Theater Chrome
+        // 5. Floating Real GPU Liquid Glass Theater Chrome
         androidx.compose.animation.AnimatedVisibility(
             visible = showControls && !isLocked,
             enter = fadeIn(),
@@ -597,7 +587,7 @@ fun TheaterGestureOverlay(
                         },
                     ),
             ) {
-                // Top floating Liquid Glass capsule bar
+                // Top floating clear Liquid Glass capsule bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -609,9 +599,9 @@ fun TheaterGestureOverlay(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (isFullscreen) {
-                        // Back / exit fullscreen glass circle pill
+                        // Back / exit fullscreen clear Liquid Glass orb
                         TheaterGlassCircleButton(
-                            size = 36.dp,
+                            size = 38.dp,
                             onClick = {
                                 bumpControlsTimer()
                                 onToggleFullscreen()
@@ -629,16 +619,12 @@ fun TheaterGestureOverlay(
                             )
                         }
 
-                        // Floating title + quality/transcode glass capsule
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(CircleShape)
-                                .background(TheaterGlassFill)
-                                .border(0.75.dp, specularRim, CircleShape)
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        // Floating clear Liquid Glass title + quality/transcode capsule
+                        GlassCapsule(
+                            modifier = Modifier.weight(1f),
+                            clear = true,
+                            chromaticAberration = true,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
                         ) {
                             Text(
                                 text = title,
@@ -658,7 +644,7 @@ fun TheaterGestureOverlay(
                                     color = IosTealDark,
                                     modifier = Modifier
                                         .clip(CircleShape)
-                                        .background(IosTealDark.copy(alpha = 0.20f))
+                                        .background(IosTealDark.copy(alpha = 0.22f))
                                         .padding(horizontal = 6.dp, vertical = 2.dp),
                                 )
                             }
@@ -667,7 +653,7 @@ fun TheaterGestureOverlay(
                         Spacer(modifier = Modifier.weight(1f))
                     }
 
-                    // Grouped top-right Liquid Glass action pills
+                    // Grouped top-right clear Liquid Glass action pills
                     TheaterGlassPillGroup {
                         // HLS Transcode pill
                         TheaterInlineGlassAction(
@@ -761,7 +747,13 @@ fun TheaterGestureOverlay(
                                     showRateMenu = false
                                     bumpControlsTimer()
                                 },
-                                modifier = Modifier.background(Color(0xF216181F)),
+                                modifier = Modifier.liquidGlass(
+                                    shape = RoundedCornerShape(16.dp),
+                                    tint = Color(0xFF14161E),
+                                    elevated = true,
+                                    blurRadius = 18.dp,
+                                    disableAutoBackdrop = true,
+                                ),
                             ) {
                                 PLAYBACK_RATES.forEach { rate ->
                                     val selected = abs(playbackRate - rate) < 0.01f
@@ -854,7 +846,7 @@ fun TheaterGestureOverlay(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                // Center translucent circular Liquid Glass transport controls
+                // Center translucent circular clear Liquid Glass transport orbs
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 26.dp else 22.dp, Alignment.CenterHorizontally),
@@ -891,8 +883,8 @@ fun TheaterGestureOverlay(
                     }
 
                     TheaterGlassCircleButton(
-                        size = 62.dp,
-                        tint = Color(0xB8161922),
+                        size = 64.dp,
+                        tint = Color(0xFF161A24),
                         onClick = {
                             onTogglePlayPause()
                             bumpControlsTimer()
@@ -966,8 +958,7 @@ fun TheaterGestureOverlay(
                     )
                 }
 
-                // Bottom sleek Liquid Glass scrub bar capsule
-                val scrubBarShape = CircleShape
+                // Bottom sleek floating clear Liquid Glass theater transport dock
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -975,15 +966,13 @@ fun TheaterGestureOverlay(
                             horizontal = if (isFullscreen) 16.dp else 10.dp,
                             vertical = if (isFullscreen) 10.dp else 7.dp,
                         )
-                        .shadow(
-                            elevation = 10.dp,
-                            shape = scrubBarShape,
-                            ambientColor = Color.Black.copy(alpha = 0.42f),
-                            spotColor = Color.Black.copy(alpha = 0.42f),
+                        .liquidGlass(
+                            shape = CircleShape,
+                            clear = true,
+                            elevated = true,
+                            blurRadius = 16.dp,
+                            chromaticAberration = true,
                         )
-                        .clip(scrubBarShape)
-                        .background(TheaterGlassDarkFill)
-                        .border(0.75.dp, specularRim, scrubBarShape)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -1091,7 +1080,7 @@ fun TheaterGestureOverlay(
                             fontWeight = FontWeight.Medium,
                             fontSize = 11.sp,
                         ),
-                        color = Color.White.copy(alpha = 0.80f),
+                        color = Color.White.copy(alpha = 0.84f),
                         modifier = Modifier.widthIn(min = 38.dp),
                     )
 
@@ -1148,20 +1137,15 @@ private fun ScrubStoryboardBubble(
     durationSeconds: Double,
     frame: StoryboardFrame?,
 ) {
-    val bubbleShape = RoundedCornerShape(16.dp)
-    val rimBrush = remember { theaterSpecularRimBrush() }
-
     Column(
         modifier = Modifier
-            .shadow(
-                elevation = 14.dp,
-                shape = bubbleShape,
-                ambientColor = Color.Black.copy(alpha = 0.50f),
-                spotColor = Color.Black.copy(alpha = 0.50f),
+            .liquidGlass(
+                shape = RoundedCornerShape(18.dp),
+                clear = true,
+                elevated = true,
+                blurRadius = 16.dp,
+                chromaticAberration = true,
             )
-            .clip(bubbleShape)
-            .background(TheaterGlassDarkFill)
-            .border(0.75.dp, rimBrush, bubbleShape)
             .padding(6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -1175,7 +1159,7 @@ private fun ScrubStoryboardBubble(
                 modifier = Modifier
                     .width(148.dp)
                     .height(84.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(Color.Black),
             )
         }
@@ -1202,7 +1186,6 @@ private fun TheaterGestureHudView(
     } else {
         Alignment.Center
     }
-    val rimBrush = remember { theaterSpecularRimBrush() }
 
     Box(
         modifier = Modifier
@@ -1215,7 +1198,6 @@ private fun TheaterGestureHudView(
                 VerticalMeterHud(
                     icon = Icons.Rounded.WbSunny,
                     fraction = hud.value,
-                    rimBrush = rimBrush,
                 )
             }
             is TheaterGestureHud.Volume -> {
@@ -1227,18 +1209,19 @@ private fun TheaterGestureHudView(
                 VerticalMeterHud(
                     icon = icon,
                     fraction = hud.value,
-                    rimBrush = rimBrush,
                 )
             }
             is TheaterGestureHud.Seek -> {
-                val cardShape = RoundedCornerShape(18.dp)
                 Column(
                     modifier = Modifier
-                        .shadow(14.dp, cardShape, ambientColor = Color.Black.copy(alpha = 0.45f))
-                        .clip(cardShape)
-                        .background(TheaterGlassDarkFill)
-                        .border(0.75.dp, rimBrush, cardShape)
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .liquidGlass(
+                            shape = RoundedCornerShape(22.dp),
+                            clear = true,
+                            elevated = true,
+                            blurRadius = 16.dp,
+                            chromaticAberration = true,
+                        )
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -1251,7 +1234,7 @@ private fun TheaterGestureHudView(
                             modifier = Modifier
                                 .width(140.dp)
                                 .height(80.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(Color.Black),
                         )
                     }
@@ -1276,11 +1259,14 @@ private fun TheaterGestureHudView(
             is TheaterGestureHud.Skip -> {
                 Row(
                     modifier = Modifier
-                        .shadow(10.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.42f))
-                        .clip(CircleShape)
-                        .background(TheaterGlassDarkFill)
-                        .border(0.75.dp, rimBrush, CircleShape)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .liquidGlass(
+                            shape = CircleShape,
+                            clear = true,
+                            elevated = true,
+                            blurRadius = 16.dp,
+                            chromaticAberration = true,
+                        )
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -1303,11 +1289,14 @@ private fun TheaterGestureHudView(
             is TheaterGestureHud.SpeedBoost -> {
                 Row(
                     modifier = Modifier
-                        .shadow(10.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.42f))
-                        .clip(CircleShape)
-                        .background(TheaterGlassDarkFill)
-                        .border(0.75.dp, rimBrush, CircleShape)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                        .liquidGlass(
+                            shape = CircleShape,
+                            clear = true,
+                            elevated = true,
+                            blurRadius = 16.dp,
+                            chromaticAberration = true,
+                        )
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -1332,17 +1321,18 @@ private fun TheaterGestureHudView(
 private fun VerticalMeterHud(
     icon: ImageVector,
     fraction: Float,
-    rimBrush: Brush,
 ) {
     val clamped = fraction.coerceIn(0f, 1f)
-    val cardShape = RoundedCornerShape(18.dp)
     Column(
         modifier = Modifier
-            .shadow(14.dp, cardShape, ambientColor = Color.Black.copy(alpha = 0.45f))
-            .clip(cardShape)
-            .background(TheaterGlassDarkFill)
-            .border(0.75.dp, rimBrush, cardShape)
-            .padding(horizontal = 18.dp, vertical = 14.dp),
+            .liquidGlass(
+                shape = RoundedCornerShape(22.dp),
+                clear = true,
+                elevated = true,
+                blurRadius = 16.dp,
+                chromaticAberration = true,
+            )
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -1355,7 +1345,7 @@ private fun VerticalMeterHud(
         LinearProgressIndicator(
             progress = { clamped },
             color = IosTealDark,
-            trackColor = Color.White.copy(alpha = 0.22f),
+            trackColor = Color.White.copy(alpha = 0.24f),
             strokeCap = StrokeCap.Round,
             modifier = Modifier
                 .width(96.dp)
@@ -1367,7 +1357,7 @@ private fun VerticalMeterHud(
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
             ),
-            color = Color.White.copy(alpha = 0.88f),
+            color = Color.White.copy(alpha = 0.90f),
         )
     }
 }
@@ -1376,20 +1366,10 @@ private fun VerticalMeterHud(
 private fun TheaterGlassPillGroup(
     content: @Composable RowScope.() -> Unit,
 ) {
-    val rimBrush = remember { theaterSpecularRimBrush() }
-    Row(
-        modifier = Modifier
-            .shadow(
-                elevation = 8.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.36f),
-                spotColor = Color.Black.copy(alpha = 0.36f),
-            )
-            .clip(CircleShape)
-            .background(TheaterGlassFill)
-            .border(0.75.dp, rimBrush, CircleShape)
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    GlassCapsule(
+        clear = true,
+        chromaticAberration = true,
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
         content = content,
     )
 }
@@ -1415,61 +1395,50 @@ private fun TheaterGlassHairlineDivider() {
         modifier = Modifier
             .width(0.6.dp)
             .height(14.dp)
-            .background(Color.White.copy(alpha = 0.20f)),
+            .background(Color.White.copy(alpha = 0.22f)),
     )
 }
 
 @Composable
 internal fun TheaterGlassCircleButton(
     size: Dp,
-    tint: Color = TheaterGlassFill,
+    tint: Color? = null,
     enabled: Boolean = true,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val rimBrush = remember { theaterSpecularRimBrush() }
-    Box(
-        modifier = Modifier
-            .size(size)
-            .shadow(
-                elevation = 8.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.36f),
-                spotColor = Color.Black.copy(alpha = 0.36f),
-            )
-            .clip(CircleShape)
-            .background(if (enabled) tint else Color.Black.copy(alpha = 0.26f))
-            .border(0.8.dp, rimBrush, CircleShape)
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        content()
-    }
+    GlassCircle(
+        size = size,
+        tint = tint,
+        clear = true,
+        chromaticAberration = true,
+        onClick = if (enabled) onClick else null,
+        modifier = Modifier.alpha(if (enabled) 1f else 0.45f),
+        content = content,
+    )
 }
 
 @Composable
 internal fun TheaterGlassCapsuleButton(
-    tint: Color = TheaterGlassFill,
+    tint: Color? = null,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val rimBrush = remember { theaterSpecularRimBrush() }
-    Row(
-        modifier = Modifier
-            .shadow(
-                elevation = 8.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.34f),
-                spotColor = Color.Black.copy(alpha = 0.34f),
-            )
-            .clip(CircleShape)
-            .background(tint)
-            .border(0.75.dp, rimBrush, CircleShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    GlassCapsule(
+        tint = tint,
+        clear = true,
+        chromaticAberration = true,
+        contentPadding = PaddingValues(0.dp),
     ) {
-        content()
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            content()
+        }
     }
 }
 

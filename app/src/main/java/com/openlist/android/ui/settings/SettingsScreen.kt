@@ -22,8 +22,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -92,7 +90,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -105,15 +105,17 @@ import com.openlist.android.core.model.ServerConfig
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.AmbientGlassBackground
+import com.openlist.android.ui.theme.GlassBadge
+import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSettingsRow
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
 import com.openlist.android.ui.theme.WindowWidthTier
 import com.openlist.android.ui.theme.liquidGlass
-import com.openlist.android.ui.theme.rememberGlassSheenBrush
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -565,20 +567,10 @@ fun SettingsScreen(
                 title = "Rclone Crypt 加密直链配置",
                 subtitle = "本地 XSalsa20-Poly1305 解密与 UCDP 数据面",
                 trailing = {
-                    Text(
+                    GlassBadge(
                         text = if (enabledCryptCount > 0) "$enabledCryptCount 个已启用" else "未配置",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (enabledCryptCount > 0) colors.success else colors.secondaryLabel,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(
-                                if (enabledCryptCount > 0) {
-                                    colors.success.copy(alpha = 0.16f)
-                                } else {
-                                    colors.elevatedSurface
-                                },
-                            )
-                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                        tint = if (enabledCryptCount > 0) colors.success else null,
+                        contentColor = if (enabledCryptCount > 0) colors.success else colors.secondaryLabel,
                     )
                 },
                 onClick = if (layoutInfo.useTwoPaneDetailLayout) {
@@ -727,90 +719,228 @@ fun SettingsScreen(
         }
     }
 
-    val barSheen = rememberGlassSheenBrush(colors)
+    val density = LocalDensity.current
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        AmbientGlassBackground()
-
-        if (layoutInfo.useTwoPaneDetailLayout) {
-            val currentActiveServer = activeServer
-            Row(modifier = Modifier.fillMaxSize()) {
-                // Left Category List (iPadOS 26 Liquid Glass Settings sidebar)
-                Column(
-                    modifier = Modifier
-                        .width(284.dp)
-                        .fillMaxHeight()
-                        .background(colors.glassBarSurface)
-                        .background(barSheen),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .padding(horizontal = 20.dp, vertical = 14.dp),
-                    ) {
-                        Text(
-                            text = "设置",
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                fontSize = 28.sp,
-                                fontWeight = FontWeight.Bold,
-                            ),
-                            color = colors.label,
+    if (layoutInfo.useTwoPaneDetailLayout) {
+        val currentActiveServer = activeServer
+        Row(modifier = Modifier.fillMaxSize()) {
+            // Left Category List (iPadOS 26 Liquid Glass Settings sidebar)
+            var sidebarHeaderHeightPx by remember { mutableIntStateOf(0) }
+            val sidebarTopPadding = with(density) { sidebarHeaderHeightPx.toDp() }
+            LiquidGlassBackdropHost(
+                modifier = Modifier
+                    .width(284.dp)
+                    .fillMaxHeight(),
+                content = {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AmbientGlassBackground()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(colors.glassClearSurface.copy(alpha = if (colors.isDark) 0.28f else 0.34f)),
                         )
-                    }
-                    GlassSpecularHeaderDivider()
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(
+                                start = 12.dp,
+                                end = 12.dp,
+                                top = if (sidebarTopPadding > 0.dp) sidebarTopPadding + 10.dp else 96.dp,
+                                bottom = bottomBarClearance,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            items(
+                                count = SettingsCategory.entries.size,
+                                key = { SettingsCategory.entries[it].name },
+                            ) { idx ->
+                                val category = SettingsCategory.entries[idx]
+                                val iconTint = when (category) {
+                                    SettingsCategory.SERVERS -> colors.accent
+                                    SettingsCategory.PLAYBACK -> colors.teal
+                                    SettingsCategory.PREVIEW -> colors.success
+                                    SettingsCategory.PRIVACY -> colors.purple
+                                    SettingsCategory.CRYPT -> colors.brandAccent
+                                    SettingsCategory.DIAGNOSTICS -> colors.warning
+                                }
+                                val subtitle = when (category) {
+                                    SettingsCategory.SERVERS -> when {
+                                        currentActiveServer != null && servers.size > 1 ->
+                                            "${currentActiveServer.displayName} · ${servers.size} 个"
+                                        currentActiveServer != null -> currentActiveServer.displayName
+                                        servers.isNotEmpty() -> "${servers.size} 个服务器"
+                                        else -> "未配置"
+                                    }
+                                    else -> null
+                                }
+                                val badge = when (category) {
+                                    SettingsCategory.CRYPT -> "$enabledCryptCount"
+                                    else -> null
+                                }
+                                val badgeActive = category == SettingsCategory.CRYPT && enabledCryptCount > 0
 
-                    LazyColumn(
+                                SettingsCategoryRow(
+                                    title = category.title,
+                                    subtitle = subtitle,
+                                    icon = category.icon,
+                                    iconTint = iconTint,
+                                    badge = badge,
+                                    badgeActive = badgeActive,
+                                    selected = selectedCategory == category,
+                                    onClick = { selectedCategory = category },
+                                )
+                            }
+
+                            item {
+                                Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                            }
+                        }
+                    }
+                },
+                overlay = {
+                    GlassTopBar(
+                        title = "设置",
+                        centerTitle = false,
                         modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
+                            .align(Alignment.TopCenter)
+                            .onSizeChanged { sidebarHeaderHeightPx = it.height },
+                    )
+                },
+            )
+
+            // Specular glass pane separator
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(0.6.dp)
+                    .background(colors.separator),
+            )
+
+            // Right Detail Pane
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            ) {
+                if (selectedCategory == SettingsCategory.CRYPT) {
+                    CryptSettingsScreen(
+                        container = container,
+                        onBack = {},
+                        showBackButton = false,
+                    )
+                } else {
+                    var detailHeaderHeightPx by remember { mutableIntStateOf(0) }
+                    val detailTopPadding = with(density) { detailHeaderHeightPx.toDp() }
+                    LiquidGlassBackdropHost(
+                        modifier = Modifier.fillMaxSize(),
+                        content = {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                AmbientGlassBackground()
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(
+                                        start = layoutInfo.contentHorizontalPadding,
+                                        end = layoutInfo.contentHorizontalPadding,
+                                        top = if (detailTopPadding > 0.dp) detailTopPadding + 16.dp else 104.dp,
+                                        bottom = bottomBarClearance,
+                                    ),
+                                    verticalArrangement = Arrangement.spacedBy(22.dp),
+                                ) {
+                                    item(key = "detail_${selectedCategory.name}") {
+                                        ReadableContentContainer(maxWidth = 680.dp) {
+                                            when (selectedCategory) {
+                                                SettingsCategory.SERVERS -> serversSection()
+                                                SettingsCategory.PLAYBACK -> playbackSection()
+                                                SettingsCategory.PREVIEW -> previewSection()
+                                                SettingsCategory.PRIVACY -> privacySection()
+                                                SettingsCategory.DIAGNOSTICS -> aboutSection()
+                                                SettingsCategory.CRYPT -> Unit
+                                            }
+                                        }
+                                    }
+
+                                    item {
+                                        Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                                    }
+                                }
+                            }
+                        },
+                        overlay = {
+                            GlassTopBar(
+                                title = selectedCategory.title,
+                                centerTitle = false,
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .onSizeChanged { detailHeaderHeightPx = it.height },
+                            )
+                        },
+                    )
+                }
+            }
+        }
+    } else {
+        val horizontalPad = if (layoutInfo.isMedium) layoutInfo.contentHorizontalPadding else 16.dp
+        val sectionMaxWidth = if (layoutInfo.isMedium) 680.dp else Dp.Unspecified
+        var headerHeightPx by remember { mutableIntStateOf(0) }
+        val topPadding = with(density) { headerHeightPx.toDp() }
+
+        LiquidGlassBackdropHost(
+            modifier = Modifier.fillMaxSize(),
+            content = {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    AmbientGlassBackground()
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
-                            start = 12.dp,
-                            end = 12.dp,
-                            top = 12.dp,
+                            start = horizontalPad,
+                            end = horizontalPad,
+                            top = if (topPadding > 0.dp) topPadding + 14.dp else 100.dp,
                             bottom = bottomBarClearance,
                         ),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(22.dp),
                     ) {
-                        items(
-                            count = SettingsCategory.entries.size,
-                            key = { SettingsCategory.entries[it].name },
-                        ) { idx ->
-                            val category = SettingsCategory.entries[idx]
-                            val iconTint = when (category) {
-                                SettingsCategory.SERVERS -> colors.accent
-                                SettingsCategory.PLAYBACK -> colors.teal
-                                SettingsCategory.PREVIEW -> colors.success
-                                SettingsCategory.PRIVACY -> colors.purple
-                                SettingsCategory.CRYPT -> colors.brandAccent
-                                SettingsCategory.DIAGNOSTICS -> colors.warning
+                        // Section 1: 服务器管理
+                        item(key = "section_servers") {
+                            if (sectionMaxWidth != Dp.Unspecified) {
+                                ReadableContentContainer(maxWidth = sectionMaxWidth) { serversSection() }
+                            } else {
+                                serversSection()
                             }
-                            val subtitle = when (category) {
-                                SettingsCategory.SERVERS -> when {
-                                    currentActiveServer != null && servers.size > 1 ->
-                                        "${currentActiveServer.displayName} · ${servers.size} 个"
-                                    currentActiveServer != null -> currentActiveServer.displayName
-                                    servers.isNotEmpty() -> "${servers.size} 个服务器"
-                                    else -> "未配置"
-                                }
-                                else -> null
-                            }
-                            val badge = when (category) {
-                                SettingsCategory.CRYPT -> "$enabledCryptCount"
-                                else -> null
-                            }
-                            val badgeActive = category == SettingsCategory.CRYPT && enabledCryptCount > 0
+                        }
 
-                            SettingsCategoryRow(
-                                title = category.title,
-                                subtitle = subtitle,
-                                icon = category.icon,
-                                iconTint = iconTint,
-                                badge = badge,
-                                badgeActive = badgeActive,
-                                selected = selectedCategory == category,
-                                onClick = { selectedCategory = category },
-                            )
+                        // Section 2: 播放与画廊
+                        item(key = "section_playback") {
+                            if (sectionMaxWidth != Dp.Unspecified) {
+                                ReadableContentContainer(maxWidth = sectionMaxWidth) { playbackSection() }
+                            } else {
+                                playbackSection()
+                            }
+                        }
+
+                        // Section 3: 视频封面与预览
+                        item(key = "section_preview") {
+                            if (sectionMaxWidth != Dp.Unspecified) {
+                                ReadableContentContainer(maxWidth = sectionMaxWidth) { previewSection() }
+                            } else {
+                                previewSection()
+                            }
+                        }
+
+                        // Section 4: 隐私、加密盘与离线存储
+                        item(key = "section_privacy_crypt_offline") {
+                            if (sectionMaxWidth != Dp.Unspecified) {
+                                ReadableContentContainer(maxWidth = sectionMaxWidth) { privacySection() }
+                            } else {
+                                privacySection()
+                            }
+                        }
+
+                        // Section 5: 诊断与关于
+                        item(key = "section_about") {
+                            if (sectionMaxWidth != Dp.Unspecified) {
+                                ReadableContentContainer(maxWidth = sectionMaxWidth) { aboutSection() }
+                            } else {
+                                aboutSection()
+                            }
                         }
 
                         item {
@@ -818,171 +948,17 @@ fun SettingsScreen(
                         }
                     }
                 }
-
-                // Specular glass pane separator
-                Box(
+            },
+            overlay = {
+                GlassTopBar(
+                    title = "设置",
+                    centerTitle = false,
                     modifier = Modifier
-                        .fillMaxHeight()
-                        .width(0.6.dp)
-                        .background(colors.separator),
+                        .align(Alignment.TopCenter)
+                        .onSizeChanged { headerHeightPx = it.height },
                 )
-
-                // Right Detail Pane
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                ) {
-                    if (selectedCategory == SettingsCategory.CRYPT) {
-                        CryptSettingsScreen(
-                            container = container,
-                            onBack = {},
-                            showBackButton = false,
-                        )
-                    } else {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(colors.glassBarSurface)
-                                    .background(barSheen)
-                                    .statusBarsPadding()
-                                    .padding(horizontal = 24.dp, vertical = 14.dp),
-                            ) {
-                                Text(
-                                    text = selectedCategory.title,
-                                    style = MaterialTheme.typography.headlineMedium.copy(
-                                        fontSize = 24.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    ),
-                                    color = colors.label,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            GlassSpecularHeaderDivider()
-
-                            LazyColumn(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth(),
-                                contentPadding = PaddingValues(
-                                    start = layoutInfo.contentHorizontalPadding,
-                                    end = layoutInfo.contentHorizontalPadding,
-                                    top = 20.dp,
-                                    bottom = bottomBarClearance,
-                                ),
-                                verticalArrangement = Arrangement.spacedBy(22.dp),
-                            ) {
-                                item(key = "detail_${selectedCategory.name}") {
-                                    ReadableContentContainer(maxWidth = 680.dp) {
-                                        when (selectedCategory) {
-                                            SettingsCategory.SERVERS -> serversSection()
-                                            SettingsCategory.PLAYBACK -> playbackSection()
-                                            SettingsCategory.PREVIEW -> previewSection()
-                                            SettingsCategory.PRIVACY -> privacySection()
-                                            SettingsCategory.DIAGNOSTICS -> aboutSection()
-                                            SettingsCategory.CRYPT -> Unit
-                                        }
-                                    }
-                                }
-
-                                item {
-                                    Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            val horizontalPad = if (layoutInfo.isMedium) layoutInfo.contentHorizontalPadding else 16.dp
-            val sectionMaxWidth = if (layoutInfo.isMedium) 680.dp else Dp.Unspecified
-
-            Column(modifier = Modifier.fillMaxSize()) {
-                // iOS 26 Liquid Glass Large Navigation Header
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(colors.glassBarSurface)
-                        .background(barSheen)
-                        .windowInsetsPadding(WindowInsets.statusBars)
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                ) {
-                    Text(
-                        text = "设置",
-                        style = MaterialTheme.typography.headlineMedium.copy(
-                            fontSize = 28.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = colors.label,
-                    )
-                }
-                GlassSpecularHeaderDivider()
-
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(
-                        start = horizontalPad,
-                        end = horizontalPad,
-                        top = 16.dp,
-                        bottom = bottomBarClearance,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(22.dp),
-                ) {
-                    // Section 1: 服务器管理
-                    item(key = "section_servers") {
-                        if (sectionMaxWidth != Dp.Unspecified) {
-                            ReadableContentContainer(maxWidth = sectionMaxWidth) { serversSection() }
-                        } else {
-                            serversSection()
-                        }
-                    }
-
-                    // Section 2: 播放与画廊
-                    item(key = "section_playback") {
-                        if (sectionMaxWidth != Dp.Unspecified) {
-                            ReadableContentContainer(maxWidth = sectionMaxWidth) { playbackSection() }
-                        } else {
-                            playbackSection()
-                        }
-                    }
-
-                    // Section 3: 视频封面与预览
-                    item(key = "section_preview") {
-                        if (sectionMaxWidth != Dp.Unspecified) {
-                            ReadableContentContainer(maxWidth = sectionMaxWidth) { previewSection() }
-                        } else {
-                            previewSection()
-                        }
-                    }
-
-                    // Section 4: 隐私、加密盘与离线存储
-                    item(key = "section_privacy_crypt_offline") {
-                        if (sectionMaxWidth != Dp.Unspecified) {
-                            ReadableContentContainer(maxWidth = sectionMaxWidth) { privacySection() }
-                        } else {
-                            privacySection()
-                        }
-                    }
-
-                    // Section 5: 诊断与关于
-                    item(key = "section_about") {
-                        if (sectionMaxWidth != Dp.Unspecified) {
-                            ReadableContentContainer(maxWidth = sectionMaxWidth) { aboutSection() }
-                        } else {
-                            aboutSection()
-                        }
-                    }
-
-                    item {
-                        Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
-                    }
-                }
-            }
-        }
+            },
+        )
     }
 
     // Picker Dialogs
@@ -1072,6 +1048,10 @@ fun SettingsScreen(
     pendingDeleteServer?.let { srv ->
         AlertDialog(
             onDismissRequest = { pendingDeleteServer = null },
+            containerColor = colors.glassCapsuleSurface,
+            titleContentColor = colors.label,
+            textContentColor = colors.secondaryLabel,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("删除服务器") },
             text = { Text("确定要删除服务器「${srv.displayName}」及其关联凭据和加密盘配置吗？") },
             confirmButton = {
@@ -1095,6 +1075,10 @@ fun SettingsScreen(
     if (showClearOfflineConfirm) {
         AlertDialog(
             onDismissRequest = { showClearOfflineConfirm = false },
+            containerColor = colors.glassCapsuleSurface,
+            titleContentColor = colors.label,
+            textContentColor = colors.secondaryLabel,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("清空全部离线文件") },
             text = { Text("将删除所有已下载及暂停中的离线文件并释放本地空间，此操作不可撤销。") },
             confirmButton = {
@@ -1126,6 +1110,10 @@ fun SettingsScreen(
     if (showClearHistoryConfirm) {
         AlertDialog(
             onDismissRequest = { showClearHistoryConfirm = false },
+            containerColor = colors.glassCapsuleSurface,
+            titleContentColor = colors.label,
+            textContentColor = colors.secondaryLabel,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("清空最近观看记录") },
             text = { Text("确定要清空全部观看历史与播放进度记录吗？") },
             confirmButton = {
@@ -1152,6 +1140,10 @@ fun SettingsScreen(
     if (showClearFavoritesConfirm) {
         AlertDialog(
             onDismissRequest = { showClearFavoritesConfirm = false },
+            containerColor = colors.glassCapsuleSurface,
+            titleContentColor = colors.label,
+            textContentColor = colors.secondaryLabel,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("清空全部收藏") },
             text = { Text("确定要移除全部收藏的文件与文件夹吗？") },
             confirmButton = {
@@ -1178,6 +1170,10 @@ fun SettingsScreen(
     infoAlertMessage?.let { msg ->
         AlertDialog(
             onDismissRequest = { infoAlertMessage = null },
+            containerColor = colors.glassCapsuleSurface,
+            titleContentColor = colors.label,
+            textContentColor = colors.secondaryLabel,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("提示") },
             text = { Text(msg) },
             confirmButton = {
@@ -1187,25 +1183,6 @@ fun SettingsScreen(
             },
         )
     }
-}
-
-@Composable
-private fun GlassSpecularHeaderDivider() {
-    val colors = LocalOpenListColors.current
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(0.6.dp)
-            .background(
-                Brush.horizontalGradient(
-                    colors = listOf(
-                        colors.separator.copy(alpha = 0.25f),
-                        colors.glassBorder.copy(alpha = if (colors.isDark) 0.28f else 0.65f),
-                        colors.separator.copy(alpha = 0.25f),
-                    ),
-                ),
-            ),
-    )
 }
 
 @Composable
@@ -1353,6 +1330,10 @@ private fun SingleChoiceDialog(
     val colors = LocalOpenListColors.current
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = colors.glassCapsuleSurface,
+        titleContentColor = colors.label,
+        textContentColor = colors.secondaryLabel,
+        shape = RoundedCornerShape(24.dp),
         title = { Text(title) },
         text = {
             Column {
@@ -1534,27 +1515,18 @@ private fun SettingsCategoryRow(
         }
         if (!badge.isNullOrBlank()) {
             Spacer(modifier = Modifier.width(6.dp))
-            Text(
+            GlassBadge(
                 text = badge,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                ),
-                color = when {
+                tint = when {
+                    badgeActive -> colors.success
+                    selected -> colors.accent
+                    else -> null
+                },
+                contentColor = when {
                     badgeActive -> colors.success
                     selected -> colors.accent
                     else -> colors.secondaryLabel
                 },
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(
-                        when {
-                            badgeActive -> colors.success.copy(alpha = 0.16f)
-                            selected -> colors.accent.copy(alpha = 0.14f)
-                            else -> colors.elevatedSurface
-                        },
-                    )
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
             )
         }
     }

@@ -5,15 +5,17 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -33,8 +35,6 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Map
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -43,10 +43,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -54,21 +56,31 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.openlist.android.core.model.OpenListObject
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.ImageExifInfo
+import com.openlist.android.ui.theme.AmbientBlue
+import com.openlist.android.ui.theme.AmbientCyan
+import com.openlist.android.ui.theme.AmbientIndigo
+import com.openlist.android.ui.theme.GlassButton
+import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassPill
 import com.openlist.android.ui.theme.IosGreenDark
 import com.openlist.android.ui.theme.IosSystemBlueDark
 import com.openlist.android.ui.theme.IosTealDark
+import com.openlist.android.ui.theme.LocalContentBackdrop
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.OpenListTheme
+import com.openlist.android.ui.theme.liquidGlass
 import java.util.Locale
+import kotlin.math.max
 
-private val DarkGlassSheetBg = Color(0xF2121318)
-private val DarkGlassPanelBg = Color(0xEB111218)
-private val DarkGlassCardBg = Color(0x1CFFFFFF)
-private val DarkGlassHairline = Color(0x22FFFFFF)
+private val DarkGlassHairline = Color(0x24FFFFFF)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,11 +96,13 @@ fun ExifDetailSheet(
 ) {
     OpenListTheme(darkTheme = true) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+        val sheetBackdrop = rememberLayerBackdrop()
         val topRimBrush = remember {
             Brush.horizontalGradient(
                 colors = listOf(
                     Color.White.copy(alpha = 0.08f),
-                    Color.White.copy(alpha = 0.34f),
+                    Color.White.copy(alpha = 0.40f),
                     Color.White.copy(alpha = 0.08f),
                 ),
             )
@@ -97,53 +111,81 @@ fun ExifDetailSheet(
         ModalBottomSheet(
             onDismissRequest = onDismiss,
             sheetState = sheetState,
-            containerColor = DarkGlassSheetBg,
+            containerColor = Color.Transparent,
             contentColor = Color.White,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            dragHandle = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(0.75.dp)
-                            .background(topRimBrush),
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Box(
-                        modifier = Modifier
-                            .width(38.dp)
-                            .height(4.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.32f)),
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                }
-            },
+            shape = sheetShape,
+            dragHandle = null,
         ) {
-            ExifDetailContent(
-                filePath = filePath,
-                item = item,
-                exif = exif,
-                decodedDimensions = decodedDimensions,
-                directUrl = directUrl,
-                isCrypt = isCrypt,
-                onFeedback = onFeedback,
-                includeHeader = true,
-                onDismissAction = onDismiss,
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .navigationBarsPadding(),
-            )
+                    .clip(sheetShape),
+            ) {
+                // Non-recursive sibling luminous dark obsidian backdrop for real GPU glass refraction
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .layerBackdrop(sheetBackdrop),
+                ) {
+                    CompositionLocalProvider(LocalContentBackdrop provides null) {
+                        ExifAmbientObsidianBackdrop(modifier = Modifier.fillMaxSize())
+                    }
+                }
+
+                CompositionLocalProvider(LocalContentBackdrop provides sheetBackdrop) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlass(
+                                shape = sheetShape,
+                                elevated = true,
+                                blurRadius = 22.dp,
+                                chromaticAberration = false,
+                            )
+                            .navigationBarsPadding(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(0.75.dp)
+                                .background(topRimBrush),
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(40.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.36f)),
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        ExifDetailContent(
+                            filePath = filePath,
+                            item = item,
+                            exif = exif,
+                            decodedDimensions = decodedDimensions,
+                            directUrl = directUrl,
+                            isCrypt = isCrypt,
+                            onFeedback = onFeedback,
+                            includeHeader = true,
+                            onDismissAction = onDismiss,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 /**
- * Docked right-side iPadOS Photos-style translucent dark Liquid Glass inspector panel
+ * Docked right-side iPadOS 26 Photos-style translucent Liquid Glass inspector panel
  * used on expanded tablet windows alongside the zoomable image canvas.
+ * Automatically inherits [LocalContentBackdrop] from [ImageGalleryScreen]'s
+ * [com.openlist.android.ui.theme.LiquidGlassBackdropHost] so the inspector refracts
+ * the live gallery surface behind its leading edge.
  */
 @Composable
 fun ExifInspectorPanel(
@@ -158,20 +200,13 @@ fun ExifInspectorPanel(
     modifier: Modifier = Modifier,
 ) {
     OpenListTheme(darkTheme = true) {
+        val panelShape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp)
         val rimBrush = remember {
             Brush.verticalGradient(
                 colors = listOf(
-                    Color.White.copy(alpha = 0.36f),
-                    Color.White.copy(alpha = 0.14f),
+                    Color.White.copy(alpha = 0.42f),
+                    Color.White.copy(alpha = 0.16f),
                     Color.White.copy(alpha = 0.06f),
-                ),
-            )
-        }
-        val closeRimBrush = remember {
-            Brush.linearGradient(
-                colors = listOf(
-                    Color.White.copy(alpha = 0.40f),
-                    Color.White.copy(alpha = 0.10f),
                 ),
             )
         }
@@ -180,12 +215,18 @@ fun ExifInspectorPanel(
             modifier = modifier
                 .width(348.dp)
                 .fillMaxHeight()
-                .background(DarkGlassPanelBg),
+                .liquidGlass(
+                    shape = panelShape,
+                    tint = Color(0xFF0A0C12),
+                    elevated = true,
+                    blurRadius = 22.dp,
+                    chromaticAberration = false,
+                ),
         ) {
             // Leading specular hairline divider separating the docked inspector from the canvas
             Box(
                 modifier = Modifier
-                    .width(0.75.dp)
+                    .width(0.8.dp)
                     .fillMaxHeight()
                     .background(rimBrush),
             )
@@ -195,7 +236,7 @@ fun ExifInspectorPanel(
                     .weight(1f)
                     .fillMaxHeight(),
             ) {
-                // Sticky Inspector Header with Liquid Glass close pill
+                // Sticky Inspector Header with Liquid Glass close orb
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -221,19 +262,16 @@ fun ExifInspectorPanel(
                         Text(
                             text = item.name,
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.65f),
+                            color = Color.White.copy(alpha = 0.70f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.12f))
-                            .border(0.75.dp, closeRimBrush, CircleShape)
-                            .clickable(onClick = onDismiss),
-                        contentAlignment = Alignment.Center,
+                    GlassCircle(
+                        size = 34.dp,
+                        clear = true,
+                        chromaticAberration = false,
+                        onClick = onDismiss,
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -266,6 +304,38 @@ fun ExifInspectorPanel(
 }
 
 @Composable
+private fun ExifAmbientObsidianBackdrop(modifier: Modifier = Modifier) {
+    Canvas(
+        modifier = modifier.background(Color(0xEC0C0E14)),
+    ) {
+        val w = size.width
+        val h = size.height
+        val baseDim = max(w, h).coerceAtLeast(1f)
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(AmbientBlue.copy(alpha = 0.24f), Color.Transparent),
+                center = Offset(w * 0.16f, h * 0.12f),
+                radius = baseDim * 0.65f,
+            ),
+        )
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(AmbientCyan.copy(alpha = 0.18f), Color.Transparent),
+                center = Offset(w * 0.88f, h * 0.30f),
+                radius = baseDim * 0.58f,
+            ),
+        )
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(AmbientIndigo.copy(alpha = 0.20f), Color.Transparent),
+                center = Offset(w * 0.52f, h * 0.90f),
+                radius = baseDim * 0.62f,
+            ),
+        )
+    }
+}
+
+@Composable
 fun ExifDetailContent(
     filePath: String,
     item: OpenListObject,
@@ -281,7 +351,7 @@ fun ExifDetailContent(
     val context = LocalContext.current
     val colors = LocalOpenListColors.current
     val primaryText = Color.White
-    val secondaryText = Color.White.copy(alpha = 0.68f)
+    val secondaryText = Color.White.copy(alpha = 0.72f)
 
     fun copyToClipboard(label: String, text: String) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -305,7 +375,7 @@ fun ExifDetailContent(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         if (includeHeader) {
-            // Sheet Header matching iOS `ImageGalleryView` info sheet header + 完成 pill
+            // Sheet Header matching iOS 26 `ImageGalleryView` info sheet header + 完成 glass pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -332,25 +402,18 @@ fun ExifDetailContent(
                     )
                 }
                 if (onDismissAction != null) {
-                    val doneRim = remember {
-                        Brush.linearGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.36f),
-                                Color.White.copy(alpha = 0.10f),
-                            ),
+                    GlassPill(
+                        clear = true,
+                        onClick = onDismissAction,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        chromaticAberration = false,
+                    ) {
+                        Text(
+                            text = "完成",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
                         )
                     }
-                    Text(
-                        text = "完成",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color.White,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.14f))
-                            .border(0.75.dp, doneRim, CircleShape)
-                            .clickable(onClick = onDismissAction)
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                    )
                 }
             }
         }
@@ -451,7 +514,7 @@ fun ExifDetailContent(
                 }
             }
         } else {
-            ExifDarkGlassContainer(cornerRadius = 16.dp) {
+            ExifGlassContainer(cornerRadius = 16.dp) {
                 Text(
                     text = "未检测到相机 EXIF 拍摄信息",
                     style = MaterialTheme.typography.bodySmall,
@@ -461,7 +524,7 @@ fun ExifDetailContent(
             }
         }
 
-        // 3. GPS Coordinates Card + Open in Maps button
+        // 3. GPS Coordinates Card + Open in Maps Liquid Glass button
         if (exif != null && exif.hasCoordinates) {
             val lat = exif.latitude ?: 0.0
             val lon = exif.longitude ?: 0.0
@@ -479,7 +542,7 @@ fun ExifDetailContent(
                     onClick = { copyToClipboard("GPS 坐标", coordsText) },
                 )
                 Spacer(modifier = Modifier.height(10.dp))
-                Button(
+                GlassButton(
                     onClick = {
                         val geoUri = Uri.parse("geo:$lat,$lon?q=$lat,$lon")
                         val mapIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
@@ -491,22 +554,21 @@ fun ExifDetailContent(
                             onFeedback("未找到可打开地图的应用")
                         }
                     },
-                    modifier = Modifier.fillMaxWidth(),
+                    prominent = true,
                     shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.accent,
-                        contentColor = Color.White,
-                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 11.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Map,
                         contentDescription = null,
+                        tint = Color.White,
                         modifier = Modifier.size(18.dp),
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "在地图中查看",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White,
                     )
                 }
             }
@@ -515,26 +577,17 @@ fun ExifDetailContent(
 }
 
 @Composable
-private fun ExifDarkGlassContainer(
-    cornerRadius: androidx.compose.ui.unit.Dp = 18.dp,
+private fun ExifGlassContainer(
+    cornerRadius: Dp = 18.dp,
     content: @Composable () -> Unit,
 ) {
-    val shape = RoundedCornerShape(cornerRadius)
-    val rimBrush = remember {
-        Brush.linearGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.28f),
-                Color.White.copy(alpha = 0.10f),
-                Color.White.copy(alpha = 0.04f),
-            ),
-        )
-    }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(DarkGlassCardBg)
-            .border(0.75.dp, rimBrush, shape),
+    GlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = cornerRadius,
+        useBackdrop = true,
+        elevated = false,
+        blurRadius = 16.dp,
+        chromaticAberration = false,
     ) {
         content()
     }
@@ -547,7 +600,7 @@ private fun ExifSectionCard(
     iconTint: Color,
     content: @Composable () -> Unit,
 ) {
-    ExifDarkGlassContainer(cornerRadius = 18.dp) {
+    ExifGlassContainer(cornerRadius = 18.dp) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -603,7 +656,7 @@ private fun ExifKeyValueRow(
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
-            color = Color.White.copy(alpha = 0.65f),
+            color = Color.White.copy(alpha = 0.68f),
             modifier = Modifier.width(78.dp),
         )
         Text(

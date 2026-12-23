@@ -6,7 +6,6 @@ import android.os.Build
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -96,7 +95,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -117,17 +118,18 @@ import com.openlist.android.data.network.OpenListApiError
 import com.openlist.android.service.AppContainer
 import com.openlist.android.service.AudioTrackItem
 import com.openlist.android.ui.theme.AmbientGlassBackground
-import com.openlist.android.ui.theme.FloatingGlassCapsule
 import com.openlist.android.ui.theme.GlassButton
+import com.openlist.android.ui.theme.GlassCapsule
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassFloatingBar
 import com.openlist.android.ui.theme.GlassPill
 import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
-import com.openlist.android.ui.theme.liquidGlass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -677,77 +679,35 @@ internal fun ArchiveBrowserScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        AmbientGlassBackground()
+    val density = LocalDensity.current
+    var topChromeHeightPx by remember { mutableIntStateOf(0) }
+    val topChromeDp = with(density) {
+        if (topChromeHeightPx > 0) topChromeHeightPx.toDp() else 104.dp
+    }
+    val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
+    val readableMaxWidth = if (layoutInfo.isTabletOrWide) 860.dp else Dp.Unspecified
+    val modeLabel = if (localZipIndex != null) "本地 ZIP 解析" else "压缩包在线浏览"
+    val showFloatingBreadcrumb = !isLoading && errorMessage == null && entries.isNotEmpty()
 
-        Column(modifier = Modifier.fillMaxSize()) {
-            val modeLabel = if (localZipIndex != null) "本地 ZIP 解析" else "压缩包在线浏览"
-            PreviewTopBar(
-                title = if (currentInnerPath == "/") obj.name else PathUtils.lastPathComponent(currentInnerPath),
-                subtitle = if (currentInnerPath == "/") {
-                    "$modeLabel · 共 ${entries.size} 项"
-                } else {
-                    currentInnerPath
-                },
-                isEncrypted = cryptContext != null || archiveMeta?.encrypted == true,
-                onDismiss = {
-                    if (innerPathStack.size > 1) {
-                        innerPathStack = innerPathStack.dropLast(1)
-                    } else {
-                        activeAuxJob?.cancel()
-                        onDismiss()
-                    }
-                },
-            ) {
-                if ((archiveMeta?.encrypted == true || archivePass.isNotEmpty()) && localZipIndex == null) {
-                    IconButton(
-                        onClick = {
-                            passwordInput = archivePass
-                            showPasswordDialog = true
-                        },
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Key,
-                            contentDescription = "输入或修改解压密码",
-                            tint = colors.warning,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
-                }
+    LiquidGlassBackdropHost(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            Box(modifier = Modifier.fillMaxSize()) {
+                AmbientGlassBackground()
 
-                IconButton(
-                    onClick = {
-                        forceRefresh = true
-                        if (localZipIndex != null) localZipIndex = null
-                        refreshNonce += 1
-                    },
-                    modifier = Modifier.size(34.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "刷新",
-                        tint = colors.accent,
-                        modifier = Modifier.size(19.dp),
-                    )
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars),
-            ) {
                 when {
                     isLoading -> {
-                        PreviewLoadingView(message = loadingMessage)
+                        PreviewLoadingView(
+                            message = loadingMessage,
+                            topPadding = topChromeDp,
+                        )
                     }
 
                     errorMessage != null -> {
                         PreviewErrorView(
                             title = "无法浏览压缩包",
                             message = errorMessage ?: "未知错误",
+                            topPadding = topChromeDp,
                             onRetry = {
                                 forceRefresh = true
                                 refreshNonce += 1
@@ -806,6 +766,7 @@ internal fun ArchiveBrowserScreen(
                         PreviewErrorView(
                             title = "目录为空",
                             message = "该压缩包路径下没有文件。",
+                            topPadding = topChromeDp,
                             onRetry = {
                                 forceRefresh = true
                                 refreshNonce += 1
@@ -814,144 +775,97 @@ internal fun ArchiveBrowserScreen(
                     }
 
                     else -> {
-                        val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
-                        val readableMaxWidth = if (layoutInfo.isTabletOrWide) 860.dp else Dp.Unspecified
                         val comment = archiveMeta?.comment?.trim().orEmpty()
                         val localIdx = localZipIndex
+                        val hasMetaCard = (comment.isNotEmpty() && currentInnerPath == "/") ||
+                            (localIdx != null && localIdx.skippedUnsafeCount > 0 && currentInnerPath == "/") ||
+                            currentImages.isNotEmpty()
 
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 14.dp),
+                            contentPadding = PaddingValues(
+                                start = horizontalPad,
+                                end = horizontalPad,
+                                top = topChromeDp + 10.dp,
+                                bottom = 28.dp,
+                            ),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
-                            // Liquid Glass summary / breadcrumb / comic mode header card (matching iOS Section 1)
-                            item(key = "archive_header") {
-                                ReadableContentContainer(maxWidth = readableMaxWidth) {
-                                    GlassCard(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        cornerRadius = 18.dp,
-                                    ) {
-                                        Column(modifier = Modifier.fillMaxWidth()) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 14.dp, vertical = 11.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.FolderZip,
-                                                    contentDescription = null,
-                                                    tint = colors.warning,
-                                                    modifier = Modifier.size(18.dp),
-                                                )
-                                                Text(
-                                                    text = currentInnerPath,
-                                                    style = MaterialTheme.typography.labelMedium.copy(
-                                                        fontFamily = FontFamily.Monospace,
-                                                    ),
-                                                    color = colors.secondaryLabel,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f),
-                                                )
-                                                if (localIdx != null) {
+                            // Comment, Zip Slip notice, or Comic Mode launch card
+                            if (hasMetaCard) {
+                                item(key = "archive_meta") {
+                                    ReadableContentContainer(maxWidth = readableMaxWidth) {
+                                        GlassCard(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            cornerRadius = 18.dp,
+                                        ) {
+                                            Column(modifier = Modifier.fillMaxWidth()) {
+                                                if (comment.isNotEmpty() && currentInnerPath == "/") {
                                                     Text(
-                                                        text = localIdx.charset.name(),
-                                                        style = MaterialTheme.typography.labelSmall.copy(
-                                                            fontFamily = FontFamily.Monospace,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                        ),
-                                                        color = colors.teal,
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(6.dp))
-                                                            .background(colors.teal.copy(alpha = 0.14f))
-                                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        text = comment,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = colors.secondaryLabel,
+                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                                     )
                                                 }
-                                                if (innerPathStack.size > 1) {
-                                                    GlassPill(
-                                                        onClick = { innerPathStack = innerPathStack.dropLast(1) },
-                                                        tint = colors.accent,
-                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+
+                                                if (localIdx != null && localIdx.skippedUnsafeCount > 0 && currentInnerPath == "/") {
+                                                    if (comment.isNotEmpty()) {
+                                                        IosHairlineDivider(startIndent = 14.dp)
+                                                    }
+                                                    Text(
+                                                        text = "安全提示：已自动拦截 ${localIdx.skippedUnsafeCount} 个含非法越界路径（Zip Slip）的条目。",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.warning,
+                                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                                                    )
+                                                }
+
+                                                if (currentImages.isNotEmpty()) {
+                                                    if ((comment.isNotEmpty() || (localIdx != null && localIdx.skippedUnsafeCount > 0)) && currentInnerPath == "/") {
+                                                        IosHairlineDivider(startIndent = 14.dp)
+                                                    }
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clickable {
+                                                                comicStartIndex = 0
+                                                                comicModePages = if (localIdx != null) {
+                                                                    buildLocalComicPages(localIdx, currentInnerPath, currentImages)
+                                                                } else {
+                                                                    buildComicPages(
+                                                                        api = api,
+                                                                        archivePath = normalizedArchivePath,
+                                                                        innerDir = currentInnerPath,
+                                                                        images = currentImages,
+                                                                        archivePass = archivePass,
+                                                                        meta = archiveMeta,
+                                                                    )
+                                                                }
+                                                            }
+                                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                     ) {
                                                         Icon(
-                                                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                                            imageVector = Icons.Rounded.AutoStories,
                                                             contentDescription = null,
                                                             tint = colors.accent,
-                                                            modifier = Modifier.size(14.dp),
+                                                            modifier = Modifier.size(18.dp),
                                                         )
                                                         Text(
-                                                            text = "返回上级",
-                                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                            text = "漫画模式阅读（共 ${currentImages.size} 张图片）",
+                                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                                                             color = colors.accent,
+                                                            modifier = Modifier.weight(1f),
+                                                        )
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                                            contentDescription = null,
+                                                            tint = colors.accent.copy(alpha = 0.7f),
+                                                            modifier = Modifier.size(18.dp),
                                                         )
                                                     }
-                                                }
-                                            }
-
-                                            if (comment.isNotEmpty() && currentInnerPath == "/") {
-                                                IosHairlineDivider(startIndent = 14.dp)
-                                                Text(
-                                                    text = comment,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = colors.secondaryLabel,
-                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                                                )
-                                            }
-
-                                            if (localIdx != null && localIdx.skippedUnsafeCount > 0 && currentInnerPath == "/") {
-                                                IosHairlineDivider(startIndent = 14.dp)
-                                                Text(
-                                                    text = "安全提示：已自动拦截 ${localIdx.skippedUnsafeCount} 个含非法越界路径（Zip Slip）的条目。",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = colors.warning,
-                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                                )
-                                            }
-
-                                            if (currentImages.isNotEmpty()) {
-                                                IosHairlineDivider(startIndent = 14.dp)
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clickable {
-                                                            comicStartIndex = 0
-                                                            comicModePages = if (localIdx != null) {
-                                                                buildLocalComicPages(localIdx, currentInnerPath, currentImages)
-                                                            } else {
-                                                                buildComicPages(
-                                                                    api = api,
-                                                                    archivePath = normalizedArchivePath,
-                                                                    innerDir = currentInnerPath,
-                                                                    images = currentImages,
-                                                                    archivePass = archivePass,
-                                                                    meta = archiveMeta,
-                                                                )
-                                                            }
-                                                        }
-                                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.AutoStories,
-                                                        contentDescription = null,
-                                                        tint = colors.accent,
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
-                                                    Text(
-                                                        text = "漫画模式阅读（共 ${currentImages.size} 张图片）",
-                                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                                        color = colors.accent,
-                                                        modifier = Modifier.weight(1f),
-                                                    )
-                                                    Icon(
-                                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                                        contentDescription = null,
-                                                        tint = colors.accent.copy(alpha = 0.7f),
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
                                                 }
                                             }
                                         }
@@ -975,37 +889,171 @@ internal fun ArchiveBrowserScreen(
                                     }
                                 }
                             }
+
+                            item(key = "archive_nav_spacer") {
+                                Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                            }
                         }
                     }
                 }
-
-                // Extraction overlay when extracting a single file from a local ZIP
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = isExtractingInner,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                    modifier = Modifier.align(Alignment.Center),
+            }
+        },
+        overlay = {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { size -> topChromeHeightPx = size.height },
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                PreviewTopBar(
+                    title = if (currentInnerPath == "/") obj.name else PathUtils.lastPathComponent(currentInnerPath),
+                    subtitle = if (currentInnerPath == "/") {
+                        "$modeLabel · 共 ${entries.size} 项"
+                    } else {
+                        currentInnerPath
+                    },
+                    isEncrypted = cryptContext != null || archiveMeta?.encrypted == true,
+                    onDismiss = {
+                        if (innerPathStack.size > 1) {
+                            innerPathStack = innerPathStack.dropLast(1)
+                        } else {
+                            activeAuxJob?.cancel()
+                            onDismiss()
+                        }
+                    },
                 ) {
-                    FloatingGlassCapsule {
-                        CircularProgressIndicator(
-                            color = colors.accent,
-                            strokeWidth = 2.2.dp,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "正在解压所选文件…",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                            color = colors.label,
+                    if ((archiveMeta?.encrypted == true || archivePass.isNotEmpty()) && localZipIndex == null) {
+                        IconButton(
+                            onClick = {
+                                passwordInput = archivePass
+                                showPasswordDialog = true
+                            },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = "输入或修改解压密码",
+                                tint = colors.warning,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            forceRefresh = true
+                            if (localZipIndex != null) localZipIndex = null
+                            refreshNonce += 1
+                        },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "刷新",
+                            tint = colors.accent,
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                 }
+
+                // Floating Liquid Glass breadcrumb & charset capsule refracting scrolling entries
+                if (showFloatingBreadcrumb) {
+                    val localIdx = localZipIndex
+                    ReadableContentContainer(
+                        maxWidth = readableMaxWidth,
+                        modifier = Modifier.padding(horizontal = horizontalPad, vertical = 8.dp),
+                    ) {
+                        GlassCapsule(
+                            modifier = Modifier.fillMaxWidth(),
+                            chromaticAberration = true,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderZip,
+                                contentDescription = null,
+                                tint = colors.warning,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Text(
+                                text = currentInnerPath,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = colors.label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (localIdx != null) {
+                                Text(
+                                    text = localIdx.charset.name(),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = colors.teal,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(colors.teal.copy(alpha = 0.14f))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                            if (innerPathStack.size > 1) {
+                                GlassPill(
+                                    onClick = { innerPathStack = innerPathStack.dropLast(1) },
+                                    tint = colors.accent,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = null,
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = "返回上级",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.accent,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        }
-    }
+
+            // Extraction overlay when extracting a single file from a local ZIP
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isExtractingInner,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
+                GlassCapsule(chromaticAberration = true) {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 2.2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "正在解压所选文件…",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = colors.label,
+                    )
+                }
+            }
+        },
+    )
 
     if (showPasswordDialog) {
         AlertDialog(
             onDismissRequest = { showPasswordDialog = false },
+            containerColor = colors.glassCapsuleSurface,
+            titleContentColor = colors.label,
+            textContentColor = colors.secondaryLabel,
+            shape = RoundedCornerShape(24.dp),
             icon = {
                 Icon(
                     imageVector = Icons.Rounded.Lock,
@@ -1505,194 +1553,200 @@ fun ArchiveComicReaderScreen(
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black),
-    ) {
-        if (verticalMode) {
-            val comicMaxPageWidth = if (layoutInfo.isTabletOrWide) 840.dp else Dp.Unspecified
-            LazyColumn(
-                state = webtoonListState,
-                modifier = Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+    LiquidGlassBackdropHost(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
             ) {
-                itemsIndexed(pages, key = { idx, item -> "${idx}_${item.url}" }) { _, page ->
-                    Box(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentAlignment = Alignment.Center,
+                if (verticalMode) {
+                    val comicMaxPageWidth = if (layoutInfo.isTabletOrWide) 840.dp else Dp.Unspecified
+                    LazyColumn(
+                        state = webtoonListState,
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Box(
-                            modifier = if (comicMaxPageWidth != Dp.Unspecified) {
-                                Modifier
-                                    .widthIn(max = comicMaxPageWidth)
-                                    .fillMaxWidth()
-                            } else {
-                                Modifier.fillMaxWidth()
-                            },
-                        ) {
-                            ComicPageView(
-                                container = container,
-                                server = server,
-                                page = page,
-                                zoomable = false,
-                                onSingleTap = { showHud = !showHud },
-                            )
+                        itemsIndexed(pages, key = { idx, item -> "${idx}_${item.url}" }) { _, page ->
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = if (comicMaxPageWidth != Dp.Unspecified) {
+                                        Modifier
+                                            .widthIn(max = comicMaxPageWidth)
+                                            .fillMaxWidth()
+                                    } else {
+                                        Modifier.fillMaxWidth()
+                                    },
+                                ) {
+                                    ComicPageView(
+                                        container = container,
+                                        server = server,
+                                        page = page,
+                                        zoomable = false,
+                                        onSingleTap = { showHud = !showHud },
+                                    )
+                                }
+                            }
                         }
+                    }
+                } else {
+                    HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier.fillMaxSize(),
+                        beyondViewportPageCount = 1,
+                    ) { idx ->
+                        ComicPageView(
+                            container = container,
+                            server = server,
+                            page = pages[idx],
+                            zoomable = true,
+                            onSingleTap = { showHud = !showHud },
+                        )
                     }
                 }
             }
-        } else {
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier.fillMaxSize(),
-                beyondViewportPageCount = 1,
-            ) { idx ->
-                ComicPageView(
-                    container = container,
-                    server = server,
-                    page = pages[idx],
-                    zoomable = true,
-                    onSingleTap = { showHud = !showHud },
-                )
-            }
-        }
-
-        // Top Liquid Glass HUD matching iOS ArchiveComicReaderView
-        AnimatedVisibility(
-            visible = showHud,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.statusBars)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+        },
+        overlay = {
+            // Top Liquid Glass HUD matching iOS ArchiveComicReaderView
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showHud,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
             ) {
-                GlassCircle(
-                    size = 40.dp,
-                    tint = Color.Black,
-                    clear = true,
-                    onClick = onDismiss,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "关闭",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-
-                FloatingGlassCapsule(
-                    tint = Color.Black,
-                    modifier = Modifier.weight(1f, fill = false),
-                ) {
-                    Text(
-                        text = "$title · ${currentIndex + 1}/${pages.size}",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                Spacer(modifier = Modifier.weight(1f))
-
-                GlassCircle(
-                    size = 40.dp,
-                    tint = Color.Black,
-                    clear = true,
-                    onClick = { verticalMode = !verticalMode },
-                ) {
-                    Icon(
-                        imageVector = if (verticalMode) Icons.Rounded.ViewCarousel else Icons.Rounded.ViewAgenda,
-                        contentDescription = if (verticalMode) "横向翻页模式" else "条漫竖向滚动",
-                        tint = Color.White,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-        }
-
-        // Bottom Liquid Glass HUD with page jump slider
-        AnimatedVisibility(
-            visible = showHud && pages.size > 1,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-        ) {
-            ReadableContentContainer(
-                maxWidth = if (layoutInfo.isTabletOrWide) 640.dp else Dp.Unspecified,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .liquidGlass(
-                            shape = RoundedCornerShape(22.dp),
-                            tint = Color.Black,
-                            clear = true,
-                            elevated = true,
+                    GlassCircle(
+                        size = 40.dp,
+                        tint = Color.Black,
+                        clear = true,
+                        onClick = onDismiss,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
                         )
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                    }
+
+                    GlassCapsule(
+                        tint = Color.Black,
+                        clear = true,
+                        chromaticAberration = true,
+                        modifier = Modifier.weight(1f, fill = false),
                     ) {
                         Text(
-                            text = if (verticalMode) "条漫模式" else "翻页模式",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.82f),
-                        )
-                        Text(
-                            text = "第 ${currentIndex + 1} / ${pages.size} 页",
+                            text = "$title · ${currentIndex + 1}/${pages.size}",
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.SemiBold,
                             ),
                             color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Slider(
-                        value = currentIndex.toFloat(),
-                        onValueChange = { raw ->
-                            val target = raw.toInt().coerceIn(0, pages.lastIndex)
-                            if (target != currentIndex) {
-                                currentIndex = target
-                                scope.launch {
-                                    if (verticalMode) {
-                                        webtoonListState.scrollToItem(target)
-                                    } else {
-                                        pagerState.scrollToPage(target)
-                                    }
-                                }
-                            }
-                        },
-                        valueRange = 0f..pages.lastIndex.toFloat().coerceAtLeast(1f),
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
-                            activeTrackColor = colors.accent,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.28f),
-                        ),
-                    )
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    GlassCircle(
+                        size = 40.dp,
+                        tint = Color.Black,
+                        clear = true,
+                        onClick = { verticalMode = !verticalMode },
+                    ) {
+                        Icon(
+                            imageVector = if (verticalMode) Icons.Rounded.ViewCarousel else Icons.Rounded.ViewAgenda,
+                            contentDescription = if (verticalMode) "横向翻页模式" else "条漫竖向滚动",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
-        }
-    }
+
+            // Bottom Liquid Glass HUD with page jump slider
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showHud && pages.size > 1,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
+            ) {
+                ReadableContentContainer(
+                    maxWidth = if (layoutInfo.isTabletOrWide) 640.dp else Dp.Unspecified,
+                ) {
+                    GlassFloatingBar(
+                        shape = RoundedCornerShape(22.dp),
+                        tint = Color.Black,
+                        chromaticAberration = true,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = if (verticalMode) "条漫模式" else "翻页模式",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.82f),
+                                )
+                                Text(
+                                    text = "第 ${currentIndex + 1} / ${pages.size} 页",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = Color.White,
+                                )
+                            }
+                            Slider(
+                                value = currentIndex.toFloat(),
+                                onValueChange = { raw ->
+                                    val target = raw.toInt().coerceIn(0, pages.lastIndex)
+                                    if (target != currentIndex) {
+                                        currentIndex = target
+                                        scope.launch {
+                                            if (verticalMode) {
+                                                webtoonListState.scrollToItem(target)
+                                            } else {
+                                                pagerState.scrollToPage(target)
+                                            }
+                                        }
+                                    }
+                                },
+                                valueRange = 0f..pages.lastIndex.toFloat().coerceAtLeast(1f),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.White,
+                                    activeTrackColor = colors.accent,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.28f),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    )
 }
 
 @Composable

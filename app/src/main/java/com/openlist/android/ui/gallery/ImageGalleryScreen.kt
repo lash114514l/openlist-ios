@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.os.Build
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateOffsetAsState
 import androidx.compose.animation.core.spring
@@ -64,8 +65,6 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Slideshow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -88,7 +87,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -129,12 +127,16 @@ import com.openlist.android.core.util.PathUtils
 import com.openlist.android.data.network.OpenListApiError
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.player.findActivity
+import com.openlist.android.ui.theme.GlassButton
+import com.openlist.android.ui.theme.GlassCapsule
+import com.openlist.android.ui.theme.GlassCircle
 import com.openlist.android.ui.theme.IosOrangeDark
 import com.openlist.android.ui.theme.IosPurpleDark
-import com.openlist.android.ui.theme.IosSystemBlueDark
 import com.openlist.android.ui.theme.IosTealDark
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.OpenListTheme
+import com.openlist.android.ui.theme.liquidGlass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -149,16 +151,7 @@ private const val MAX_CRYPT_IMAGE_BYTES = 40L * 1024L * 1024L
 private const val MAX_PLAIN_IMAGE_BYTES = 50L * 1024L * 1024L
 private const val MAX_FULL_CACHE_ENTRIES = 5
 private const val DOUBLE_TAP_ZOOM_SCALE = 2.5f
-
-private val GalleryDarkGlassFill = Color(0xB314151B)
-
-private fun gallerySpecularRimBrush(): Brush = Brush.linearGradient(
-    colors = listOf(
-        Color.White.copy(alpha = 0.44f),
-        Color.White.copy(alpha = 0.15f),
-        Color.White.copy(alpha = 0.06f),
-    ),
-)
+private val GALLERY_INSPECTOR_WIDTH = 348.dp
 
 private class GalleryLoadedImage(
     val path: String,
@@ -565,452 +558,456 @@ private fun ImageGalleryContent(
         }
     }
 
-    val specularRim = remember { gallerySpecularRimBrush() }
+    val showDockedInspector = showExifSheet && layoutInfo.useTwoPaneDetailLayout
+    val animatedInspectorEndPadding by animateDpAsState(
+        targetValue = if (showDockedInspector) GALLERY_INSPECTOR_WIDTH else 0.dp,
+        animationSpec = spring(stiffness = 460f, dampingRatio = 0.88f),
+        label = "galleryInspectorEndPadding",
+    )
 
-    // Edge-to-edge black canvas (side-by-side with docked EXIF inspector on expanded tablets)
-    Row(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = backdropAlpha)),
-    ) {
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight(),
-        ) {
-            HorizontalPager(
-                state = pagerState,
-                userScrollEnabled = currentPageZoom <= 1.02f && !isDraggingToDismiss,
+    // Real GPU Liquid Glass Showcase:
+    // content = live zoomable/pannable photo canvas captured into layerBackdrop
+    // overlay = floating iOS 26 clear Liquid Glass top/bottom bars, filmstrip & docked tablet EXIF inspector
+    LiquidGlassBackdropHost(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer {
-                        translationY = effectiveDismissY
-                        scaleX = dismissScale
-                        scaleY = dismissScale
-                    },
-            ) { pageIdx ->
-                val (pagePath, pageObj) = normalizedImages[pageIdx]
-                val pageState = pageStates[pagePath] ?: GalleryPageState.Loading
-                val thumbBitmap = thumbBitmaps[pagePath]
-
-                ZoomableGalleryPage(
-                    path = pagePath,
-                    item = pageObj,
-                    pageState = pageState,
-                    thumbnailBitmap = thumbBitmap,
-                    coilImageLoader = coilImageLoader,
-                    isActivePage = pageIdx == currentPage,
-                    onZoomChanged = { zoom ->
-                        if (pageIdx == currentPage) {
-                            currentPageZoom = zoom
-                        }
-                    },
-                    onSingleTap = {
-                        if (isSlideshowRunning) {
-                            isSlideshowRunning = false
-                        }
-                        showChrome = !showChrome
-                    },
-                    onPullDownDrag = { dy ->
-                        isDraggingToDismiss = true
-                        dismissDragOffsetY = dy.coerceAtLeast(0f)
-                    },
-                    onPullDownEnd = { finalDy ->
-                        isDraggingToDismiss = false
-                        if (finalDy >= dismissThresholdPx) {
-                            onDismiss()
-                        } else {
-                            dismissDragOffsetY = 0f
-                        }
-                    },
-                    onRetry = {
-                        scope.launch { ensureImageLoaded(pageIdx, forceReload = true) }
-                    },
-                )
-            }
-
-            // Floating iOS 26 Liquid Glass Top Bar (Close circle + Title/Counter capsule + Grouped Action capsule)
-            androidx.compose.animation.AnimatedVisibility(
-                visible = showChrome && !isDraggingToDismiss,
-                enter = fadeIn() + slideInVertically { -it / 2 },
-                exit = fadeOut() + slideOutVertically { -it / 2 },
-                modifier = Modifier.align(Alignment.TopCenter),
+                    .background(Color.Black.copy(alpha = backdropAlpha))
+                    .padding(end = animatedInspectorEndPadding),
             ) {
-                Box(
+                HorizontalPager(
+                    state = pagerState,
+                    userScrollEnabled = currentPageZoom <= 1.02f && !isDraggingToDismiss,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Black.copy(alpha = 0.68f),
-                                    Color.Black.copy(alpha = 0.24f),
-                                    Color.Transparent,
-                                ),
-                            ),
-                        )
-                        .statusBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        // Circular floating dark frosted close button
-                        GalleryGlassCircleButton(
-                            icon = Icons.Rounded.Close,
-                            contentDescription = "关闭",
-                            size = 40.dp,
-                            onClick = onDismiss,
-                        )
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            translationY = effectiveDismissY
+                            scaleX = dismissScale
+                            scaleY = dismissScale
+                        },
+                ) { pageIdx ->
+                    val (pagePath, pageObj) = normalizedImages[pageIdx]
+                    val pageState = pageStates[pagePath] ?: GalleryPageState.Loading
+                    val thumbBitmap = thumbBitmaps[pagePath]
 
-                        // Floating Liquid Glass title + counter capsule
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .shadow(
-                                    elevation = 10.dp,
-                                    shape = CircleShape,
-                                    ambientColor = Color.Black.copy(alpha = 0.42f),
-                                    spotColor = Color.Black.copy(alpha = 0.42f),
-                                )
-                                .clip(CircleShape)
-                                .background(GalleryDarkGlassFill)
-                                .border(0.75.dp, specularRim, CircleShape)
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = currentItem.name,
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = Color.White,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = "${currentPage + 1} / ${normalizedImages.size}",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Medium,
-                                            fontSize = 11.sp,
-                                        ),
-                                        color = Color.White.copy(alpha = 0.76f),
-                                    )
-                                    if (isCurrentCrypt) {
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(IosPurpleDark.copy(alpha = 0.25f))
-                                                .padding(horizontal = 6.dp, vertical = 1.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Lock,
-                                                contentDescription = null,
-                                                tint = IosPurpleDark,
-                                                modifier = Modifier.size(10.dp),
-                                            )
-                                            Text(
-                                                text = "加密",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                color = IosPurpleDark,
-                                            )
-                                        }
-                                    }
-                                }
+                    ZoomableGalleryPage(
+                        path = pagePath,
+                        item = pageObj,
+                        pageState = pageState,
+                        thumbnailBitmap = thumbBitmap,
+                        coilImageLoader = coilImageLoader,
+                        isActivePage = pageIdx == currentPage,
+                        onZoomChanged = { zoom ->
+                            if (pageIdx == currentPage) {
+                                currentPageZoom = zoom
                             }
-                        }
-
-                        // Grouped floating Liquid Glass action capsule (Star, EXIF, Save, Share)
-                        GalleryGlassCapsuleGroup {
-                            GalleryGroupedActionIcon(
-                                icon = if (isCurrentFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                contentDescription = if (isCurrentFavorite) "取消收藏" else "收藏",
-                                tint = if (isCurrentFavorite) IosOrangeDark else Color.White,
-                                onClick = {
-                                    scope.launch {
-                                        val nowFav = container.appState.toggleFavorite(server, currentPath, currentItem)
-                                        snackbarHostState.showSnackbar(if (nowFav) "已加入收藏" else "已取消收藏")
-                                    }
-                                },
-                            )
-                            GalleryCapsuleHairline()
-                            GalleryGroupedActionIcon(
-                                icon = Icons.Rounded.Info,
-                                contentDescription = "EXIF 信息",
-                                tint = if (showExifSheet) IosTealDark else Color.White,
-                                onClick = { showExifSheet = !showExifSheet },
-                            )
-                            GalleryCapsuleHairline()
-                            GalleryGroupedActionIcon(
-                                icon = Icons.Rounded.PhotoLibrary,
-                                contentDescription = "保存到相册",
-                                isBusy = isSavingToGallery,
-                                onClick = { saveCurrentToGallery() },
-                            )
-                            GalleryCapsuleHairline()
-                            GalleryGroupedActionIcon(
-                                icon = Icons.Rounded.Share,
-                                contentDescription = "分享",
-                                isBusy = isPreparingShare,
-                                onClick = { shareCurrentImage() },
-                            )
-                        }
-                    }
+                        },
+                        onSingleTap = {
+                            if (isSlideshowRunning) {
+                                isSlideshowRunning = false
+                            }
+                            showChrome = !showChrome
+                        },
+                        onPullDownDrag = { dy ->
+                            isDraggingToDismiss = true
+                            dismissDragOffsetY = dy.coerceAtLeast(0f)
+                        },
+                        onPullDownEnd = { finalDy ->
+                            isDraggingToDismiss = false
+                            if (finalDy >= dismissThresholdPx) {
+                                onDismiss()
+                            } else {
+                                dismissDragOffsetY = 0f
+                            }
+                        },
+                        onRetry = {
+                            scope.launch { ensureImageLoaded(pageIdx, forceReload = true) }
+                        },
+                    )
                 }
             }
-
-            // Floating iOS 26 Liquid Glass Bottom Filmstrip + Navigation Capsule
-            androidx.compose.animation.AnimatedVisibility(
-                visible = showChrome && !isDraggingToDismiss,
-                enter = fadeIn() + slideInVertically { it / 2 },
-                exit = fadeOut() + slideOutVertically { it / 2 },
-                modifier = Modifier.align(Alignment.BottomCenter),
-            ) {
-                Column(
+        },
+        overlay = {
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    Color.Black.copy(alpha = 0.42f),
-                                    Color.Black.copy(alpha = 0.78f),
-                                ),
-                            ),
-                        )
-                        .navigationBarsPadding()
-                        .padding(bottom = 12.dp, top = 14.dp, start = 14.dp, end = 14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                        .weight(1f)
+                        .fillMaxHeight(),
                 ) {
-                    Column(
-                        modifier = if (layoutInfo.isTabletOrWide) {
-                            Modifier
-                                .widthIn(max = 760.dp)
-                                .fillMaxWidth()
-                        } else {
-                            Modifier.fillMaxWidth()
-                        },
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    // Floating iOS 26 Clear Liquid Glass Top Bar (Close orb + Title/Counter capsule + Grouped Action capsule)
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showChrome && !isDraggingToDismiss,
+                        enter = fadeIn() + slideInVertically { -it / 2 },
+                        exit = fadeOut() + slideOutVertically { -it / 2 },
+                        modifier = Modifier.align(Alignment.TopCenter),
                     ) {
-                        // Collapsible floating dark frosted Liquid Glass filmstrip tray
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = showFilmstrip && normalizedImages.size > 1,
-                            enter = fadeIn(),
-                            exit = fadeOut(),
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Black.copy(alpha = 0.44f),
+                                            Color.Black.copy(alpha = 0.14f),
+                                            Color.Transparent,
+                                        ),
+                                    ),
+                                )
+                                .statusBarsPadding()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
                         ) {
-                            val stripShape = RoundedCornerShape(16.dp)
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .shadow(
-                                        elevation = 10.dp,
-                                        shape = stripShape,
-                                        ambientColor = Color.Black.copy(alpha = 0.42f),
-                                        spotColor = Color.Black.copy(alpha = 0.42f),
-                                    )
-                                    .clip(stripShape)
-                                    .background(GalleryDarkGlassFill)
-                                    .border(0.75.dp, specularRim, stripShape)
-                                    .padding(vertical = 8.dp),
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                LazyRow(
-                                    state = filmstripListState,
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth(),
+                                // Clear Liquid Glass circular close orb refracting live photo pixels
+                                GalleryGlassCircleButton(
+                                    icon = Icons.Rounded.Close,
+                                    contentDescription = "关闭",
+                                    size = 42.dp,
+                                    onClick = onDismiss,
+                                )
+
+                                // Clear Liquid Glass title + counter capsule
+                                GlassCapsule(
+                                    modifier = Modifier.weight(1f),
+                                    clear = true,
+                                    chromaticAberration = true,
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                 ) {
-                                    itemsIndexed(
-                                        items = normalizedImages,
-                                        key = { idx, pair -> "$idx|${pair.first}" },
-                                    ) { idx, (thumbPath, _) ->
-                                        val isSelected = idx == currentPage
-                                        val bmp = thumbBitmaps[thumbPath]
-
-                                        LaunchedEffect(thumbPath) {
-                                            if (bmp == null) {
-                                                ensureThumbnailLoaded(idx)
-                                            }
-                                        }
-
-                                        val tileShape = RoundedCornerShape(8.dp)
-                                        Box(
-                                            modifier = Modifier
-                                                .width(if (isSelected) 48.dp else 38.dp)
-                                                .height(44.dp)
-                                                .alpha(if (isSelected) 1f else 0.72f)
-                                                .clip(tileShape)
-                                                .background(Color.White.copy(alpha = 0.10f))
-                                                .border(
-                                                    width = if (isSelected) 2.dp else 0.5.dp,
-                                                    color = if (isSelected) IosTealDark else Color.White.copy(alpha = 0.22f),
-                                                    shape = tileShape,
-                                                )
-                                                .clickable {
-                                                    scope.launch { pagerState.animateScrollToPage(idx) }
-                                                },
-                                            contentAlignment = Alignment.Center,
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = currentItem.name,
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
-                                            if (bmp != null) {
-                                                Image(
-                                                    bitmap = bmp,
-                                                    contentDescription = null,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize(),
-                                                )
-                                            } else {
-                                                Text(
-                                                    text = "${idx + 1}",
-                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                    color = Color.White.copy(alpha = 0.58f),
-                                                )
+                                            Text(
+                                                text = "${currentPage + 1} / ${normalizedImages.size}",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 11.sp,
+                                                ),
+                                                color = Color.White.copy(alpha = 0.80f),
+                                            )
+                                            if (isCurrentCrypt) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .background(IosPurpleDark.copy(alpha = 0.25f))
+                                                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Lock,
+                                                        contentDescription = null,
+                                                        tint = IosPurpleDark,
+                                                        modifier = Modifier.size(10.dp),
+                                                    )
+                                                    Text(
+                                                        text = "加密",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                        color = IosPurpleDark,
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                        }
 
-                        // Bottom Floating Glass Controls Row matching iOS `ImageGalleryView`
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            if (normalizedImages.size > 1) {
-                                GalleryGlassCircleButton(
-                                    icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                                    contentDescription = "上一张",
-                                    enabled = currentPage > 0,
-                                    size = 40.dp,
-                                    onClick = {
-                                        if (currentPage > 0) {
-                                            scope.launch { pagerState.animateScrollToPage(currentPage - 1) }
-                                        }
-                                    },
-                                )
-                            } else {
-                                Spacer(modifier = Modifier.width(40.dp))
-                            }
-
-                            // Center floating Liquid Glass capsule (slideshow + filmstrip + file size/resolution)
-                            val dims = currentLoaded?.dimensions
-                            val metaText = buildString {
-                                if (currentItem.size > 0L) {
-                                    append(Formatters.formatBytes(currentItem.size))
-                                }
-                                if (dims != null) {
-                                    if (isNotEmpty()) append(" · ")
-                                    append("${dims.first}×${dims.second}")
-                                }
-                            }
-
-                            GalleryGlassCapsuleGroup {
-                                if (normalizedImages.size > 1) {
+                                // Grouped floating clear Liquid Glass action cluster (Star, EXIF, Save, Share)
+                                GalleryGlassCapsuleGroup {
                                     GalleryGroupedActionIcon(
-                                        icon = if (isSlideshowRunning) Icons.Rounded.Pause else Icons.Rounded.Slideshow,
-                                        contentDescription = if (isSlideshowRunning) "停止幻灯片" else "幻灯片播放",
-                                        tint = if (isSlideshowRunning) IosTealDark else Color.White,
+                                        icon = if (isCurrentFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                        contentDescription = if (isCurrentFavorite) "取消收藏" else "收藏",
+                                        tint = if (isCurrentFavorite) IosOrangeDark else Color.White,
                                         onClick = {
-                                            isSlideshowRunning = !isSlideshowRunning
                                             scope.launch {
-                                                snackbarHostState.showSnackbar(
-                                                    if (isSlideshowRunning) {
-                                                        "幻灯片已开始（每 ${settings.slideshowIntervalSeconds.toInt().coerceAtLeast(1)} 秒）"
-                                                    } else {
-                                                        "幻灯片已暂停"
-                                                    },
-                                                )
+                                                val nowFav = container.appState.toggleFavorite(server, currentPath, currentItem)
+                                                snackbarHostState.showSnackbar(if (nowFav) "已加入收藏" else "已取消收藏")
                                             }
                                         },
                                     )
                                     GalleryCapsuleHairline()
                                     GalleryGroupedActionIcon(
-                                        icon = Icons.Rounded.Collections,
-                                        contentDescription = "胶片缩略图条",
-                                        tint = if (showFilmstrip) IosTealDark else Color.White,
-                                        onClick = { showFilmstrip = !showFilmstrip },
+                                        icon = Icons.Rounded.Info,
+                                        contentDescription = "EXIF 信息",
+                                        tint = if (showExifSheet) IosTealDark else Color.White,
+                                        onClick = { showExifSheet = !showExifSheet },
+                                    )
+                                    GalleryCapsuleHairline()
+                                    GalleryGroupedActionIcon(
+                                        icon = Icons.Rounded.PhotoLibrary,
+                                        contentDescription = "保存到相册",
+                                        isBusy = isSavingToGallery,
+                                        onClick = { saveCurrentToGallery() },
+                                    )
+                                    GalleryCapsuleHairline()
+                                    GalleryGroupedActionIcon(
+                                        icon = Icons.Rounded.Share,
+                                        contentDescription = "分享",
+                                        isBusy = isPreparingShare,
+                                        onClick = { shareCurrentImage() },
                                     )
                                 }
-
-                                if (metaText.isNotEmpty()) {
-                                    if (normalizedImages.size > 1) {
-                                        GalleryCapsuleHairline()
-                                    }
-                                    Text(
-                                        text = metaText,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Medium,
-                                            fontSize = 11.sp,
-                                        ),
-                                        color = Color.White.copy(alpha = 0.88f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    )
-                                }
-                            }
-
-                            if (normalizedImages.size > 1) {
-                                GalleryGlassCircleButton(
-                                    icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                    contentDescription = "下一张",
-                                    enabled = currentPage < normalizedImages.lastIndex,
-                                    size = 40.dp,
-                                    onClick = {
-                                        if (currentPage < normalizedImages.lastIndex) {
-                                            scope.launch { pagerState.animateScrollToPage(currentPage + 1) }
-                                        }
-                                    },
-                                )
-                            } else {
-                                Spacer(modifier = Modifier.width(40.dp))
                             }
                         }
                     }
+
+                    // Floating iOS 26 Clear Liquid Glass Bottom Filmstrip + Navigation Capsule
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showChrome && !isDraggingToDismiss,
+                        enter = fadeIn() + slideInVertically { it / 2 },
+                        exit = fadeOut() + slideOutVertically { it / 2 },
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.Black.copy(alpha = 0.24f),
+                                            Color.Black.copy(alpha = 0.56f),
+                                        ),
+                                    ),
+                                )
+                                .navigationBarsPadding()
+                                .padding(bottom = 12.dp, top = 14.dp, start = 14.dp, end = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Column(
+                                modifier = if (layoutInfo.isTabletOrWide) {
+                                    Modifier
+                                        .widthIn(max = 760.dp)
+                                        .fillMaxWidth()
+                                } else {
+                                    Modifier.fillMaxWidth()
+                                },
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                // Collapsible floating real GPU clear Liquid Glass filmstrip tray
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = showFilmstrip && normalizedImages.size > 1,
+                                    enter = fadeIn(),
+                                    exit = fadeOut(),
+                                ) {
+                                    val stripShape = RoundedCornerShape(18.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .liquidGlass(
+                                                shape = stripShape,
+                                                clear = true,
+                                                elevated = true,
+                                                blurRadius = 14.dp,
+                                                chromaticAberration = true,
+                                            )
+                                            .padding(vertical = 8.dp),
+                                    ) {
+                                        LazyRow(
+                                            state = filmstripListState,
+                                            contentPadding = PaddingValues(horizontal = 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            itemsIndexed(
+                                                items = normalizedImages,
+                                                key = { idx, pair -> "$idx|${pair.first}" },
+                                            ) { idx, (thumbPath, _) ->
+                                                val isSelected = idx == currentPage
+                                                val bmp = thumbBitmaps[thumbPath]
+
+                                                LaunchedEffect(thumbPath) {
+                                                    if (bmp == null) {
+                                                        ensureThumbnailLoaded(idx)
+                                                    }
+                                                }
+
+                                                val tileShape = RoundedCornerShape(8.dp)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(if (isSelected) 48.dp else 38.dp)
+                                                        .height(44.dp)
+                                                        .alpha(if (isSelected) 1f else 0.72f)
+                                                        .clip(tileShape)
+                                                        .background(Color.White.copy(alpha = 0.10f))
+                                                        .border(
+                                                            width = if (isSelected) 2.dp else 0.5.dp,
+                                                            color = if (isSelected) IosTealDark else Color.White.copy(alpha = 0.24f),
+                                                            shape = tileShape,
+                                                        )
+                                                        .clickable {
+                                                            scope.launch { pagerState.animateScrollToPage(idx) }
+                                                        },
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    if (bmp != null) {
+                                                        Image(
+                                                            bitmap = bmp,
+                                                            contentDescription = null,
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize(),
+                                                        )
+                                                    } else {
+                                                        Text(
+                                                            text = "${idx + 1}",
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                            color = Color.White.copy(alpha = 0.58f),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Bottom Floating Clear Liquid Glass Controls Row matching iOS 26 `ImageGalleryView`
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    if (normalizedImages.size > 1) {
+                                        GalleryGlassCircleButton(
+                                            icon = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                                            contentDescription = "上一张",
+                                            enabled = currentPage > 0,
+                                            size = 42.dp,
+                                            onClick = {
+                                                if (currentPage > 0) {
+                                                    scope.launch { pagerState.animateScrollToPage(currentPage - 1) }
+                                                }
+                                            },
+                                        )
+                                    } else {
+                                        Spacer(modifier = Modifier.width(42.dp))
+                                    }
+
+                                    // Center floating clear Liquid Glass capsule (slideshow + filmstrip + file size/resolution)
+                                    val dims = currentLoaded?.dimensions
+                                    val metaText = buildString {
+                                        if (currentItem.size > 0L) {
+                                            append(Formatters.formatBytes(currentItem.size))
+                                        }
+                                        if (dims != null) {
+                                            if (isNotEmpty()) append(" · ")
+                                            append("${dims.first}×${dims.second}")
+                                        }
+                                    }
+
+                                    GalleryGlassCapsuleGroup {
+                                        if (normalizedImages.size > 1) {
+                                            GalleryGroupedActionIcon(
+                                                icon = if (isSlideshowRunning) Icons.Rounded.Pause else Icons.Rounded.Slideshow,
+                                                contentDescription = if (isSlideshowRunning) "停止幻灯片" else "幻灯片播放",
+                                                tint = if (isSlideshowRunning) IosTealDark else Color.White,
+                                                onClick = {
+                                                    isSlideshowRunning = !isSlideshowRunning
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar(
+                                                            if (isSlideshowRunning) {
+                                                                "幻灯片已开始（每 ${settings.slideshowIntervalSeconds.toInt().coerceAtLeast(1)} 秒）"
+                                                            } else {
+                                                                "幻灯片已暂停"
+                                                            },
+                                                        )
+                                                    }
+                                                },
+                                            )
+                                            GalleryCapsuleHairline()
+                                            GalleryGroupedActionIcon(
+                                                icon = Icons.Rounded.Collections,
+                                                contentDescription = "胶片缩略图条",
+                                                tint = if (showFilmstrip) IosTealDark else Color.White,
+                                                onClick = { showFilmstrip = !showFilmstrip },
+                                            )
+                                        }
+
+                                        if (metaText.isNotEmpty()) {
+                                            if (normalizedImages.size > 1) {
+                                                GalleryCapsuleHairline()
+                                            }
+                                            Text(
+                                                text = metaText,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 11.sp,
+                                                ),
+                                                color = Color.White.copy(alpha = 0.90f),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            )
+                                        }
+                                    }
+
+                                    if (normalizedImages.size > 1) {
+                                        GalleryGlassCircleButton(
+                                            icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                            contentDescription = "下一张",
+                                            enabled = currentPage < normalizedImages.lastIndex,
+                                            size = 42.dp,
+                                            onClick = {
+                                                if (currentPage < normalizedImages.lastIndex) {
+                                                    scope.launch { pagerState.animateScrollToPage(currentPage + 1) }
+                                                }
+                                            },
+                                        )
+                                    } else {
+                                        Spacer(modifier = Modifier.width(42.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Snackbar Host
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = if (showChrome) 96.dp else 18.dp),
+                    )
+                }
+
+                // Docked right-side EXIF inspector panel on expanded tablet windows (inherits gallery backdrop)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showDockedInspector,
+                    enter = fadeIn() + expandHorizontally(expandFrom = Alignment.End),
+                    exit = fadeOut() + shrinkHorizontally(shrinkTowards = Alignment.End),
+                ) {
+                    ExifInspectorPanel(
+                        filePath = currentPath,
+                        item = currentItem,
+                        exif = currentLoaded?.exif,
+                        decodedDimensions = currentLoaded?.dimensions,
+                        directUrl = currentLoaded?.directUrl,
+                        isCrypt = isCurrentCrypt,
+                        onFeedback = { msg ->
+                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                        },
+                        onDismiss = { showExifSheet = false },
+                    )
                 }
             }
-
-            // Snackbar Host
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = if (showChrome) 96.dp else 18.dp),
-            )
-        }
-
-        // Docked right-side EXIF inspector panel on expanded tablet windows
-        androidx.compose.animation.AnimatedVisibility(
-            visible = showExifSheet && layoutInfo.useTwoPaneDetailLayout,
-            enter = fadeIn() + expandHorizontally(expandFrom = Alignment.End),
-            exit = fadeOut() + shrinkHorizontally(shrinkTowards = Alignment.End),
-        ) {
-            ExifInspectorPanel(
-                filePath = currentPath,
-                item = currentItem,
-                exif = currentLoaded?.exif,
-                decodedDimensions = currentLoaded?.dimensions,
-                directUrl = currentLoaded?.directUrl,
-                isCrypt = isCurrentCrypt,
-                onFeedback = { msg ->
-                    scope.launch { snackbarHostState.showSnackbar(msg) }
-                },
-                onDismiss = { showExifSheet = false },
-            )
-        }
-    }
+        },
+    )
 
     // EXIF & Metadata Detail Sheet (compact / medium windows)
     if (showExifSheet && !layoutInfo.useTwoPaneDetailLayout) {
@@ -1274,14 +1271,17 @@ private fun ZoomableGalleryPage(
             )
         }
 
-        // Loading indicator overlay
+        // Clear Liquid Glass loading orb overlay
         if (pageState is GalleryPageState.Loading) {
-            val rimBrush = remember { gallerySpecularRimBrush() }
             Box(
                 modifier = Modifier
-                    .clip(CircleShape)
-                    .background(GalleryDarkGlassFill)
-                    .border(0.75.dp, rimBrush, CircleShape)
+                    .liquidGlass(
+                        shape = CircleShape,
+                        clear = true,
+                        elevated = true,
+                        blurRadius = 16.dp,
+                        chromaticAberration = true,
+                    )
                     .padding(14.dp),
             ) {
                 CircularProgressIndicator(
@@ -1292,24 +1292,25 @@ private fun ZoomableGalleryPage(
             }
         }
 
-        // Error overlay with retry
+        // Liquid Glass error overlay with retry
         if (pageState is GalleryPageState.Error) {
-            val rimBrush = remember { gallerySpecularRimBrush() }
-            val cardShape = RoundedCornerShape(20.dp)
             Column(
                 modifier = Modifier
                     .padding(24.dp)
-                    .clip(cardShape)
-                    .background(GalleryDarkGlassFill)
-                    .border(0.75.dp, rimBrush, cardShape)
+                    .liquidGlass(
+                        shape = RoundedCornerShape(22.dp),
+                        tint = Color(0xFF12141C),
+                        elevated = true,
+                        blurRadius = 20.dp,
+                    )
                     .padding(horizontal = 24.dp, vertical = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.BrokenImage,
                     contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.72f),
+                    tint = Color.White.copy(alpha = 0.78f),
                     modifier = Modifier.size(34.dp),
                 )
                 Text(
@@ -1319,13 +1320,10 @@ private fun ZoomableGalleryPage(
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Button(
+                GlassButton(
                     onClick = onRetry,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = IosSystemBlueDark,
-                        contentColor = Color.White,
-                    ),
+                    prominent = true,
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 9.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -1333,7 +1331,7 @@ private fun ZoomableGalleryPage(
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("重新加载")
+                    Text("重新加载", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1350,21 +1348,12 @@ private fun GalleryGlassCircleButton(
     size: Dp = 40.dp,
     onClick: () -> Unit,
 ) {
-    val rimBrush = remember { gallerySpecularRimBrush() }
-    Box(
-        modifier = Modifier
-            .size(size)
-            .shadow(
-                elevation = 10.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.42f),
-                spotColor = Color.Black.copy(alpha = 0.42f),
-            )
-            .clip(CircleShape)
-            .background(if (enabled) GalleryDarkGlassFill else Color.Black.copy(alpha = 0.30f))
-            .border(0.75.dp, rimBrush, CircleShape)
-            .clickable(enabled = enabled && !isBusy, onClick = onClick),
-        contentAlignment = Alignment.Center,
+    GlassCircle(
+        size = size,
+        clear = true,
+        chromaticAberration = true,
+        onClick = if (enabled && !isBusy) onClick else null,
+        modifier = Modifier.alpha(if (enabled) 1f else 0.45f),
     ) {
         if (isBusy) {
             CircularProgressIndicator(
@@ -1376,7 +1365,7 @@ private fun GalleryGlassCircleButton(
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = if (enabled) tint else Color.White.copy(alpha = 0.32f),
+                tint = if (enabled) tint else Color.White.copy(alpha = 0.40f),
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -1387,20 +1376,10 @@ private fun GalleryGlassCircleButton(
 private fun GalleryGlassCapsuleGroup(
     content: @Composable RowScope.() -> Unit,
 ) {
-    val rimBrush = remember { gallerySpecularRimBrush() }
-    Row(
-        modifier = Modifier
-            .shadow(
-                elevation = 10.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.42f),
-                spotColor = Color.Black.copy(alpha = 0.42f),
-            )
-            .clip(CircleShape)
-            .background(GalleryDarkGlassFill)
-            .border(0.75.dp, rimBrush, CircleShape)
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    GlassCapsule(
+        clear = true,
+        chromaticAberration = true,
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
         content = content,
     )
 }

@@ -75,11 +75,13 @@ import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassButton
 import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
 import com.openlist.android.ui.theme.GlassPill
 import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSegmentedControl
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
@@ -327,405 +329,441 @@ fun ServerSetupScreen(
         onNext = { focusManager.moveFocus(FocusDirection.Down) },
     )
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        AmbientGlassBackground()
-
-        Column(modifier = Modifier.fillMaxSize()) {
-            GlassTopBar(
-                title = if (editingServer == null) "添加服务器" else "编辑服务器",
-                leading = if (!isInitialSetup) {
-                    {
-                        GlassPill(
-                            clear = true,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
-                            onClick = {
-                                saveJob?.cancel()
-                                saveJob = null
-                                isTesting = false
-                                onDone()
-                            },
-                        ) {
-                            Text(
-                                text = "取消",
-                                color = colors.accent,
-                                style = MaterialTheme.typography.labelLarge.copy(fontSize = 15.sp),
-                            )
-                        }
-                    }
-                } else {
-                    null
-                },
-            )
-
-            val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
-            val verticalPad = if (layoutInfo.isTabletOrWide) 24.dp else 14.dp
-            val readableMaxWidth = if (layoutInfo.isTabletOrWide) 580.dp else Dp.Unspecified
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                    .verticalScroll(scrollState),
-                contentAlignment = Alignment.TopCenter,
-            ) {
-                ReadableContentContainer(maxWidth = readableMaxWidth) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = horizontalPad, vertical = verticalPad),
-                        verticalArrangement = Arrangement.spacedBy(20.dp),
-                    ) {
-                        if (isInitialSetup) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+    LiquidGlassBackdropHost(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            AmbientGlassBackground()
+        },
+        overlay = { meshBackdrop ->
+            Column(modifier = Modifier.fillMaxSize()) {
+                GlassTopBar(
+                    title = if (editingServer == null) "添加服务器" else "编辑服务器",
+                    backdrop = meshBackdrop,
+                    leading = if (!isInitialSetup) {
+                        {
+                            GlassPill(
+                                clear = true,
+                                backdrop = meshBackdrop,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+                                onClick = {
+                                    saveJob?.cancel()
+                                    saveJob = null
+                                    isTesting = false
+                                    onDone()
+                                },
                             ) {
-                                val iconShape = RoundedCornerShape(16.dp)
-                                Image(
-                                    painter = painterResource(id = R.drawable.brand_icon),
-                                    contentDescription = "OpenList",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(62.dp)
-                                        .shadow(
-                                            elevation = 12.dp,
-                                            shape = iconShape,
-                                            ambientColor = colors.teal.copy(alpha = 0.30f),
-                                            spotColor = colors.teal.copy(alpha = 0.30f),
-                                        )
-                                        .clip(iconShape)
-                                        .border(
-                                            width = 0.75.dp,
-                                            brush = Brush.linearGradient(
-                                                listOf(
-                                                    Color.White.copy(alpha = 0.45f),
-                                                    Color.White.copy(alpha = 0.10f),
-                                                ),
-                                            ),
-                                            shape = iconShape,
-                                        ),
+                                Text(
+                                    text = "取消",
+                                    color = colors.accent,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 15.sp),
                                 )
-
-                                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    Text(
-                                        text = "连接 OpenList",
-                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                                        color = colors.label,
-                                    )
-                                    Text(
-                                        text = "液态玻璃界面 · 视频封面预览 · 图片画廊",
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                                        color = colors.secondaryLabel,
-                                    )
-                                }
                             }
                         }
+                    } else {
+                        null
+                    },
+                )
 
-                        val urlFooter = when {
-                            baseUrlString.isNotBlank() && previewNormalizedUrl == null ->
-                                "地址格式暂无法解析，请检查域名、端口或协议前缀。"
-                            baseUrlString.isNotBlank() && !baseUrlString.trim().contains("://") && previewNormalizedUrl != null ->
-                                "将自动补全为：$previewNormalizedUrl"
-                            else ->
-                                "支持 HTTP / HTTPS 与反向代理子路径（如 https://example.com/openlist）。"
-                        }
+                val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
+                val verticalPad = if (layoutInfo.isTabletOrWide) 24.dp else 14.dp
+                val readableMaxWidth = if (layoutInfo.isTabletOrWide) 580.dp else Dp.Unspecified
 
-                        IosGroupedSection(
-                            title = "服务器",
-                            footer = urlFooter,
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                        .verticalScroll(scrollState),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    ReadableContentContainer(maxWidth = readableMaxWidth) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = horizontalPad, vertical = verticalPad),
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
                         ) {
-                            IosFormInputRow(
-                                value = baseUrlString,
-                                onValueChange = {
-                                    baseUrlString = it
-                                    errorMessage = null
-                                    needsTwoFactor = false
-                                },
-                                placeholder = "例如 https://pan.example.com 或 192.168.1.10:5244",
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Uri,
-                                    capitalization = KeyboardCapitalization.None,
-                                    autoCorrectEnabled = false,
-                                    imeAction = ImeAction.Next,
-                                ),
-                                keyboardActions = moveFocusNext,
-                                trailing = if (previewNormalizedUrl != null && !baseUrlString.trim().contains("://")) {
-                                    {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Link,
-                                            contentDescription = null,
-                                            tint = colors.accent.copy(alpha = 0.78f),
-                                            modifier = Modifier.size(18.dp),
+                            if (isInitialSetup) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    GlassCircle(
+                                        size = 76.dp,
+                                        backdrop = meshBackdrop,
+                                        chromaticAberration = true,
+                                    ) {
+                                        val iconShape = RoundedCornerShape(16.dp)
+                                        Image(
+                                            painter = painterResource(id = R.drawable.brand_icon),
+                                            contentDescription = "OpenList",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(54.dp)
+                                                .shadow(
+                                                    elevation = 8.dp,
+                                                    shape = iconShape,
+                                                    ambientColor = colors.teal.copy(alpha = 0.28f),
+                                                    spotColor = colors.teal.copy(alpha = 0.28f),
+                                                )
+                                                .clip(iconShape)
+                                                .border(
+                                                    width = 0.75.dp,
+                                                    brush = Brush.linearGradient(
+                                                        listOf(
+                                                            Color.White.copy(alpha = 0.50f),
+                                                            Color.White.copy(alpha = 0.12f),
+                                                        ),
+                                                    ),
+                                                    shape = iconShape,
+                                                ),
                                         )
                                     }
-                                } else {
-                                    null
-                                },
-                            )
-                            IosHairlineDivider(startIndent = 16.dp)
-                            IosFormInputRow(
-                                value = name,
-                                onValueChange = { name = it },
-                                placeholder = "显示名称（可选，自动获取站点标题）",
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                                keyboardActions = moveFocusNext,
-                            )
-                            IosHairlineDivider(startIndent = 16.dp)
-                            IosFormInputRow(
-                                value = rootPath,
-                                onValueChange = { rootPath = it },
-                                placeholder = "起始目录（默认 /）",
-                                keyboardOptions = KeyboardOptions(
-                                    capitalization = KeyboardCapitalization.None,
-                                    autoCorrectEnabled = false,
-                                    imeAction = if (authMode == AuthMode.GUEST) ImeAction.Done else ImeAction.Next,
-                                ),
-                                keyboardActions = if (authMode == AuthMode.GUEST) submitKeyboardActions else moveFocusNext,
-                            )
-                        }
 
-                        val authModes = remember { listOf(AuthMode.GUEST, AuthMode.PASSWORD, AuthMode.TOKEN) }
-                        val authLabels = remember { listOf("游客", "账号密码", "Token") }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = "连接 OpenList",
+                                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                            color = colors.label,
+                                        )
+                                        GlassPill(
+                                            clear = true,
+                                            backdrop = meshBackdrop,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        ) {
+                                            Text(
+                                                text = "液态玻璃界面 · 视频封面预览 · 图片画廊",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+                                                color = colors.secondaryLabel,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
 
-                        IosGroupedSection(title = "认证") {
-                            Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                                IosSegmentedControl(
-                                    items = authLabels,
-                                    selectedIndex = authModes.indexOf(authMode).coerceAtLeast(0),
-                                    onSelect = { idx ->
-                                        authMode = authModes[idx]
+                            val urlFooter = when {
+                                baseUrlString.isNotBlank() && previewNormalizedUrl == null ->
+                                    "地址格式暂无法解析，请检查域名、端口或协议前缀。"
+                                baseUrlString.isNotBlank() && !baseUrlString.trim().contains("://") && previewNormalizedUrl != null ->
+                                    "将自动补全为：$previewNormalizedUrl"
+                                else ->
+                                    "支持 HTTP / HTTPS 与反向代理子路径（如 https://example.com/openlist）。"
+                            }
+
+                            IosGroupedSection(
+                                title = "服务器",
+                                footer = urlFooter,
+                                backdrop = meshBackdrop,
+                                useBackdrop = true,
+                            ) {
+                                IosFormInputRow(
+                                    value = baseUrlString,
+                                    onValueChange = {
+                                        baseUrlString = it
                                         errorMessage = null
                                         needsTwoFactor = false
                                     },
+                                    placeholder = "例如 https://pan.example.com 或 192.168.1.10:5244",
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Uri,
+                                        capitalization = KeyboardCapitalization.None,
+                                        autoCorrectEnabled = false,
+                                        imeAction = ImeAction.Next,
+                                    ),
+                                    keyboardActions = moveFocusNext,
+                                    trailing = if (previewNormalizedUrl != null && !baseUrlString.trim().contains("://")) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Link,
+                                                contentDescription = null,
+                                                tint = colors.accent.copy(alpha = 0.78f),
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                )
+                                IosHairlineDivider(startIndent = 16.dp)
+                                IosFormInputRow(
+                                    value = name,
+                                    onValueChange = { name = it },
+                                    placeholder = "显示名称（可选，自动获取站点标题）",
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                    keyboardActions = moveFocusNext,
+                                )
+                                IosHairlineDivider(startIndent = 16.dp)
+                                IosFormInputRow(
+                                    value = rootPath,
+                                    onValueChange = { rootPath = it },
+                                    placeholder = "起始目录（默认 /）",
+                                    keyboardOptions = KeyboardOptions(
+                                        capitalization = KeyboardCapitalization.None,
+                                        autoCorrectEnabled = false,
+                                        imeAction = if (authMode == AuthMode.GUEST) ImeAction.Done else ImeAction.Next,
+                                    ),
+                                    keyboardActions = if (authMode == AuthMode.GUEST) submitKeyboardActions else moveFocusNext,
                                 )
                             }
 
-                            IosHairlineDivider(startIndent = 16.dp)
+                            val authModes = remember { listOf(AuthMode.GUEST, AuthMode.PASSWORD, AuthMode.TOKEN) }
+                            val authLabels = remember { listOf("游客", "账号密码", "Token") }
 
-                            when (authMode) {
-                                AuthMode.GUEST -> {
-                                    Text(
-                                        text = "不携带 Authorization 头，仅当服务端未禁用访客账号时可用。",
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                                        color = colors.secondaryLabel,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                    )
-                                }
-
-                                AuthMode.PASSWORD -> {
-                                    IosFormInputRow(
-                                        value = username,
-                                        onValueChange = {
-                                            username = it
+                            IosGroupedSection(
+                                title = "认证",
+                                backdrop = meshBackdrop,
+                                useBackdrop = true,
+                            ) {
+                                Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                    IosSegmentedControl(
+                                        items = authLabels,
+                                        selectedIndex = authModes.indexOf(authMode).coerceAtLeast(0),
+                                        onSelect = { idx ->
+                                            authMode = authModes[idx]
                                             errorMessage = null
                                             needsTwoFactor = false
                                         },
-                                        placeholder = "用户名",
-                                        keyboardOptions = KeyboardOptions(
-                                            capitalization = KeyboardCapitalization.None,
-                                            autoCorrectEnabled = false,
-                                            imeAction = ImeAction.Next,
-                                        ),
-                                        keyboardActions = moveFocusNext,
+                                        backdrop = meshBackdrop,
                                     )
-                                    IosHairlineDivider(startIndent = 16.dp)
-                                    IosFormInputRow(
-                                        value = password,
-                                        onValueChange = {
-                                            password = it
-                                            errorMessage = null
-                                        },
-                                        placeholder = "密码",
-                                        isSecret = !passwordVisible,
-                                        keyboardOptions = KeyboardOptions(
-                                            keyboardType = KeyboardType.Password,
-                                            capitalization = KeyboardCapitalization.None,
-                                            autoCorrectEnabled = false,
-                                            imeAction = if (needsTwoFactor) ImeAction.Next else ImeAction.Done,
-                                        ),
-                                        keyboardActions = if (needsTwoFactor) moveFocusNext else submitKeyboardActions,
-                                        trailing = {
-                                            IconButton(
-                                                onClick = { passwordVisible = !passwordVisible },
-                                                modifier = Modifier.size(32.dp),
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (passwordVisible) {
-                                                        Icons.Rounded.VisibilityOff
-                                                    } else {
-                                                        Icons.Rounded.Visibility
-                                                    },
-                                                    contentDescription = "切换密码可见",
-                                                    tint = colors.secondaryLabel,
-                                                    modifier = Modifier.size(20.dp),
-                                                )
-                                            }
-                                        },
-                                    )
-                                    if (needsTwoFactor) {
+                                }
+
+                                IosHairlineDivider(startIndent = 16.dp)
+
+                                when (authMode) {
+                                    AuthMode.GUEST -> {
+                                        Text(
+                                            text = "不携带 Authorization 头，仅当服务端未禁用访客账号时可用。",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                                            color = colors.secondaryLabel,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                        )
+                                    }
+
+                                    AuthMode.PASSWORD -> {
+                                        IosFormInputRow(
+                                            value = username,
+                                            onValueChange = {
+                                                username = it
+                                                errorMessage = null
+                                                needsTwoFactor = false
+                                            },
+                                            placeholder = "用户名",
+                                            keyboardOptions = KeyboardOptions(
+                                                capitalization = KeyboardCapitalization.None,
+                                                autoCorrectEnabled = false,
+                                                imeAction = ImeAction.Next,
+                                            ),
+                                            keyboardActions = moveFocusNext,
+                                        )
                                         IosHairlineDivider(startIndent = 16.dp)
                                         IosFormInputRow(
-                                            value = otpCode,
+                                            value = password,
                                             onValueChange = {
-                                                otpCode = it
+                                                password = it
                                                 errorMessage = null
                                             },
-                                            placeholder = "二步验证码 (6 位 OTP)",
+                                            placeholder = "密码",
+                                            isSecret = !passwordVisible,
                                             keyboardOptions = KeyboardOptions(
-                                                keyboardType = KeyboardType.Number,
+                                                keyboardType = KeyboardType.Password,
+                                                capitalization = KeyboardCapitalization.None,
+                                                autoCorrectEnabled = false,
+                                                imeAction = if (needsTwoFactor) ImeAction.Next else ImeAction.Done,
+                                            ),
+                                            keyboardActions = if (needsTwoFactor) moveFocusNext else submitKeyboardActions,
+                                            trailing = {
+                                                IconButton(
+                                                    onClick = { passwordVisible = !passwordVisible },
+                                                    modifier = Modifier.size(32.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (passwordVisible) {
+                                                            Icons.Rounded.VisibilityOff
+                                                        } else {
+                                                            Icons.Rounded.Visibility
+                                                        },
+                                                        contentDescription = "切换密码可见",
+                                                        tint = colors.secondaryLabel,
+                                                        modifier = Modifier.size(20.dp),
+                                                    )
+                                                }
+                                            },
+                                        )
+                                        if (needsTwoFactor) {
+                                            IosHairlineDivider(startIndent = 16.dp)
+                                            IosFormInputRow(
+                                                value = otpCode,
+                                                onValueChange = {
+                                                    otpCode = it
+                                                    errorMessage = null
+                                                },
+                                                placeholder = "二步验证码 (6 位 OTP)",
+                                                keyboardOptions = KeyboardOptions(
+                                                    keyboardType = KeyboardType.Number,
+                                                    imeAction = ImeAction.Done,
+                                                ),
+                                                keyboardActions = submitKeyboardActions,
+                                            )
+                                        }
+                                    }
+
+                                    AuthMode.TOKEN -> {
+                                        IosFormInputRow(
+                                            value = token,
+                                            onValueChange = {
+                                                token = it
+                                                errorMessage = null
+                                            },
+                                            placeholder = "OpenList Token（直接填入令牌，无需前缀）",
+                                            isSecret = !tokenVisible,
+                                            keyboardOptions = KeyboardOptions(
+                                                keyboardType = KeyboardType.Password,
+                                                capitalization = KeyboardCapitalization.None,
+                                                autoCorrectEnabled = false,
                                                 imeAction = ImeAction.Done,
                                             ),
                                             keyboardActions = submitKeyboardActions,
+                                            trailing = {
+                                                IconButton(
+                                                    onClick = { tokenVisible = !tokenVisible },
+                                                    modifier = Modifier.size(32.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (tokenVisible) {
+                                                            Icons.Rounded.VisibilityOff
+                                                        } else {
+                                                            Icons.Rounded.Visibility
+                                                        },
+                                                        contentDescription = "切换令牌可见",
+                                                        tint = colors.secondaryLabel,
+                                                        modifier = Modifier.size(20.dp),
+                                                    )
+                                                }
+                                            },
+                                        )
+                                        IosHairlineDivider(startIndent = 16.dp)
+                                        Text(
+                                            text = "可在 OpenList 后台「设置 → 其他 → 令牌」获取，或使用任意有效 JWT。",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                                            color = colors.secondaryLabel,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                                         )
                                     }
                                 }
+                            }
 
-                                AuthMode.TOKEN -> {
-                                    IosFormInputRow(
-                                        value = token,
-                                        onValueChange = {
-                                            token = it
-                                            errorMessage = null
-                                        },
-                                        placeholder = "OpenList Token（直接填入令牌，无需前缀）",
-                                        isSecret = !tokenVisible,
-                                        keyboardOptions = KeyboardOptions(
-                                            keyboardType = KeyboardType.Password,
-                                            capitalization = KeyboardCapitalization.None,
-                                            autoCorrectEnabled = false,
-                                            imeAction = ImeAction.Done,
-                                        ),
-                                        keyboardActions = submitKeyboardActions,
-                                        trailing = {
-                                            IconButton(
-                                                onClick = { tokenVisible = !tokenVisible },
-                                                modifier = Modifier.size(32.dp),
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (tokenVisible) {
-                                                        Icons.Rounded.VisibilityOff
-                                                    } else {
-                                                        Icons.Rounded.Visibility
-                                                    },
-                                                    contentDescription = "切换令牌可见",
-                                                    tint = colors.secondaryLabel,
-                                                    modifier = Modifier.size(20.dp),
-                                                )
-                                            }
-                                        },
-                                    )
-                                    IosHairlineDivider(startIndent = 16.dp)
-                                    Text(
-                                        text = "可在 OpenList 后台「设置 → 其他 → 令牌」获取，或使用任意有效 JWT。",
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                                        color = colors.secondaryLabel,
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                    )
+                            errorMessage?.let { msg ->
+                                GlassCard(
+                                    cornerRadius = 16.dp,
+                                    tint = colors.danger,
+                                    backdrop = meshBackdrop,
+                                    useBackdrop = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Warning,
+                                            contentDescription = null,
+                                            tint = colors.danger,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = msg,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontSize = 13.sp,
+                                                lineHeight = 18.sp,
+                                            ),
+                                            color = colors.danger,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
                                 }
                             }
-                        }
 
-                        errorMessage?.let { msg ->
-                            GlassCard(
-                                cornerRadius = 16.dp,
-                                tint = colors.danger,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            statusMessage?.let { msg ->
+                                GlassCard(
+                                    cornerRadius = 16.dp,
+                                    tint = colors.success,
+                                    backdrop = meshBackdrop,
+                                    useBackdrop = true,
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = colors.success,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = msg,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                                            color = colors.success,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
+
+                            GlassButton(
+                                onClick = { testAndSave() },
+                                prominent = true,
+                                enabled = !isTesting && baseUrlString.trim().isNotEmpty(),
+                                isLoading = isTesting,
+                                backdrop = meshBackdrop,
+                                chromaticAberration = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp),
+                            ) {
+                                if (isTesting) {
+                                    Text(
+                                        text = "正在连接...",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = Color.White,
+                                    )
+                                } else {
                                     Icon(
-                                        imageVector = Icons.Rounded.Warning,
+                                        imageVector = Icons.Rounded.VerifiedUser,
                                         contentDescription = null,
-                                        tint = colors.danger,
+                                        tint = Color.White,
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Text(
-                                        text = msg,
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            fontSize = 13.sp,
-                                            lineHeight = 18.sp,
-                                        ),
-                                        color = colors.danger,
-                                        modifier = Modifier.weight(1f),
+                                        text = if (editingServer == null) "测试连接并保存" else "验证并更新",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = Color.White,
                                     )
                                 }
                             }
-                        }
 
-                        statusMessage?.let { msg ->
-                            GlassCard(
-                                cornerRadius = 16.dp,
-                                tint = colors.success,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = null,
-                                        tint = colors.success,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Text(
-                                        text = msg,
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
-                                        color = colors.success,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                }
-                            }
+                            Spacer(modifier = Modifier.height(24.dp))
                         }
-
-                        GlassButton(
-                            onClick = { testAndSave() },
-                            prominent = true,
-                            enabled = !isTesting && baseUrlString.trim().isNotEmpty(),
-                            isLoading = isTesting,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(52.dp),
-                        ) {
-                            if (isTesting) {
-                                Text(
-                                    text = "正在连接...",
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = Color.White,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.VerifiedUser,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = if (editingServer == null) "测试连接并保存" else "验证并更新",
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = Color.White,
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(24.dp))
                     }
                 }
             }
-        }
-    }
+        },
+    )
 }
 
 @Composable

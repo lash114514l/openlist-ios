@@ -54,6 +54,7 @@ import com.openlist.android.core.util.SubtitleParser
 import com.openlist.android.core.util.SubtitleTrack
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.liquidGlass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -222,7 +223,7 @@ private fun extractScaledFrame(retriever: MediaMetadataRetriever, timeUs: Long):
 }
 
 /**
- * Horizontal storyboard keyframe strip matching iOS `storyboardSection` Liquid Glass styling.
+ * Horizontal storyboard keyframe strip matching iOS 26 `storyboardSection` real GPU Liquid Glass styling.
  */
 @Composable
 fun StoryboardStrip(
@@ -237,6 +238,10 @@ fun StoryboardStrip(
     GlassCard(
         modifier = modifier.fillMaxWidth(),
         cornerRadius = 20.dp,
+        useBackdrop = true,
+        elevated = true,
+        blurRadius = 18.dp,
+        chromaticAberration = false,
     ) {
         Column(
             modifier = Modifier
@@ -300,8 +305,8 @@ private fun StoryboardFrameTile(
     val rimBrush = remember {
         Brush.linearGradient(
             colors = listOf(
-                Color.White.copy(alpha = 0.42f),
-                Color.White.copy(alpha = 0.14f),
+                Color.White.copy(alpha = 0.46f),
+                Color.White.copy(alpha = 0.16f),
                 Color.White.copy(alpha = 0.06f),
             ),
         )
@@ -314,13 +319,13 @@ private fun StoryboardFrameTile(
             .shadow(
                 elevation = 8.dp,
                 shape = tileShape,
-                ambientColor = Color.Black.copy(alpha = 0.38f),
-                spotColor = Color.Black.copy(alpha = 0.38f),
+                ambientColor = Color.Black.copy(alpha = 0.40f),
+                spotColor = Color.Black.copy(alpha = 0.40f),
             )
             .clip(tileShape)
             .background(Color.Black)
             .border(
-                width = 0.75.dp,
+                width = 0.8.dp,
                 brush = rimBrush,
                 shape = tileShape,
             )
@@ -343,17 +348,23 @@ private fun StoryboardFrameTile(
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(5.dp)
-                .clip(CircleShape)
-                .background(Color(0xB8101217))
-                .border(0.5.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                .liquidGlass(
+                    shape = CircleShape,
+                    tint = Color.Black,
+                    clear = true,
+                    elevated = false,
+                    elevation = 0.dp,
+                    borderWidth = 0.6.dp,
+                    disableAutoBackdrop = true,
+                )
                 .padding(horizontal = 7.dp, vertical = 2.dp),
         )
     }
 }
 
 /**
- * Renders the active external SRT/VTT cue inside a high-contrast translucent dark Liquid Glass pill
- * matching iOS `AetherSubtitleOverlay` styling.
+ * Renders the active external SRT/VTT cue inside a high-contrast translucent Liquid Glass pill
+ * matching iOS 26 `AetherSubtitleOverlay` styling.
  */
 @Composable
 fun SubtitleOverlay(
@@ -391,15 +402,7 @@ fun SubtitleOverlay(
     val clampedScale = fontScale.coerceIn(0.6, 2.0)
     val fontSizeSp = (16.0 * clampedScale).sp
     val lineHeightSp = (22.0 * clampedScale).sp
-    val pillShape = RoundedCornerShape(10.dp)
-    val rimBrush = remember {
-        Brush.linearGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.26f),
-                Color.White.copy(alpha = 0.06f),
-            ),
-        )
-    }
+    val pillShape = RoundedCornerShape(12.dp)
 
     Box(
         modifier = modifier
@@ -423,9 +426,16 @@ fun SubtitleOverlay(
             color = Color.White,
             textAlign = TextAlign.Center,
             modifier = Modifier
-                .clip(pillShape)
-                .background(Color(0xB80C0D12))
-                .border(0.5.dp, rimBrush, pillShape)
+                .liquidGlass(
+                    shape = pillShape,
+                    tint = Color.Black,
+                    clear = true,
+                    elevated = false,
+                    elevation = 4.dp,
+                    borderWidth = 0.65.dp,
+                    blurRadius = 12.dp,
+                    chromaticAberration = false,
+                )
                 .padding(horizontal = 14.dp, vertical = 6.dp),
         )
     }

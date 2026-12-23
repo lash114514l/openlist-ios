@@ -62,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -95,6 +96,7 @@ import kotlin.math.roundToInt
 @Composable
 fun OfflineSection(
     container: AppContainer,
+    topContentPadding: Dp = 4.dp,
     bottomContentPadding: Dp = 96.dp,
     onShowMessage: (String) -> Unit,
     onOpenLocalRecord: (OfflineFileRecord, File) -> Unit,
@@ -133,7 +135,7 @@ fun OfflineSection(
             icon = Icons.Rounded.DownloadForOffline,
             title = "暂无离线缓存",
             description = "长按视频、图片或文档选择「下载离线缓存」，弱网或无网络时也能直接流畅观看。",
-            modifier = Modifier.padding(bottom = effectiveBottomPadding),
+            modifier = Modifier.padding(top = topContentPadding, bottom = effectiveBottomPadding),
         )
         return
     }
@@ -205,7 +207,7 @@ fun OfflineSection(
                 contentPadding = PaddingValues(
                     start = layoutInfo.contentHorizontalPadding,
                     end = layoutInfo.contentHorizontalPadding,
-                    top = 4.dp,
+                    top = topContentPadding,
                     bottom = effectiveBottomPadding,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -271,7 +273,7 @@ fun OfflineSection(
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
-                    top = 4.dp,
+                    top = topContentPadding,
                     bottom = effectiveBottomPadding,
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -355,7 +357,7 @@ fun OfflineSection(
     deleteCandidate?.let { rec ->
         AlertDialog(
             onDismissRequest = { deleteCandidate = null },
-            containerColor = colors.elevatedSurface,
+            containerColor = colors.glassFallbackElevated,
             title = { Text("删除离线文件", fontWeight = FontWeight.SemiBold, color = colors.label) },
             text = {
                 Text(
@@ -796,7 +798,7 @@ private fun CompletedOfflineRowContent(
             DropdownMenu(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false },
-                containerColor = colors.elevatedSurface,
+                containerColor = colors.glassCapsuleSurface,
             ) {
                 if (record.isVideo || record.isImage) {
                     DropdownMenuItem(
@@ -838,6 +840,7 @@ private fun DownloadTypeIcon(
     isImage: Boolean,
     tint: Color,
 ) {
+    val colors = LocalOpenListColors.current
     val ext = remember(name) { PathUtils.fileExtension(name) }
     val icon: ImageVector = when {
         isVideo || ext in PathUtils.videoExtensions -> Icons.Rounded.Movie
@@ -850,8 +853,24 @@ private fun DownloadTypeIcon(
         modifier = Modifier
             .size(34.dp)
             .clip(shape)
-            .background(tint.copy(alpha = 0.16f))
-            .border(0.6.dp, tint.copy(alpha = 0.35f), shape),
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        tint.copy(alpha = if (colors.isDark) 0.24f else 0.18f),
+                        tint.copy(alpha = if (colors.isDark) 0.12f else 0.08f),
+                    ),
+                ),
+            )
+            .border(
+                width = 0.65.dp,
+                brush = Brush.linearGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (colors.isDark) 0.28f else 0.62f),
+                        tint.copy(alpha = 0.36f),
+                    ),
+                ),
+                shape = shape,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -870,12 +889,29 @@ private fun TactileCircleAction(
     tint: Color,
     onClick: () -> Unit,
 ) {
+    val colors = LocalOpenListColors.current
     Box(
         modifier = Modifier
             .size(32.dp)
             .clip(CircleShape)
-            .background(tint.copy(alpha = 0.15f))
-            .border(0.6.dp, tint.copy(alpha = 0.32f), CircleShape)
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        tint.copy(alpha = if (colors.isDark) 0.24f else 0.18f),
+                        tint.copy(alpha = if (colors.isDark) 0.12f else 0.08f),
+                    ),
+                ),
+            )
+            .border(
+                width = 0.65.dp,
+                brush = Brush.linearGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (colors.isDark) 0.28f else 0.62f),
+                        tint.copy(alpha = 0.34f),
+                    ),
+                ),
+                shape = CircleShape,
+            )
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

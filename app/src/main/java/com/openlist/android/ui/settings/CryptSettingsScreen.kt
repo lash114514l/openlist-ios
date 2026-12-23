@@ -2,7 +2,6 @@ package com.openlist.android.ui.settings
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,13 +16,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -42,7 +41,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -62,9 +60,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -89,10 +88,10 @@ import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSegmentedControl
 import com.openlist.android.ui.theme.IosSettingsRow
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
-import com.openlist.android.ui.theme.rememberGlassSheenBrush
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -119,6 +118,7 @@ fun CryptSettingsScreen(
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
     val servers by container.appState.servers.collectAsState()
@@ -132,6 +132,7 @@ fun CryptSettingsScreen(
     var alertMessage by remember { mutableStateOf<String?>(null) }
     var editorState by remember { mutableStateOf<CryptEditorState?>(null) }
     var pendingDeleteProfile by remember { mutableStateOf<CryptProfile?>(null) }
+    var topBarHeightPx by remember { mutableIntStateOf(0) }
 
     // UCDP Telemetry state
     var ephemeralBytes by remember { mutableLongStateOf(0L) }
@@ -371,19 +372,322 @@ fun CryptSettingsScreen(
     val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
     val readableMaxWidth = if (layoutInfo.isTabletOrWide) 740.dp else Dp.Unspecified
     val bottomClearance = if (!showBackButton && currentAudioTrack != null) 96.dp else 32.dp
-    val barSheen = rememberGlassSheenBrush(colors)
+    val topBarHeightDp = with(density) {
+        if (topBarHeightPx > 0) topBarHeightPx.toDp() else 92.dp
+    }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        if (showBackButton) {
-            AmbientGlassBackground()
-        }
+    LiquidGlassBackdropHost(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            Box(modifier = Modifier.fillMaxSize()) {
+                AmbientGlassBackground()
 
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Liquid Glass Top bar
-            if (showBackButton) {
-                GlassTopBar(
-                    title = "加密直连解密 & UCDP",
-                    leading = {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = horizontalPad,
+                        end = horizontalPad,
+                        top = topBarHeightDp + 14.dp,
+                        bottom = bottomClearance,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    // Hero Liquid Glass explanation card
+                    item(key = "crypt_intro") {
+                        ReadableContentContainer(maxWidth = readableMaxWidth) {
+                            GlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                cornerRadius = 18.dp,
+                                tint = colors.brandAccent,
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.EnhancedEncryption,
+                                            contentDescription = null,
+                                            tint = colors.brandAccent,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                        Text(
+                                            text = "工作原理（本地零中转解密）",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = colors.label,
+                                        )
+                                    }
+                                    Text(
+                                        text = "开启后，视频播放、看图、封面抽帧与离线下载将通过管理员 /api/fs/link 获取底层网盘直链，在手机本地以 Rclone Crypt（XSalsa20-Poly1305 / AES-256-EME）实时解密，几乎不消耗服务器中转流量。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.secondaryLabel,
+                                    )
+                                    Text(
+                                        text = "• 密钥仅保存在本机 Android Keystore，绝不修改服务端任何加密盘配置。\n• 当直连底层网盘不可达时将自动回退服务端流式解密。",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.tertiaryLabel,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Import & Manual Config
+                    item(key = "crypt_actions") {
+                        ReadableContentContainer(maxWidth = readableMaxWidth) {
+                            IosGroupedSection(title = "配置管理") {
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.CloudDownload,
+                                    iconTint = colors.accent,
+                                    title = "从服务端自动导入 Crypt 挂载",
+                                    subtitle = activeServer?.let { "只读读取 ${it.displayName} 的加密盘参数" } ?: "请先添加并连接服务器",
+                                    trailing = if (isImporting) {
+                                        {
+                                            CircularProgressIndicator(
+                                                strokeWidth = 2.dp,
+                                                color = colors.accent,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    showChevron = !isImporting && activeServer != null,
+                                    onClick = if (!isImporting && activeServer != null) {
+                                        { scope.launch { importFromActiveServer() } }
+                                    } else {
+                                        null
+                                    },
+                                )
+                                IosHairlineDivider()
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.Add,
+                                    iconTint = colors.success,
+                                    title = "手动添加加密直连配置",
+                                    showChevron = activeServer != null,
+                                    onClick = activeServer?.let { srv ->
+                                        { editorState = CryptEditorState(server = srv, editing = null) }
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // UCDP Unified Ciphertext Data Plane Telemetry & Controls
+                    item(key = "ucdp_telemetry") {
+                        ReadableContentContainer(maxWidth = readableMaxWidth) {
+                            IosGroupedSection(
+                                title = "UCDP 统一密文数据面遥测与控制",
+                                footer = "浏览和播放加密盘时，已验证的 64 KiB 密文块会持久化在本地稀疏块存储；触发离线下载时可直接零流量复用。文件名索引经本机 AES-256-GCM 加密为 .vidx 文件落盘，锁屏时自动清空内存明文。",
+                            ) {
+                                SettingsSwitchRow(
+                                    icon = Icons.Rounded.Search,
+                                    iconTint = colors.teal,
+                                    title = "启用本地加密文件名索引",
+                                    subtitle = "支持加密盘离线毫秒搜索",
+                                    checked = settings.enableEncryptedVaultIndex,
+                                    onCheckedChange = { enabled ->
+                                        container.appState.updateSettings { it.copy(enableEncryptedVaultIndex = enabled) }
+                                    },
+                                )
+                                IosHairlineDivider()
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = "密文块缓存上限",
+                                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
+                                            color = colors.label,
+                                        )
+                                        Text(
+                                            text = capLabels[selectedCapIdx],
+                                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                            color = colors.accent,
+                                        )
+                                    }
+                                    IosSegmentedControl(
+                                        items = capLabels,
+                                        selectedIndex = selectedCapIdx,
+                                        onSelect = { idx ->
+                                            val newCap = capOptionsMb[idx]
+                                            container.appState.updateSettings { it.copy(ciphertextCacheCapMb = newCap) }
+                                            scope.launch {
+                                                withContext(Dispatchers.IO) {
+                                                    container.blockStore.pruneIfNeeded(newCap.toLong() * 1024L * 1024L)
+                                                }
+                                                refreshTelemetry()
+                                            }
+                                        },
+                                    )
+                                }
+                                IosHairlineDivider(startIndent = 16.dp)
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.Memory,
+                                    iconTint = colors.accent,
+                                    title = "临时密文块缓存",
+                                    subtitle = "$ephemeralFiles 个缓存对象",
+                                    value = Formatters.formatBytes(ephemeralBytes),
+                                    showChevron = false,
+                                )
+                                IosHairlineDivider()
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.Storage,
+                                    iconTint = colors.purple,
+                                    title = "已固定离线密文块",
+                                    subtitle = "$pinnedFiles 个固定对象",
+                                    value = Formatters.formatBytes(pinnedBytes),
+                                    showChevron = false,
+                                )
+                                IosHairlineDivider()
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.EnhancedEncryption,
+                                    iconTint = colors.success,
+                                    title = "已索引加密条目",
+                                    subtitle = ".vidx 密文索引占用 ${Formatters.formatBytes(indexDiskBytes)}",
+                                    value = "$indexEntryCount 项",
+                                    showChevron = false,
+                                )
+                                IosHairlineDivider()
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.Refresh,
+                                    iconTint = colors.teal,
+                                    title = "清空直链缓存",
+                                    subtitle = "强制下次打开时重新向服务端申请底层直链",
+                                    showChevron = false,
+                                    onClick = {
+                                        container.cryptProxyServer.clearDirectLinkCache()
+                                        Toast.makeText(context, "已清空直链缓存", Toast.LENGTH_SHORT).show()
+                                    },
+                                )
+                                IosHairlineDivider()
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.CleaningServices,
+                                    iconTint = colors.warning,
+                                    title = "清空临时密文缓存",
+                                    value = Formatters.formatBytes(ephemeralBytes),
+                                    showChevron = false,
+                                    onClick = if (ephemeralBytes > 0L) {
+                                        {
+                                            scope.launch {
+                                                withContext(Dispatchers.IO) { container.blockStore.clearEphemeral() }
+                                                refreshTelemetry()
+                                                Toast.makeText(context, "已清空临时密文缓存", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                )
+                                IosHairlineDivider()
+                                IosSettingsRow(
+                                    icon = Icons.Rounded.Delete,
+                                    iconTint = colors.danger,
+                                    title = "清空本地加密索引",
+                                    value = "$indexEntryCount 项",
+                                    showChevron = false,
+                                    onClick = if (indexEntryCount > 0 || indexDiskBytes > 0L) {
+                                        {
+                                            scope.launch {
+                                                withContext(Dispatchers.IO) { container.vaultIndex.clearAll() }
+                                                refreshTelemetry()
+                                                Toast.makeText(context, "已清空本地加密索引", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // Configured Profiles Header
+                    item(key = "profiles_header") {
+                        ReadableContentContainer(maxWidth = readableMaxWidth) {
+                            Text(
+                                text = "已配置的加密挂载点（${cryptProfiles.size}）",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = colors.secondaryLabel,
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                        }
+                    }
+
+                    if (cryptProfiles.isEmpty()) {
+                        item(key = "profiles_empty") {
+                            ReadableContentContainer(maxWidth = readableMaxWidth) {
+                                GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+                                    Text(
+                                        text = "尚未配置任何本地解密挂载点。可点击上方「从服务端自动导入」或「手动添加」。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.secondaryLabel,
+                                        modifier = Modifier.padding(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        items(cryptProfiles, key = { it.id }) { profile ->
+                            val serverName = servers.firstOrNull { it.id == profile.serverId }?.displayName ?: "未知服务器"
+                            val hasPassword = container.appState.cryptPassword(profile.id).isNotEmpty()
+                            val hasSalt = container.appState.cryptSalt(profile.id).isNotEmpty()
+                            val isTesting = testingProfileId == profile.id
+
+                            ReadableContentContainer(maxWidth = readableMaxWidth) {
+                                CryptProfileCard(
+                                    profile = profile,
+                                    serverName = serverName,
+                                    hasPassword = hasPassword,
+                                    hasSalt = hasSalt,
+                                    isTesting = isTesting,
+                                    anyTesting = testingProfileId != null,
+                                    onToggle = { enabled ->
+                                        scope.launch { container.appState.toggleCryptProfile(profile.id, enabled) }
+                                    },
+                                    onTest = {
+                                        scope.launch { testProfile(profile) }
+                                    },
+                                    onEdit = {
+                                        val targetServer = servers.firstOrNull { it.id == profile.serverId } ?: activeServer
+                                        if (targetServer != null) {
+                                            editorState = CryptEditorState(server = targetServer, editing = profile)
+                                        }
+                                    },
+                                    onDelete = { pendingDeleteProfile = profile },
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                    }
+                }
+            }
+        },
+        overlay = {
+            GlassTopBar(
+                title = if (showBackButton) "加密直连解密 & UCDP" else "Rclone Crypt 加密直链",
+                centerTitle = showBackButton,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .onSizeChanged { size -> topBarHeightPx = size.height },
+                leading = if (showBackButton) {
+                    {
                         GlassCircle(
                             size = 36.dp,
                             clear = true,
@@ -396,361 +700,27 @@ fun CryptSettingsScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                         }
-                    },
-                    trailing = {
-                        IconButton(onClick = { scope.launch { refreshTelemetry() } }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "刷新遥测",
-                                tint = colors.accent,
-                            )
-                        }
-                    },
-                )
-            } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(colors.glassBarSurface)
-                        .background(barSheen)
-                        .statusBarsPadding()
-                        .padding(horizontal = 24.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Rclone Crypt 加密直链",
-                        style = MaterialTheme.typography.headlineMedium.copy(
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = colors.label,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    IconButton(onClick = { scope.launch { refreshTelemetry() } }) {
+                    }
+                } else {
+                    null
+                },
+                trailing = {
+                    GlassCircle(
+                        size = 34.dp,
+                        clear = true,
+                        onClick = { scope.launch { refreshTelemetry() } },
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "刷新遥测",
                             tint = colors.accent,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(0.6.dp)
-                        .background(
-                            Brush.horizontalGradient(
-                                colors = listOf(
-                                    colors.separator.copy(alpha = 0.25f),
-                                    colors.glassBorder.copy(alpha = if (colors.isDark) 0.28f else 0.65f),
-                                    colors.separator.copy(alpha = 0.25f),
-                                ),
-                            ),
-                        ),
-                )
-            }
-
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(
-                    start = horizontalPad,
-                    end = horizontalPad,
-                    top = 16.dp,
-                    bottom = bottomClearance,
-                ),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
-            ) {
-                // Hero Liquid Glass explanation card
-                item(key = "crypt_intro") {
-                    ReadableContentContainer(maxWidth = readableMaxWidth) {
-                        GlassCard(
-                            modifier = Modifier.fillMaxWidth(),
-                            cornerRadius = 18.dp,
-                            tint = colors.brandAccent,
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.EnhancedEncryption,
-                                        contentDescription = null,
-                                        tint = colors.brandAccent,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                    Text(
-                                        text = "工作原理（本地零中转解密）",
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.label,
-                                    )
-                                }
-                                Text(
-                                    text = "开启后，视频播放、看图、封面抽帧与离线下载将通过管理员 /api/fs/link 获取底层网盘直链，在手机本地以 Rclone Crypt（XSalsa20-Poly1305 / AES-256-EME）实时解密，几乎不消耗服务器中转流量。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.secondaryLabel,
-                                )
-                                Text(
-                                    text = "• 密钥仅保存在本机 Android Keystore，绝不修改服务端任何加密盘配置。\n• 当直连底层网盘不可达时将自动回退服务端流式解密。",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.tertiaryLabel,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Import & Manual Config
-                item(key = "crypt_actions") {
-                    ReadableContentContainer(maxWidth = readableMaxWidth) {
-                        IosGroupedSection(title = "配置管理") {
-                            IosSettingsRow(
-                                icon = Icons.Rounded.CloudDownload,
-                                iconTint = colors.accent,
-                                title = "从服务端自动导入 Crypt 挂载",
-                                subtitle = activeServer?.let { "只读读取 ${it.displayName} 的加密盘参数" } ?: "请先添加并连接服务器",
-                                trailing = if (isImporting) {
-                                    {
-                                        CircularProgressIndicator(
-                                            strokeWidth = 2.dp,
-                                            color = colors.accent,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
-                                } else {
-                                    null
-                                },
-                                showChevron = !isImporting && activeServer != null,
-                                onClick = if (!isImporting && activeServer != null) {
-                                    { scope.launch { importFromActiveServer() } }
-                                } else {
-                                    null
-                                },
-                            )
-                            IosHairlineDivider()
-                            IosSettingsRow(
-                                icon = Icons.Rounded.Add,
-                                iconTint = colors.success,
-                                title = "手动添加加密直连配置",
-                                showChevron = activeServer != null,
-                                onClick = activeServer?.let { srv ->
-                                    { editorState = CryptEditorState(server = srv, editing = null) }
-                                },
-                            )
-                        }
-                    }
-                }
-
-                // UCDP Unified Ciphertext Data Plane Telemetry & Controls
-                item(key = "ucdp_telemetry") {
-                    ReadableContentContainer(maxWidth = readableMaxWidth) {
-                        IosGroupedSection(
-                            title = "UCDP 统一密文数据面遥测与控制",
-                            footer = "浏览和播放加密盘时，已验证的 64 KiB 密文块会持久化在本地稀疏块存储；触发离线下载时可直接零流量复用。文件名索引经本机 AES-256-GCM 加密为 .vidx 文件落盘，锁屏时自动清空内存明文。",
-                        ) {
-                            SettingsSwitchRow(
-                                icon = Icons.Rounded.Search,
-                                iconTint = colors.teal,
-                                title = "启用本地加密文件名索引",
-                                subtitle = "支持加密盘离线毫秒搜索",
-                                checked = settings.enableEncryptedVaultIndex,
-                                onCheckedChange = { enabled ->
-                                    container.appState.updateSettings { it.copy(enableEncryptedVaultIndex = enabled) }
-                                },
-                            )
-                            IosHairlineDivider()
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = "密文块缓存上限",
-                                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
-                                        color = colors.label,
-                                    )
-                                    Text(
-                                        text = capLabels[selectedCapIdx],
-                                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                                        color = colors.accent,
-                                    )
-                                }
-                                IosSegmentedControl(
-                                    items = capLabels,
-                                    selectedIndex = selectedCapIdx,
-                                    onSelect = { idx ->
-                                        val newCap = capOptionsMb[idx]
-                                        container.appState.updateSettings { it.copy(ciphertextCacheCapMb = newCap) }
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                container.blockStore.pruneIfNeeded(newCap.toLong() * 1024L * 1024L)
-                                            }
-                                            refreshTelemetry()
-                                        }
-                                    },
-                                )
-                            }
-                            IosHairlineDivider(startIndent = 16.dp)
-                            IosSettingsRow(
-                                icon = Icons.Rounded.Memory,
-                                iconTint = colors.accent,
-                                title = "临时密文块缓存",
-                                subtitle = "$ephemeralFiles 个缓存对象",
-                                value = Formatters.formatBytes(ephemeralBytes),
-                                showChevron = false,
-                            )
-                            IosHairlineDivider()
-                            IosSettingsRow(
-                                icon = Icons.Rounded.Storage,
-                                iconTint = colors.purple,
-                                title = "已固定离线密文块",
-                                subtitle = "$pinnedFiles 个固定对象",
-                                value = Formatters.formatBytes(pinnedBytes),
-                                showChevron = false,
-                            )
-                            IosHairlineDivider()
-                            IosSettingsRow(
-                                icon = Icons.Rounded.EnhancedEncryption,
-                                iconTint = colors.success,
-                                title = "已索引加密条目",
-                                subtitle = ".vidx 密文索引占用 ${Formatters.formatBytes(indexDiskBytes)}",
-                                value = "$indexEntryCount 项",
-                                showChevron = false,
-                            )
-                            IosHairlineDivider()
-                            IosSettingsRow(
-                                icon = Icons.Rounded.Refresh,
-                                iconTint = colors.teal,
-                                title = "清空直链缓存",
-                                subtitle = "强制下次打开时重新向服务端申请底层直链",
-                                showChevron = false,
-                                onClick = {
-                                    container.cryptProxyServer.clearDirectLinkCache()
-                                    Toast.makeText(context, "已清空直链缓存", Toast.LENGTH_SHORT).show()
-                                },
-                            )
-                            IosHairlineDivider()
-                            IosSettingsRow(
-                                icon = Icons.Rounded.CleaningServices,
-                                iconTint = colors.warning,
-                                title = "清空临时密文缓存",
-                                value = Formatters.formatBytes(ephemeralBytes),
-                                showChevron = false,
-                                onClick = if (ephemeralBytes > 0L) {
-                                    {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) { container.blockStore.clearEphemeral() }
-                                            refreshTelemetry()
-                                            Toast.makeText(context, "已清空临时密文缓存", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                } else {
-                                    null
-                                },
-                            )
-                            IosHairlineDivider()
-                            IosSettingsRow(
-                                icon = Icons.Rounded.Delete,
-                                iconTint = colors.danger,
-                                title = "清空本地加密索引",
-                                value = "$indexEntryCount 项",
-                                showChevron = false,
-                                onClick = if (indexEntryCount > 0 || indexDiskBytes > 0L) {
-                                    {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) { container.vaultIndex.clearAll() }
-                                            refreshTelemetry()
-                                            Toast.makeText(context, "已清空本地加密索引", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                } else {
-                                    null
-                                },
-                            )
-                        }
-                    }
-                }
-
-                // Configured Profiles Header
-                item(key = "profiles_header") {
-                    ReadableContentContainer(maxWidth = readableMaxWidth) {
-                        Text(
-                            text = "已配置的加密挂载点（${cryptProfiles.size}）",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            color = colors.secondaryLabel,
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
-                    }
-                }
-
-                if (cryptProfiles.isEmpty()) {
-                    item(key = "profiles_empty") {
-                        ReadableContentContainer(maxWidth = readableMaxWidth) {
-                            GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
-                                Text(
-                                    text = "尚未配置任何本地解密挂载点。可点击上方「从服务端自动导入」或「手动添加」。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.secondaryLabel,
-                                    modifier = Modifier.padding(16.dp),
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    items(cryptProfiles, key = { it.id }) { profile ->
-                        val serverName = servers.firstOrNull { it.id == profile.serverId }?.displayName ?: "未知服务器"
-                        val hasPassword = container.appState.cryptPassword(profile.id).isNotEmpty()
-                        val hasSalt = container.appState.cryptSalt(profile.id).isNotEmpty()
-                        val isTesting = testingProfileId == profile.id
-
-                        ReadableContentContainer(maxWidth = readableMaxWidth) {
-                            CryptProfileCard(
-                                profile = profile,
-                                serverName = serverName,
-                                hasPassword = hasPassword,
-                                hasSalt = hasSalt,
-                                isTesting = isTesting,
-                                anyTesting = testingProfileId != null,
-                                onToggle = { enabled ->
-                                    scope.launch { container.appState.toggleCryptProfile(profile.id, enabled) }
-                                },
-                                onTest = {
-                                    scope.launch { testProfile(profile) }
-                                },
-                                onEdit = {
-                                    val targetServer = servers.firstOrNull { it.id == profile.serverId } ?: activeServer
-                                    if (targetServer != null) {
-                                        editorState = CryptEditorState(server = targetServer, editing = profile)
-                                    }
-                                },
-                                onDelete = { pendingDeleteProfile = profile },
-                            )
-                        }
-                    }
-                }
-
-                item {
-                    Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
-                }
-            }
-        }
-    }
+                },
+            )
+        },
+    )
 
     // Add / Edit Profile Modal Dialog
     editorState?.let { state ->
@@ -775,6 +745,10 @@ fun CryptSettingsScreen(
     pendingDeleteProfile?.let { profile ->
         AlertDialog(
             onDismissRequest = { pendingDeleteProfile = null },
+            containerColor = colors.glassCapsuleSurface,
+            titleContentColor = colors.label,
+            textContentColor = colors.secondaryLabel,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("删除加密直连配置") },
             text = { Text("确定要删除挂载点「${profile.normalizedMountPath()}」及其本机保存的密钥吗？此操作不会影响服务端数据。") },
             confirmButton = {
@@ -802,6 +776,10 @@ fun CryptSettingsScreen(
     alertMessage?.let { msg ->
         AlertDialog(
             onDismissRequest = { alertMessage = null },
+            containerColor = colors.glassCapsuleSurface,
+            titleContentColor = colors.label,
+            textContentColor = colors.secondaryLabel,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("提示") },
             text = { Text(msg) },
             confirmButton = {
@@ -998,6 +976,10 @@ private fun CryptProfileEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = colors.glassCapsuleSurface,
+        titleContentColor = colors.label,
+        textContentColor = colors.secondaryLabel,
+        shape = RoundedCornerShape(24.dp),
         title = { Text(if (editing == null) "手动添加加密直连" else "编辑加密直连") },
         text = {
             Column(

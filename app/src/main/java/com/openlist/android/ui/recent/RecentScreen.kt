@@ -45,7 +45,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -64,7 +63,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -95,8 +96,10 @@ import com.openlist.android.ui.theme.GlassPill
 import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSegmentedControl
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -284,19 +287,105 @@ fun RecentScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        AmbientGlassBackground()
+    val density = LocalDensity.current
+    var headerHeightDp by remember { mutableStateOf(124.dp) }
 
-        Scaffold(
-            containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = {
-                SnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier.padding(bottom = effectiveBottomPadding),
+    LiquidGlassBackdropHost(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            AmbientGlassBackground()
+
+            val topContentPad = headerHeightDp + 6.dp
+            when (selectedSegment) {
+                0 -> HistorySegmentList(
+                    container = container,
+                    history = history,
+                    serverById = serverById,
+                    topContentPadding = topContentPad,
+                    bottomContentPadding = effectiveBottomPadding,
+                    onOpen = { item, matchedServer, localOfflineFile ->
+                        val targetServer = matchedServer ?: activeServer
+                        openFileItem(
+                            targetServer = targetServer,
+                            path = item.path,
+                            obj = item.toObject(),
+                            explicitLocalFile = localOfflineFile,
+                        )
+                    },
+                    onDelete = { item ->
+                        scope.launch { container.appState.removeHistoryItem(item.id) }
+                    },
                 )
-            },
-            topBar = {
+                1 -> FavoritesSegmentList(
+                    container = container,
+                    favorites = favorites,
+                    serverById = serverById,
+                    topContentPadding = topContentPad,
+                    bottomContentPadding = effectiveBottomPadding,
+                    onOpen = { fav, matchedServer, localOfflineFile ->
+                        if (fav.isFolder) {
+                            if (matchedServer != null) {
+                                onNavigateToFolder(matchedServer, fav.path)
+                            }
+                        } else {
+                            val targetServer = matchedServer ?: activeServer
+                            openFileItem(
+                                targetServer = targetServer,
+                                path = fav.path,
+                                obj = fav.toObject(),
+                                explicitLocalFile = localOfflineFile,
+                            )
+                        }
+                    },
+                    onDelete = { fav ->
+                        scope.launch { container.appState.removeFavorite(fav.id) }
+                    },
+                )
+                else -> OfflineSection(
+                    container = container,
+                    topContentPadding = topContentPad,
+                    bottomContentPadding = bottomContentPadding,
+                    onShowMessage = { msg ->
+                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                    },
+                    onOpenLocalRecord = { rec: OfflineFileRecord, localFile: File ->
+                        val targetServer = serverById[rec.serverId] ?: activeServer
+                        val leaf = PathUtils.lastPathComponent(rec.path)
+                        val raw = if (leaf.isNotEmpty() && leaf != rec.name) leaf else null
+                        val ext = PathUtils.fileExtension(rec.name)
+                        val kind = when {
+                            rec.isVideo -> OpenListFileKind.VIDEO.raw
+                            rec.isImage -> OpenListFileKind.IMAGE.raw
+                            ext in PathUtils.audioExtensions -> OpenListFileKind.AUDIO.raw
+                            else -> OpenListFileKind.UNKNOWN.raw
+                        }
+                        val obj = OpenListObject(
+                            name = rec.name,
+                            size = rec.sizeBytes,
+                            isDir = false,
+                            modified = Formatters.formatIsoTimestamp(rec.downloadedAtMs),
+                            type = kind,
+                            rawName = raw,
+                        )
+                        openFileItem(
+                            targetServer = targetServer,
+                            path = rec.path,
+                            obj = obj,
+                            explicitLocalFile = localFile,
+                        )
+                    },
+                )
+            }
+        },
+        overlay = {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { size ->
+                        headerHeightDp = with(density) { size.height.toDp() }
+                    },
+            ) {
                 GlassTopBar(
                     title = "最近与收藏",
                     centerTitle = false,
@@ -304,6 +393,7 @@ fun RecentScreen(
                         if (canClearCurrent) {
                             GlassPill(
                                 tint = colors.danger,
+                                chromaticAberration = true,
                                 onClick = { showClearConfirm = true },
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
@@ -316,17 +406,11 @@ fun RecentScreen(
                         }
                     },
                 )
-            },
-        ) { innerPadding ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = innerPadding.calculateTopPadding()),
-            ) {
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 10.dp),
+                        .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     val offlineBadgeCount = activeDownloads.size + pausedDownloads.size
@@ -344,87 +428,16 @@ fun RecentScreen(
                         },
                     )
                 }
-
-                when (selectedSegment) {
-                    0 -> HistorySegmentList(
-                        container = container,
-                        history = history,
-                        serverById = serverById,
-                        bottomContentPadding = effectiveBottomPadding,
-                        onOpen = { item, matchedServer, localOfflineFile ->
-                            val targetServer = matchedServer ?: activeServer
-                            openFileItem(
-                                targetServer = targetServer,
-                                path = item.path,
-                                obj = item.toObject(),
-                                explicitLocalFile = localOfflineFile,
-                            )
-                        },
-                        onDelete = { item ->
-                            scope.launch { container.appState.removeHistoryItem(item.id) }
-                        },
-                    )
-                    1 -> FavoritesSegmentList(
-                        container = container,
-                        favorites = favorites,
-                        serverById = serverById,
-                        bottomContentPadding = effectiveBottomPadding,
-                        onOpen = { fav, matchedServer, localOfflineFile ->
-                            if (fav.isFolder) {
-                                if (matchedServer != null) {
-                                    onNavigateToFolder(matchedServer, fav.path)
-                                }
-                            } else {
-                                val targetServer = matchedServer ?: activeServer
-                                openFileItem(
-                                    targetServer = targetServer,
-                                    path = fav.path,
-                                    obj = fav.toObject(),
-                                    explicitLocalFile = localOfflineFile,
-                                )
-                            }
-                        },
-                        onDelete = { fav ->
-                            scope.launch { container.appState.removeFavorite(fav.id) }
-                        },
-                    )
-                    else -> OfflineSection(
-                        container = container,
-                        bottomContentPadding = bottomContentPadding,
-                        onShowMessage = { msg ->
-                            scope.launch { snackbarHostState.showSnackbar(msg) }
-                        },
-                        onOpenLocalRecord = { rec: OfflineFileRecord, localFile: File ->
-                            val targetServer = serverById[rec.serverId] ?: activeServer
-                            val leaf = PathUtils.lastPathComponent(rec.path)
-                            val raw = if (leaf.isNotEmpty() && leaf != rec.name) leaf else null
-                            val ext = PathUtils.fileExtension(rec.name)
-                            val kind = when {
-                                rec.isVideo -> OpenListFileKind.VIDEO.raw
-                                rec.isImage -> OpenListFileKind.IMAGE.raw
-                                ext in PathUtils.audioExtensions -> OpenListFileKind.AUDIO.raw
-                                else -> OpenListFileKind.UNKNOWN.raw
-                            }
-                            val obj = OpenListObject(
-                                name = rec.name,
-                                size = rec.sizeBytes,
-                                isDir = false,
-                                modified = Formatters.formatIsoTimestamp(rec.downloadedAtMs),
-                                type = kind,
-                                rawName = raw,
-                            )
-                            openFileItem(
-                                targetServer = targetServer,
-                                path = rec.path,
-                                obj = obj,
-                                explicitLocalFile = localFile,
-                            )
-                        },
-                    )
-                }
             }
-        }
-    }
+
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = effectiveBottomPadding),
+            )
+        },
+    )
 
     if (showClearConfirm) {
         val (title, body, confirmLabel) = when (selectedSegment) {
@@ -434,7 +447,7 @@ fun RecentScreen(
         }
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
-            containerColor = colors.elevatedSurface,
+            containerColor = colors.glassFallbackElevated,
             title = { Text(title, fontWeight = FontWeight.SemiBold, color = colors.label) },
             text = { Text(body, color = colors.secondaryLabel) },
             confirmButton = {
@@ -467,6 +480,7 @@ private fun HistorySegmentList(
     container: AppContainer,
     history: List<WatchHistoryItem>,
     serverById: Map<String, ServerConfig>,
+    topContentPadding: Dp = 4.dp,
     bottomContentPadding: Dp,
     onOpen: (WatchHistoryItem, ServerConfig?, File?) -> Unit,
     onDelete: (WatchHistoryItem) -> Unit,
@@ -479,7 +493,7 @@ private fun HistorySegmentList(
             icon = Icons.Rounded.History,
             title = "暂无最近记录",
             description = "观看过的视频和查看过的图片会出现在这里，视频会自动记录续播进度。",
-            modifier = Modifier.padding(bottom = bottomContentPadding),
+            modifier = Modifier.padding(top = topContentPadding, bottom = bottomContentPadding),
         )
         return
     }
@@ -503,7 +517,7 @@ private fun HistorySegmentList(
                 contentPadding = PaddingValues(
                     start = layoutInfo.contentHorizontalPadding,
                     end = layoutInfo.contentHorizontalPadding,
-                    top = 4.dp,
+                    top = topContentPadding,
                     bottom = bottomContentPadding,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -547,7 +561,7 @@ private fun HistorySegmentList(
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    top = 4.dp,
+                    top = topContentPadding,
                     bottom = bottomContentPadding,
                 ),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -680,7 +694,11 @@ private fun ContinueWatchingCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(colors.cardBackground),
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(colors.glassSurface, colors.glassClearSurface),
+                            ),
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     FileFormatIconBadge(obj = obj, size = 44.dp)
@@ -725,8 +743,8 @@ private fun ContinueWatchingCard(
                         .align(Alignment.TopStart)
                         .padding(8.dp)
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.52f))
-                        .border(0.5.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                        .background(Color.Black.copy(alpha = 0.42f))
+                        .border(0.5.dp, Color.White.copy(alpha = 0.34f), CircleShape)
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -769,8 +787,8 @@ private fun ContinueWatchingCard(
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.52f))
-                            .border(0.5.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                            .background(Color.Black.copy(alpha = 0.42f))
+                            .border(0.5.dp, Color.White.copy(alpha = 0.34f), CircleShape)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
                         Text(
@@ -978,6 +996,7 @@ private fun FavoritesSegmentList(
     container: AppContainer,
     favorites: List<FavoriteItem>,
     serverById: Map<String, ServerConfig>,
+    topContentPadding: Dp = 4.dp,
     bottomContentPadding: Dp,
     onOpen: (FavoriteItem, ServerConfig?, File?) -> Unit,
     onDelete: (FavoriteItem) -> Unit,
@@ -989,7 +1008,7 @@ private fun FavoritesSegmentList(
             icon = Icons.Rounded.StarOutline,
             title = "暂无收藏",
             description = "长按文件或在目录菜单、播放器、画廊中点击星标即可收藏视频、图片或常用目录。",
-            modifier = Modifier.padding(bottom = bottomContentPadding),
+            modifier = Modifier.padding(top = topContentPadding, bottom = bottomContentPadding),
         )
         return
     }
@@ -1004,7 +1023,7 @@ private fun FavoritesSegmentList(
                 contentPadding = PaddingValues(
                     start = layoutInfo.contentHorizontalPadding,
                     end = layoutInfo.contentHorizontalPadding,
-                    top = 4.dp,
+                    top = topContentPadding,
                     bottom = bottomContentPadding,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1038,7 +1057,7 @@ private fun FavoritesSegmentList(
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
-                    top = 4.dp,
+                    top = topContentPadding,
                     bottom = bottomContentPadding,
                 ),
             ) {
@@ -1237,12 +1256,17 @@ private fun RecentThumbnailCell(
             modifier = Modifier.size(width = width, height = height),
         )
     } else {
+        val rimBrush = rememberGlassRimBrush(colors)
         Box(
             modifier = Modifier
                 .size(width = width, height = height)
                 .clip(shape)
-                .background(colors.cardBackground)
-                .border(0.5.dp, colors.separator, shape),
+                .background(
+                    Brush.verticalGradient(
+                        listOf(colors.glassSurface, colors.glassClearSurface),
+                    ),
+                )
+                .border(0.6.dp, rimBrush, shape),
             contentAlignment = Alignment.Center,
         ) {
             FileFormatIconBadge(obj = obj, size = 30.dp)

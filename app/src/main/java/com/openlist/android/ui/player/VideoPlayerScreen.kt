@@ -77,20 +77,18 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Subtitles
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -138,6 +136,8 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.openlist.android.core.model.ExternalPlayerApp
 import com.openlist.android.core.model.FsGetResponse
 import com.openlist.android.core.model.OpenListObject
@@ -155,16 +155,22 @@ import com.openlist.android.service.AppContainer
 import com.openlist.android.service.ExternalPlayerLauncher
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.FloatingGlassCapsule
+import com.openlist.android.ui.theme.GlassButton
 import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassPill
 import com.openlist.android.ui.theme.IosGreenDark
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosOrangeDark
 import com.openlist.android.ui.theme.IosPurpleDark
-import com.openlist.android.ui.theme.IosSystemBlueDark
 import com.openlist.android.ui.theme.IosTealDark
+import com.openlist.android.ui.theme.LiquidGlassBackdropHost
+import com.openlist.android.ui.theme.LocalAmbientBackdrop
+import com.openlist.android.ui.theme.LocalContentBackdrop
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.OpenListTheme
+import com.openlist.android.ui.theme.liquidGlass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1012,261 +1018,293 @@ private fun VideoPlayerContent(
 
     // Single hoisted PlayerView theater surface so layout transitions (phone/tablet/two-pane/fullscreen)
     // never recreate or flicker the underlying Media3 SurfaceView.
+    // Wrapped in LiquidGlassBackdropHost so every floating clear glass control, HUD pill, subtitle,
+    // and error card refracts the theater backdrop with zero self-sampling recursion.
     val theaterSurface = remember(exoPlayer) {
         movableContentOf<Modifier> { surfaceModifier ->
             val surfaceColors = LocalOpenListColors.current
-            Box(
+            LiquidGlassBackdropHost(
                 modifier = surfaceModifier.background(Color.Black),
-                contentAlignment = Alignment.Center,
-            ) {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            player = exoPlayer
-                            useController = false
-                            resizeMode = aspectMode.resizeMode
-                            layoutParams = FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                            setShutterBackgroundColor(android.graphics.Color.BLACK)
-                        }
-                    },
-                    update = { playerView ->
-                        if (playerView.player !== exoPlayer) {
-                            playerView.player = exoPlayer
-                        }
-                        if (playerView.resizeMode != aspectMode.resizeMode) {
-                            playerView.resizeMode = aspectMode.resizeMode
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-
-                // Gesture & HUD overlay (automatically hides chrome in PiP)
-                TheaterGestureOverlay(
-                    title = latestCurrentObj.name,
-                    isPlaying = isPlaying,
-                    currentSeconds = currentSeconds,
-                    durationSeconds = durationSeconds,
-                    bufferedRatio = bufferedRatio,
-                    playbackRate = playbackRate,
-                    aspectMode = aspectMode,
-                    isFullscreen = isFullscreen,
-                    isUsingTranscode = resolvedSource?.isHlsTranscode == true,
-                    transcodeProfile = resolvedSource?.transcodeProfile.orEmpty(),
-                    canEnterPiP = latestCanEnterPiP,
-                    isInPiPMode = isInPiPMode,
-                    onTogglePlayPause = {
-                        if (exoPlayer.isPlaying) {
-                            exoPlayer.pause()
-                        } else {
-                            if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                                exoPlayer.seekTo(0L)
-                            }
-                            exoPlayer.play()
-                        }
-                    },
-                    onSeekTo = { sec ->
-                        val ms = (sec * 1000.0).toLong().coerceAtLeast(0L)
-                        exoPlayer.seekTo(ms)
-                        currentSeconds = sec
-                        saveWatchProgress(forceImmediate = true, overridePositionSeconds = sec)
-                    },
-                    onChangeRate = { rate ->
-                        playbackRate = rate
-                        exoPlayer.playbackParameters = PlaybackParameters(rate)
-                    },
-                    onToggleAspectMode = {
-                        aspectMode = aspectMode.toggled()
-                    },
-                    onEnterPiP = { enterPiPMode() },
-                    onRequestTranscode = { triggerTranscodeFallback(manual = true) },
-                    onToggleFullscreen = { isFullscreen = !isFullscreen },
-                    subtitleSlot = { controlsVisible, isLocked ->
-                        SubtitleOverlay(
-                            track = activeSubtitleTrack,
-                            currentSeconds = currentSeconds,
-                            offsetSeconds = subtitleOffsetSeconds,
-                            fontScale = settings.subtitleFontScale,
-                            bottomPadding = if (!isInPiPMode && controlsVisible && !isLocked) 78.dp else 18.dp,
-                        )
-                    },
-                    storyboardFrames = storyboardFrames,
-                    hasSubtitles = subtitleCandidates.isNotEmpty(),
-                    subtitleActive = selectedSubtitleId != null,
-                    hasPlaylist = effectivePlaylist.size > 1,
-                    hasPreviousEpisode = currentIndex > 0,
-                    hasNextEpisode = currentIndex + 1 < effectivePlaylist.size,
-                    canOpenExternalPlayer = !resolvedSource?.externalUrl.isNullOrBlank(),
-                    onBack = {
-                        saveWatchProgress(forceImmediate = true)
-                        restoreWindowState()
-                        onDismiss()
-                    },
-                    onOpenSubtitles = { showSubtitleSheet = true },
-                    onOpenPlaylist = { showPlaylistSheet = true },
-                    onOpenExternalPlayer = { showExternalPlayerSheet = true },
-                    onPreviousEpisode = { switchToIndex(currentIndex - 1) },
-                    onNextEpisode = { switchToIndex(currentIndex + 1) },
-                )
-
-                // Loading / buffering spinner
-                if ((isLoadingSource || isBuffering) && errorMessage == null) {
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(Color(0xB312141A))
-                            .border(0.75.dp, Color.White.copy(alpha = 0.24f), CircleShape)
-                            .padding(14.dp),
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(28.dp),
-                            color = Color.White,
-                            strokeWidth = 2.6.dp,
-                        )
-                    }
-                }
-
-                // 5s dismissible Auto-Resume floating pill
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = resumeBannerSeconds != null && !isInPiPMode && errorMessage == null,
-                    enter = fadeIn() + slideInVertically { it / 2 },
-                    exit = fadeOut() + slideOutVertically { it / 2 },
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(start = 12.dp, bottom = 68.dp),
-                ) {
-                    val resumedAt = resumeBannerSeconds ?: 0.0
-                    FloatingGlassCapsule(tint = Color.Black) {
-                        Icon(
-                            imageVector = Icons.Rounded.Replay,
-                            contentDescription = null,
-                            tint = IosTealDark,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "已续播至 ${Formatters.formatDuration(resumedAt)}",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = FontWeight.Medium,
-                                fontFamily = FontFamily.Monospace,
-                            ),
-                            color = Color.White,
-                        )
-                        Text(
-                            text = "·",
-                            color = Color.White.copy(alpha = 0.45f),
-                        )
-                        Text(
-                            text = "从头播放",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = IosTealDark,
-                            modifier = Modifier.clickable {
-                                exoPlayer.seekTo(0L)
-                                currentSeconds = 0.0
-                                resumeBannerSeconds = null
-                                saveWatchProgress(forceImmediate = true, overridePositionSeconds = 0.0)
-                            },
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭提示",
-                            tint = Color.White.copy(alpha = 0.65f),
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable { resumeBannerSeconds = null },
-                        )
-                    }
-                }
-
-                // Liquid Glass Error overlay with Retry & HLS Transcode fallback
-                if (errorMessage != null && !isInPiPMode) {
-                    val errorShape = RoundedCornerShape(22.dp)
-                    val errorRim = Brush.linearGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = 0.36f),
-                            Color.White.copy(alpha = 0.12f),
-                            Color.White.copy(alpha = 0.05f),
-                        ),
-                    )
+                content = {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.72f))
-                            .padding(20.dp),
+                            .background(Color.Black),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .widthIn(max = 360.dp)
-                                .fillMaxWidth()
-                                .clip(errorShape)
-                                .background(Color(0xD915171F))
-                                .border(0.75.dp, errorRim, errorShape)
-                                .padding(horizontal = 22.dp, vertical = 20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        AndroidView(
+                            factory = { ctx ->
+                                PlayerView(ctx).apply {
+                                    player = exoPlayer
+                                    useController = false
+                                    resizeMode = aspectMode.resizeMode
+                                    layoutParams = FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    )
+                                    setShutterBackgroundColor(android.graphics.Color.BLACK)
+                                }
+                            },
+                            update = { playerView ->
+                                if (playerView.player !== exoPlayer) {
+                                    playerView.player = exoPlayer
+                                }
+                                if (playerView.resizeMode != aspectMode.resizeMode) {
+                                    playerView.resizeMode = aspectMode.resizeMode
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        // Subtle ambient top & bottom edge vignettes for luminous glass contrast
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color.Black.copy(alpha = 0.28f), Color.Transparent),
+                                        ),
+                                    ),
+                            )
+                            Spacer(modifier = Modifier.weight(1f))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(60.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.34f)),
+                                        ),
+                                    ),
+                            )
+                        }
+                    }
+                },
+                overlay = {
+                    // Gesture & HUD overlay (automatically hides chrome in PiP)
+                    TheaterGestureOverlay(
+                        title = latestCurrentObj.name,
+                        isPlaying = isPlaying,
+                        currentSeconds = currentSeconds,
+                        durationSeconds = durationSeconds,
+                        bufferedRatio = bufferedRatio,
+                        playbackRate = playbackRate,
+                        aspectMode = aspectMode,
+                        isFullscreen = isFullscreen,
+                        isUsingTranscode = resolvedSource?.isHlsTranscode == true,
+                        transcodeProfile = resolvedSource?.transcodeProfile.orEmpty(),
+                        canEnterPiP = latestCanEnterPiP,
+                        isInPiPMode = isInPiPMode,
+                        onTogglePlayPause = {
+                            if (exoPlayer.isPlaying) {
+                                exoPlayer.pause()
+                            } else {
+                                if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                    exoPlayer.seekTo(0L)
+                                }
+                                exoPlayer.play()
+                            }
+                        },
+                        onSeekTo = { sec ->
+                            val ms = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                            exoPlayer.seekTo(ms)
+                            currentSeconds = sec
+                            saveWatchProgress(forceImmediate = true, overridePositionSeconds = sec)
+                        },
+                        onChangeRate = { rate ->
+                            playbackRate = rate
+                            exoPlayer.playbackParameters = PlaybackParameters(rate)
+                        },
+                        onToggleAspectMode = {
+                            aspectMode = aspectMode.toggled()
+                        },
+                        onEnterPiP = { enterPiPMode() },
+                        onRequestTranscode = { triggerTranscodeFallback(manual = true) },
+                        onToggleFullscreen = { isFullscreen = !isFullscreen },
+                        subtitleSlot = { controlsVisible, isLocked ->
+                            SubtitleOverlay(
+                                track = activeSubtitleTrack,
+                                currentSeconds = currentSeconds,
+                                offsetSeconds = subtitleOffsetSeconds,
+                                fontScale = settings.subtitleFontScale,
+                                bottomPadding = if (!isInPiPMode && controlsVisible && !isLocked) 78.dp else 18.dp,
+                            )
+                        },
+                        storyboardFrames = storyboardFrames,
+                        hasSubtitles = subtitleCandidates.isNotEmpty(),
+                        subtitleActive = selectedSubtitleId != null,
+                        hasPlaylist = effectivePlaylist.size > 1,
+                        hasPreviousEpisode = currentIndex > 0,
+                        hasNextEpisode = currentIndex + 1 < effectivePlaylist.size,
+                        canOpenExternalPlayer = !resolvedSource?.externalUrl.isNullOrBlank(),
+                        onBack = {
+                            saveWatchProgress(forceImmediate = true)
+                            restoreWindowState()
+                            onDismiss()
+                        },
+                        onOpenSubtitles = { showSubtitleSheet = true },
+                        onOpenPlaylist = { showPlaylistSheet = true },
+                        onOpenExternalPlayer = { showExternalPlayerSheet = true },
+                        onPreviousEpisode = { switchToIndex(currentIndex - 1) },
+                        onNextEpisode = { switchToIndex(currentIndex + 1) },
+                    )
+
+                    // Clear Liquid Glass loading / buffering orb
+                    if ((isLoadingSource || isBuffering) && errorMessage == null) {
+                        GlassCircle(
+                            size = 56.dp,
+                            clear = true,
+                            chromaticAberration = true,
+                            modifier = Modifier.align(Alignment.Center),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
+                                color = Color.White,
+                                strokeWidth = 2.6.dp,
+                            )
+                        }
+                    }
+
+                    // 5s dismissible Clear Liquid Glass Auto-Resume floating pill
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = resumeBannerSeconds != null && !isInPiPMode && errorMessage == null,
+                        enter = fadeIn() + slideInVertically { it / 2 },
+                        exit = fadeOut() + slideOutVertically { it / 2 },
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 12.dp, bottom = 68.dp),
+                    ) {
+                        val resumedAt = resumeBannerSeconds ?: 0.0
+                        FloatingGlassCapsule(
+                            clear = true,
+                            chromaticAberration = true,
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.ErrorOutline,
+                                imageVector = Icons.Rounded.Replay,
                                 contentDescription = null,
-                                tint = surfaceColors.danger,
-                                modifier = Modifier.size(34.dp),
+                                tint = IosTealDark,
+                                modifier = Modifier.size(16.dp),
                             )
                             Text(
-                                text = errorMessage.orEmpty(),
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = "已续播至 ${Formatters.formatDuration(resumedAt)}",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace,
+                                ),
                                 color = Color.White,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(
-                                    onClick = {
-                                        errorMessage = null
-                                        reloadNonce += 1
-                                    },
-                                    shape = CircleShape,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = IosSystemBlueDark,
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            Text(
+                                text = "·",
+                                color = Color.White.copy(alpha = 0.45f),
+                            )
+                            Text(
+                                text = "从头播放",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = IosTealDark,
+                                modifier = Modifier.clickable {
+                                    exoPlayer.seekTo(0L)
+                                    currentSeconds = 0.0
+                                    resumeBannerSeconds = null
+                                    saveWatchProgress(forceImmediate = true, overridePositionSeconds = 0.0)
+                                },
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "关闭提示",
+                                tint = Color.White.copy(alpha = 0.65f),
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable { resumeBannerSeconds = null },
+                            )
+                        }
+                    }
+
+                    // Real GPU Liquid Glass Error overlay with Retry & HLS Transcode fallback
+                    if (errorMessage != null && !isInPiPMode) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.64f))
+                                .padding(20.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            GlassCard(
+                                modifier = Modifier
+                                    .widthIn(max = 360.dp)
+                                    .fillMaxWidth(),
+                                cornerRadius = 22.dp,
+                                useBackdrop = true,
+                                elevated = true,
+                                blurRadius = 20.dp,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 22.dp, vertical = 20.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Refresh,
+                                        imageVector = Icons.Rounded.ErrorOutline,
                                         contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
+                                        tint = surfaceColors.danger,
+                                        modifier = Modifier.size(34.dp),
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("重试")
-                                }
-                                if (resolvedSource?.isLocalFile != true &&
-                                    resolvedSource?.isCrypt != true &&
-                                    resolvedSource?.isHlsTranscode != true
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            errorMessage = null
-                                            triggerTranscodeFallback(manual = true)
-                                        },
-                                        shape = CircleShape,
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.AutoAwesome,
-                                            contentDescription = null,
-                                            tint = IosOrangeDark,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("尝试转码", color = Color.White)
+                                    Text(
+                                        text = errorMessage.orEmpty(),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = Color.White,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        GlassButton(
+                                            onClick = {
+                                                errorMessage = null
+                                                reloadNonce += 1
+                                            },
+                                            prominent = true,
+                                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 9.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("重试", fontWeight = FontWeight.SemiBold)
+                                        }
+                                        if (resolvedSource?.isLocalFile != true &&
+                                            resolvedSource?.isCrypt != true &&
+                                            resolvedSource?.isHlsTranscode != true
+                                        ) {
+                                            GlassButton(
+                                                onClick = {
+                                                    errorMessage = null
+                                                    triggerTranscodeFallback(manual = true)
+                                                },
+                                                prominent = false,
+                                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.AutoAwesome,
+                                                    contentDescription = null,
+                                                    tint = IosOrangeDark,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text("尝试转码", color = Color.White)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }
+                },
+            )
         }
     }
 
@@ -1387,313 +1425,334 @@ private fun VideoPlayerContent(
     val useTwoPaneVideo = layoutInfo.useTwoPaneVideoLayout && !isFullscreen && !isInPiPMode
     val isTabletPortrait = layoutInfo.isTabletOrWide && !layoutInfo.useTwoPaneVideoLayout && !isFullscreen && !isInPiPMode
 
-    // Main root UI
-    Box(modifier = Modifier.fillMaxSize()) {
-        AmbientGlassBackground()
-
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Top navigation header (hidden in fullscreen and PiP)
-            if (!isFullscreen && !isInPiPMode) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(
-                            horizontal = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp,
-                            vertical = 8.dp,
-                        ),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    TheaterGlassCircleButton(
-                        size = 38.dp,
-                        onClick = {
-                            saveWatchProgress(forceImmediate = true)
-                            restoreWindowState()
-                            onDismiss()
-                        },
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "返回",
-                            tint = Color.White,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = currentObj.name,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.label,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = if (effectivePlaylist.size > 1) {
-                                "${server.displayName} · 第 ${currentIndex + 1} / ${effectivePlaylist.size} 集"
-                            } else {
-                                server.displayName
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.secondaryLabel,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (resolvedSource?.isHlsTranscode == true) {
-                        val profileText = resolvedSource?.transcodeProfile?.ifBlank { "HLS" } ?: "HLS"
-                        PlayerStatusBadge(
-                            text = "HLS · $profileText",
-                            tint = IosOrangeDark,
-                            icon = Icons.Rounded.AutoAwesome,
-                        )
-                    } else if (resolvedSource?.isCrypt == true) {
-                        PlayerStatusBadge(
-                            text = "加密直连",
-                            tint = IosPurpleDark,
-                            icon = Icons.Rounded.Lock,
-                        )
-                    } else if (resolvedSource?.isLocalFile == true) {
-                        PlayerStatusBadge(
-                            text = "离线本地",
-                            tint = IosGreenDark,
-                            icon = Icons.Rounded.OfflinePin,
-                        )
-                    }
-                }
-            }
-
-            when {
-                isFullscreen || isInPiPMode -> {
-                    theaterSurface(Modifier.fillMaxSize())
-                }
-
-                useTwoPaneVideo -> {
-                    // iPadOS Landscape Two-Pane Theater: Left theater + storyboard, Right scrollable inspector
-                    val inspectorWidth = when {
-                        layoutInfo.widthDp >= 1160.dp -> 400.dp
-                        layoutInfo.widthDp >= 980.dp -> 368.dp
-                        else -> 340.dp
-                    }
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .navigationBarsPadding(),
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .padding(start = 16.dp, end = 12.dp, bottom = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
+    // Main root UI wrapped in LiquidGlassBackdropHost so every floating header orb, storyboard strip,
+    // and detail GlassCard refracts the live ambient background with zero self-sampling recursion.
+    LiquidGlassBackdropHost(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            AmbientGlassBackground()
+        },
+        overlay = { rootBackdrop ->
+            CompositionLocalProvider(LocalAmbientBackdrop provides rootBackdrop) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        // Top navigation header (hidden in fullscreen and PiP)
+                        if (!isFullscreen && !isInPiPMode) {
+                            Row(
                                 modifier = Modifier
-                                    .weight(1f)
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(Color.Black),
-                                contentAlignment = Alignment.Center,
+                                    .statusBarsPadding()
+                                    .padding(
+                                        horizontal = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp,
+                                        vertical = 8.dp,
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
+                                TheaterGlassCircleButton(
+                                    size = 38.dp,
+                                    onClick = {
+                                        saveWatchProgress(forceImmediate = true)
+                                        restoreWindowState()
+                                        onDismiss()
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "返回",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = currentObj.name,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (effectivePlaylist.size > 1) {
+                                            "${server.displayName} · 第 ${currentIndex + 1} / ${effectivePlaylist.size} 集"
+                                        } else {
+                                            server.displayName
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.secondaryLabel,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (resolvedSource?.isHlsTranscode == true) {
+                                    val profileText = resolvedSource?.transcodeProfile?.ifBlank { "HLS" } ?: "HLS"
+                                    PlayerStatusBadge(
+                                        text = "HLS · $profileText",
+                                        tint = IosOrangeDark,
+                                        icon = Icons.Rounded.AutoAwesome,
+                                    )
+                                } else if (resolvedSource?.isCrypt == true) {
+                                    PlayerStatusBadge(
+                                        text = "加密直连",
+                                        tint = IosPurpleDark,
+                                        icon = Icons.Rounded.Lock,
+                                    )
+                                } else if (resolvedSource?.isLocalFile == true) {
+                                    PlayerStatusBadge(
+                                        text = "离线本地",
+                                        tint = IosGreenDark,
+                                        icon = Icons.Rounded.OfflinePin,
+                                    )
+                                }
+                            }
+                        }
+
+                        when {
+                            isFullscreen || isInPiPMode -> {
                                 theaterSurface(Modifier.fillMaxSize())
                             }
 
-                            StoryboardStrip(
-                                frames = storyboardFrames,
-                                isLoading = isLoadingStoryboard,
-                                onSeekTo = { targetSec ->
-                                    exoPlayer.seekTo((targetSec * 1000.0).toLong().coerceAtLeast(0L))
-                                    currentSeconds = targetSec
-                                    saveWatchProgress(forceImmediate = true, overridePositionSeconds = targetSec)
-                                },
-                            )
-                        }
+                            useTwoPaneVideo -> {
+                                // iPadOS Landscape Two-Pane Theater: Left theater + storyboard, Right scrollable inspector
+                                val inspectorWidth = when {
+                                    layoutInfo.widthDp >= 1160.dp -> 400.dp
+                                    layoutInfo.widthDp >= 980.dp -> 368.dp
+                                    else -> 340.dp
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .navigationBarsPadding(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .padding(start = 16.dp, end = 12.dp, bottom = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(Color.Black),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            theaterSurface(Modifier.fillMaxSize())
+                                        }
 
-                        Column(
-                            modifier = Modifier
-                                .width(inspectorWidth)
-                                .fillMaxHeight()
-                                .verticalScroll(rememberScrollState())
-                                .padding(end = 16.dp, bottom = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            renderVideoDetailCards(false, true)
-                            Spacer(modifier = Modifier.height(8.dp))
+                                        StoryboardStrip(
+                                            frames = storyboardFrames,
+                                            isLoading = isLoadingStoryboard,
+                                            onSeekTo = { targetSec ->
+                                                exoPlayer.seekTo((targetSec * 1000.0).toLong().coerceAtLeast(0L))
+                                                currentSeconds = targetSec
+                                                saveWatchProgress(forceImmediate = true, overridePositionSeconds = targetSec)
+                                            },
+                                        )
+                                    }
+
+                                    Column(
+                                        modifier = Modifier
+                                            .width(inspectorWidth)
+                                            .fillMaxHeight()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(end = 16.dp, bottom = 14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        renderVideoDetailCards(false, true)
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                    }
+                                }
+                            }
+
+                            isTabletPortrait -> {
+                                // Tablet Portrait: height-constrained 16:9 theater + centered 760dp detail cards
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Color.Black),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    theaterSurface(
+                                        Modifier
+                                            .heightIn(max = layoutInfo.heightDp * 0.46f)
+                                            .aspectRatio(16f / 9f, matchHeightConstraintsFirst = false),
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .navigationBarsPadding(),
+                                    contentAlignment = Alignment.TopCenter,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .widthIn(max = 760.dp)
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                    ) {
+                                        renderVideoDetailCards(true, false)
+                                        Spacer(modifier = Modifier.height(12.dp))
+                                    }
+                                }
+                            }
+
+                            else -> {
+                                // Compact Phone Portrait (100% unchanged geometry)
+                                theaterSurface(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(16f / 9f),
+                                )
+
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 14.dp, vertical = 14.dp)
+                                        .navigationBarsPadding(),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    renderVideoDetailCards(true, false)
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                }
+                            }
                         }
                     }
-                }
 
-                isTabletPortrait -> {
-                    // Tablet Portrait: height-constrained 16:9 theater + centered 760dp detail cards
-                    Box(
+                    // Snackbar notifications
+                    SnackbarHost(
+                        hostState = snackbarHostState,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.Black),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        theaterSurface(
-                            Modifier
-                                .heightIn(max = layoutInfo.heightDp * 0.46f)
-                                .aspectRatio(16f / 9f, matchHeightConstraintsFirst = false),
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .navigationBarsPadding(),
-                        contentAlignment = Alignment.TopCenter,
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .widthIn(max = 760.dp)
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
-                            renderVideoDetailCards(true, false)
-                            Spacer(modifier = Modifier.height(12.dp))
-                        }
-                    }
-                }
-
-                else -> {
-                    // Compact Phone Portrait (100% unchanged)
-                    theaterSurface(
-                        Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(16f / 9f),
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 12.dp),
                     )
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 14.dp, vertical = 14.dp)
-                            .navigationBarsPadding(),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        renderVideoDetailCards(true, false)
-                        Spacer(modifier = Modifier.height(12.dp))
-                    }
                 }
             }
-        }
-
-        // Snackbar notifications
-        SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 12.dp),
-        )
-    }
+        },
+    )
 
     // Playlist Selector Liquid Glass Sheet
     if (showPlaylistSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
         ModalBottomSheet(
             onDismissRequest = { showPlaylistSheet = false },
             sheetState = sheetState,
-            containerColor = Color(0xF2121318),
+            containerColor = Color.Transparent,
             contentColor = Color.White,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            dragHandle = { PlayerDarkGlassDragHandle() },
+            shape = sheetShape,
+            dragHandle = null,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 24.dp),
-            ) {
-                Row(
+            PlayerLiquidGlassSheetContainer(sheetShape = sheetShape) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 24.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.List,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "播放列表 (${effectivePlaylist.size})",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.List,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "播放列表 (${effectivePlaylist.size})",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
 
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    itemsIndexed(effectivePlaylist) { idx, (_, epObj) ->
-                        val selected = idx == currentIndex
-                        Row(
+                    GlassCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 18.dp,
+                        useBackdrop = true,
+                        elevated = false,
+                        blurRadius = 16.dp,
+                    ) {
+                        LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    if (selected) colors.accent.copy(alpha = 0.20f) else Color.Transparent,
-                                )
-                                .clickable {
-                                    showPlaylistSheet = false
-                                    switchToIndex(idx)
-                                }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                .heightIn(max = 420.dp)
+                                .padding(vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Text(
-                                text = "${idx + 1}",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                                color = if (selected) colors.accent else colors.secondaryLabel,
-                                modifier = Modifier.width(26.dp),
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = epObj.name,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    ),
-                                    color = if (selected) colors.accent else Color.White,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (epObj.size > 0L) {
+                            itemsIndexed(effectivePlaylist) { idx, (_, epObj) ->
+                                val selected = idx == currentIndex
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 6.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(
+                                            if (selected) colors.accent.copy(alpha = 0.22f) else Color.Transparent,
+                                        )
+                                        .clickable {
+                                            showPlaylistSheet = false
+                                            switchToIndex(idx)
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
                                     Text(
-                                        text = Formatters.formatBytes(epObj.size),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.secondaryLabel,
+                                        text = "${idx + 1}",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                        ),
+                                        color = if (selected) colors.accent else colors.secondaryLabel,
+                                        modifier = Modifier.width(26.dp),
                                     )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = epObj.name,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            ),
+                                            color = if (selected) colors.accent else Color.White,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (epObj.size > 0L) {
+                                            Text(
+                                                text = Formatters.formatBytes(epObj.size),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.secondaryLabel,
+                                            )
+                                        }
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = "当前播放",
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                                if (idx < effectivePlaylist.lastIndex) {
+                                    IosHairlineDivider(startIndent = 44.dp)
                                 }
                             }
-                            if (selected) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = "当前播放",
-                                    tint = colors.accent,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-                        if (idx < effectivePlaylist.lastIndex) {
-                            IosHairlineDivider(startIndent = 38.dp)
                         }
                     }
                 }
@@ -1704,33 +1763,35 @@ private fun VideoPlayerContent(
     // Fullscreen Subtitle Selector Liquid Glass Sheet
     if (showSubtitleSheet && subtitleCandidates.isNotEmpty()) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
         ModalBottomSheet(
             onDismissRequest = { showSubtitleSheet = false },
             sheetState = sheetState,
-            containerColor = Color(0xF2121318),
+            containerColor = Color.Transparent,
             contentColor = Color.White,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            dragHandle = { PlayerDarkGlassDragHandle() },
+            shape = sheetShape,
+            dragHandle = null,
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 24.dp),
-            ) {
-                ExternalSubtitleCard(
-                    candidates = subtitleCandidates,
-                    selectedId = selectedSubtitleId,
-                    isLoading = isLoadingSubtitle,
-                    errorMessage = subtitleError,
-                    offsetSeconds = subtitleOffsetSeconds,
-                    onSelectSubtitle = { id -> selectedSubtitleId = id },
-                    onAdjustOffset = { delta ->
-                        subtitleOffsetSeconds = (subtitleOffsetSeconds + delta).coerceIn(-30.0, 30.0)
-                    },
-                    onResetOffset = { subtitleOffsetSeconds = 0.0 },
-                )
+            PlayerLiquidGlassSheetContainer(sheetShape = sheetShape) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 24.dp),
+                ) {
+                    ExternalSubtitleCard(
+                        candidates = subtitleCandidates,
+                        selectedId = selectedSubtitleId,
+                        isLoading = isLoadingSubtitle,
+                        errorMessage = subtitleError,
+                        offsetSeconds = subtitleOffsetSeconds,
+                        onSelectSubtitle = { id -> selectedSubtitleId = id },
+                        onAdjustOffset = { delta ->
+                            subtitleOffsetSeconds = (subtitleOffsetSeconds + delta).coerceIn(-30.0, 30.0)
+                        },
+                        onResetOffset = { subtitleOffsetSeconds = 0.0 },
+                    )
+                }
             }
         }
     }
@@ -1738,29 +1799,76 @@ private fun VideoPlayerContent(
     // Fullscreen External Player Liquid Glass Sheet
     if (showExternalPlayerSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
         ModalBottomSheet(
             onDismissRequest = { showExternalPlayerSheet = false },
             sheetState = sheetState,
-            containerColor = Color(0xF2121318),
+            containerColor = Color.Transparent,
             contentColor = Color.White,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            dragHandle = { PlayerDarkGlassDragHandle() },
+            shape = sheetShape,
+            dragHandle = null,
         ) {
-            Box(
+            PlayerLiquidGlassSheetContainer(sheetShape = sheetShape) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 24.dp),
+                ) {
+                    ExternalPlayerCard(
+                        externalUrl = resolvedSource?.externalUrl,
+                        title = currentObj.name,
+                        onLaunchPlayer = { app ->
+                            showExternalPlayerSheet = false
+                            launchExternalVideoPlayer(app)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerLiquidGlassSheetContainer(
+    sheetShape: RoundedCornerShape,
+    content: @Composable () -> Unit,
+) {
+    val sheetBackdrop = rememberLayerBackdrop()
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(sheetShape),
+    ) {
+        // Non-recursive sibling ambient backdrop for real GPU Liquid Glass refraction
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .layerBackdrop(sheetBackdrop),
+        ) {
+            CompositionLocalProvider(LocalContentBackdrop provides null) {
+                AmbientGlassBackground()
+            }
+        }
+
+        CompositionLocalProvider(
+            LocalContentBackdrop provides sheetBackdrop,
+            LocalAmbientBackdrop provides sheetBackdrop,
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 24.dp),
+                    .liquidGlass(
+                        shape = sheetShape,
+                        elevated = true,
+                        blurRadius = 22.dp,
+                        chromaticAberration = false,
+                    )
+                    .navigationBarsPadding(),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                ExternalPlayerCard(
-                    externalUrl = resolvedSource?.externalUrl,
-                    title = currentObj.name,
-                    onLaunchPlayer = { app ->
-                        showExternalPlayerSheet = false
-                        launchExternalVideoPlayer(app)
-                    },
-                )
+                PlayerDarkGlassDragHandle()
+                content()
             }
         }
     }
@@ -1771,9 +1879,9 @@ private fun PlayerDarkGlassDragHandle() {
     val topRim = remember {
         Brush.horizontalGradient(
             colors = listOf(
-                Color.White.copy(alpha = 0.06f),
-                Color.White.copy(alpha = 0.34f),
-                Color.White.copy(alpha = 0.06f),
+                Color.White.copy(alpha = 0.08f),
+                Color.White.copy(alpha = 0.38f),
+                Color.White.copy(alpha = 0.08f),
             ),
         )
     }
@@ -1793,7 +1901,7 @@ private fun PlayerDarkGlassDragHandle() {
                 .width(38.dp)
                 .height(4.dp)
                 .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.32f)),
+                .background(Color.White.copy(alpha = 0.34f)),
         )
         Spacer(modifier = Modifier.height(10.dp))
     }
@@ -1950,14 +2058,10 @@ private fun PlayerStatusBadge(
     tint: Color,
     icon: ImageVector,
 ) {
-    Row(
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(tint.copy(alpha = 0.20f))
-            .border(0.6.dp, tint.copy(alpha = 0.45f), CircleShape)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    GlassPill(
+        tint = tint,
+        clear = true,
+        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp),
     ) {
         Icon(
             imageVector = icon,
@@ -2003,6 +2107,9 @@ private fun VideoInfoAndActionsCard(
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 20.dp,
+        useBackdrop = true,
+        elevated = true,
+        blurRadius = 18.dp,
     ) {
         Column(
             modifier = Modifier
@@ -2182,13 +2289,15 @@ private fun EpisodeNavigationCard(
     onNext: () -> Unit,
     onOpenPlaylist: () -> Unit,
 ) {
-    val colors = LocalOpenListColors.current
     val hasPrev = currentIndex > 0
     val hasNext = currentIndex + 1 < totalCount
 
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 18.dp,
+        useBackdrop = true,
+        elevated = true,
+        blurRadius = 18.dp,
     ) {
         Row(
             modifier = Modifier
@@ -2243,6 +2352,9 @@ private fun InlinePlaylistCard(
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 18.dp,
+        useBackdrop = true,
+        elevated = true,
+        blurRadius = 18.dp,
     ) {
         Column(
             modifier = Modifier
@@ -2373,6 +2485,11 @@ private fun EpisodePillButton(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(bg)
+            .border(
+                width = 0.6.dp,
+                color = if (highlighted) colors.accent.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(12.dp),
+            )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.Center,
@@ -2411,6 +2528,9 @@ private fun ExternalSubtitleCard(
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 20.dp,
+        useBackdrop = true,
+        elevated = true,
+        blurRadius = 18.dp,
     ) {
         Column(
             modifier = Modifier
@@ -2515,28 +2635,22 @@ private fun SelectableChip(
     onClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
-    val bg = if (selected) colors.accent else Color.White.copy(alpha = 0.08f)
-    val fg = if (selected) Color.White else colors.label
-
-    Text(
-        text = label,
-        style = MaterialTheme.typography.labelMedium.copy(
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-        ),
-        color = fg,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(bg)
-            .border(
-                width = 0.5.dp,
-                color = if (selected) colors.accent else Color.White.copy(alpha = 0.16f),
-                shape = CircleShape,
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-    )
+    GlassPill(
+        tint = if (selected) colors.accent else null,
+        clear = !selected,
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            ),
+            color = if (selected) Color.White else colors.label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @Composable
@@ -2545,17 +2659,17 @@ private fun SmallGlassButton(
     onClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
-    Text(
-        text = label,
-        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-        color = colors.label,
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color.White.copy(alpha = 0.10f))
-            .border(0.5.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-    )
+    GlassPill(
+        clear = true,
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.label,
+        )
+    }
 }
 
 @Composable
@@ -2580,6 +2694,9 @@ private fun ExternalPlayerCard(
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 20.dp,
+        useBackdrop = true,
+        elevated = true,
+        blurRadius = 18.dp,
     ) {
         Column(
             modifier = Modifier
@@ -2620,15 +2737,10 @@ private fun ExternalPlayerCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 players.forEach { app ->
-                    Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.09f))
-                            .border(0.5.dp, Color.White.copy(alpha = 0.18f), CircleShape)
-                            .clickable { onLaunchPlayer(app) }
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    GlassPill(
+                        clear = true,
+                        onClick = { onLaunchPlayer(app) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PlayArrow,
@@ -2661,6 +2773,9 @@ private fun RelatedFilesCard(
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
         cornerRadius = 20.dp,
+        useBackdrop = true,
+        elevated = true,
+        blurRadius = 18.dp,
     ) {
         Column(
             modifier = Modifier

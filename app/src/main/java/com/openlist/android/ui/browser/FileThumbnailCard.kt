@@ -77,6 +77,7 @@ import com.openlist.android.core.util.Formatters
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.preview.previewCacheKey
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -174,9 +175,7 @@ fun FileThumbnailCard(
     val colors = LocalOpenListColors.current
     val settings by container.appState.settings.collectAsState()
     val shape = RoundedCornerShape(cornerRadius)
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
-    )
+    val rimBrush = rememberGlassRimBrush(colors)
 
     val cacheKey = remember(server.id, path, obj.modified, obj.size) {
         container.thumbnailLoader.cacheKey(server.id, path, obj)
@@ -310,21 +309,21 @@ fun FileThumbnailCard(
             )
         }
 
-        // Subtle crypt indicator pill in top-leading corner on full tiles
+        // Subtle translucent glass crypt indicator pill in top-leading corner on full tiles
         if (showBadges && isEncrypted && !isCompactTile) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(6.dp)
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.46f))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .border(0.5.dp, Color.White.copy(alpha = 0.34f), CircleShape)
                     .padding(horizontal = 5.dp, vertical = 3.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Lock,
                     contentDescription = "已加密",
-                    tint = Color.White.copy(alpha = 0.92f),
+                    tint = Color.White.copy(alpha = 0.94f),
                     modifier = Modifier.size(10.dp),
                 )
             }
@@ -350,9 +349,9 @@ fun FileThumbnailCard(
             if (pillText.isNotEmpty()) {
                 val style = rememberFormatStyle(obj)
                 val pillBg = if (bitmap != null) {
-                    Color.Black.copy(alpha = 0.54f)
+                    Color.Black.copy(alpha = 0.42f)
                 } else {
-                    style.color.copy(alpha = 0.86f)
+                    style.color.copy(alpha = 0.84f)
                 }
                 Box(
                     modifier = Modifier
@@ -360,7 +359,7 @@ fun FileThumbnailCard(
                         .padding(7.dp)
                         .clip(CircleShape)
                         .background(pillBg)
-                        .border(0.5.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                        .border(0.5.dp, Color.White.copy(alpha = 0.34f), CircleShape)
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
@@ -438,7 +437,10 @@ private fun ThumbnailPlaceholder(
             Box(
                 modifier = modifier.background(
                     Brush.linearGradient(
-                        listOf(Color(0xFF1A2F54), Color(0xFF0C1324)),
+                        listOf(
+                            Color(0xFF1A2F54).copy(alpha = 0.90f),
+                            Color(0xFF0C1324).copy(alpha = 0.94f),
+                        ),
                     ),
                 ),
                 contentAlignment = Alignment.Center,
@@ -453,7 +455,7 @@ private fun ThumbnailPlaceholder(
                     Icon(
                         imageVector = Icons.Rounded.Movie,
                         contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.30f),
+                        tint = Color.White.copy(alpha = 0.34f),
                         modifier = Modifier.size(if (isCompactTile) 20.dp else 28.dp),
                     )
                 }
@@ -466,7 +468,7 @@ private fun ThumbnailPlaceholder(
                     Brush.linearGradient(
                         listOf(
                             colors.glassSurface,
-                            colors.elevatedSurface.copy(alpha = 0.85f),
+                            colors.glassClearSurface,
                         ),
                     ),
                 ),
@@ -531,7 +533,7 @@ private fun VideoThumbnailOverlay(
 ) {
     val colors = LocalOpenListColors.current
     val playRim = Brush.linearGradient(
-        listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.12f)),
+        listOf(Color.White.copy(alpha = 0.52f), Color.White.copy(alpha = 0.16f)),
     )
 
     Box(modifier = modifier) {
@@ -542,7 +544,7 @@ private fun VideoThumbnailOverlay(
                 .height(if (isCompactTile) 30.dp else 46.dp)
                 .background(
                     Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f)),
+                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.58f)),
                     ),
                 ),
         )
@@ -553,7 +555,7 @@ private fun VideoThumbnailOverlay(
                 .size(if (isCompactTile) 26.dp else 40.dp)
                 .clip(CircleShape)
                 .background(Color.Black.copy(alpha = 0.42f))
-                .border(0.75.dp, playRim, CircleShape),
+                .border(0.6.dp, playRim, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -579,8 +581,8 @@ private fun VideoThumbnailOverlay(
                     Row(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(colors.success.copy(alpha = 0.88f))
-                            .border(0.5.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                            .background(colors.success.copy(alpha = 0.84f))
+                            .border(0.5.dp, Color.White.copy(alpha = 0.36f), CircleShape)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -606,8 +608,8 @@ private fun VideoThumbnailOverlay(
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(colors.accent.copy(alpha = 0.88f))
-                            .border(0.5.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                            .background(colors.accent.copy(alpha = 0.84f))
+                            .border(0.5.dp, Color.White.copy(alpha = 0.36f), CircleShape)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
                         Text(
@@ -635,8 +637,8 @@ private fun VideoThumbnailOverlay(
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.54f))
-                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                            .background(Color.Black.copy(alpha = 0.42f))
+                            .border(0.5.dp, Color.White.copy(alpha = 0.34f), CircleShape)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
                         Text(
