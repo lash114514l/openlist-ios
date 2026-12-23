@@ -52,8 +52,8 @@ val AmbientCyan = Color(red = 0.11f, green = 0.78f, blue = 0.80f)
 val AmbientIndigo = Color(red = 0.38f, green = 0.34f, blue = 0.96f)
 
 // Content-Layer SpecularSurfaceCard Translucent Surfaces (matches iOS LiquidGlass.swift SpecularSurfaceCard)
-val GlassSurfaceLight = Color(0xC7FFFFFF) // Luminous translucent white @ 78% so ambient mesh glows through
-val GlassSurfaceDark = Color(0x9E1C1E26)  // Luminous smoked obsidian glass @ 62%
+val GlassSurfaceLight = Color(0xC7FFFFFF) // Luminous translucent white @ 78% matching iOS Color.white.opacity(0.76)
+val GlassSurfaceDark = Color(0xAD1C1E26)  // Luminous smoked obsidian glass @ 68%
 
 val GlassCapsuleSurfaceLight = Color(0xDBFFFFFF) // Elevated fallback floating capsule @ 86%
 val GlassCapsuleSurfaceDark = Color(0xB8181B24)  // Elevated fallback floating capsule @ 72%
@@ -69,13 +69,13 @@ val GlassClearSurfaceDark = Color(0x6B181A22)    // Ultra-thin clear obsidian gl
 val GlassLiveClearLight = Color(0x1FFFFFFF)      // White @ 12%
 val GlassLiveClearDark = Color(0x38141822)       // Obsidian @ 22%
 
-val GlassLiveRegularLight = Color(0x47FFFFFF)    // White @ 28%
+val GlassLiveRegularLight = Color(0x52FFFFFF)    // White @ 32% crystal-clear frosted refraction
 val GlassLiveRegularDark = Color(0x52151822)     // Obsidian @ 32%
 
-val GlassLiveElevatedLight = Color(0x5CFFFFFF)   // White @ 36%
+val GlassLiveElevatedLight = Color(0x66FFFFFF)   // White @ 40% crisp floating pill refraction
 val GlassLiveElevatedDark = Color(0x66141720)    // Obsidian @ 40%
 
-val GlassLiveBarLight = Color(0x4DF8FAFF)        // Cool translucent white @ 30% for bars/sidebars
+val GlassLiveBarLight = Color(0x5CF9FBFF)        // Luminous cool white @ 36% for bars/sidebars
 val GlassLiveBarDark = Color(0x61121520)         // Obsidian @ 38% for bars/sidebars
 
 val GlassLiveLockLight = Color(0x7AF4F7FC)       // Heavy-blur privacy lock veil @ 48% over 32dp GPU blur
@@ -111,6 +111,6 @@ val GlassSpecularLineDark = Color(0x4DFFFFFF)      // Top-edge 1px specular hair
 val GlassActivePillLight = Color(0xD9FFFFFF)       // Luminous raised glass pill @ 85%
 val GlassActivePillDark = Color(0x38FFFFFF)        // Frosted illuminated glass pill @ 22%
 
-// Soft Ambient Shadows (cool-tinted in light mode, deep obsidian in dark mode)
-val GlassShadowLight = Color(0x140A1E3D)
+// Soft Ambient Shadows (whisper-soft ~5.5% in light mode matching iOS 0.06 black, obsidian in dark mode)
+val GlassShadowLight = Color(0x0E0A1E3D)
 val GlassShadowDark = Color(0x59000000)

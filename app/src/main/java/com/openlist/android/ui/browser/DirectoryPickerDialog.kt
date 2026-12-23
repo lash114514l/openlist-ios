@@ -50,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
@@ -77,6 +78,7 @@ import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import com.openlist.android.ui.theme.SpecularCard
 import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -259,6 +261,13 @@ fun DirectoryPickerDialog(
                         .widthIn(max = 560.dp)
                         .heightIn(max = 720.dp)
                         .fillMaxWidth()
+                        .shadow(
+                            elevation = 18.dp,
+                            shape = modalShape,
+                            clip = false,
+                            ambientColor = colors.glassShadow,
+                            spotColor = colors.glassShadow,
+                        )
                         .clip(modalShape)
                         .border(width = 0.75.dp, brush = rimBrush, shape = modalShape)
                         .clickable(
@@ -295,7 +304,7 @@ fun DirectoryPickerDialog(
                                 ),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
-                            // Current Path Glass Section
+                            // Current Path Specular Section
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     text = "当前路径",
@@ -306,9 +315,9 @@ fun DirectoryPickerDialog(
                                     color = colors.secondaryLabel,
                                     modifier = Modifier.padding(horizontal = 14.dp),
                                 )
-                                GlassCard(
+                                SpecularCard(
                                     modifier = Modifier.fillMaxWidth(),
-                                    cornerRadius = 18.dp,
+                                    cornerRadius = 20.dp,
                                 ) {
                                     Text(
                                         text = currentPath,
@@ -359,7 +368,7 @@ fun DirectoryPickerDialog(
                                 }
                             }
 
-                            // Subdirectories Glass Section
+                            // Subdirectories Specular Section
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     text = "子目录",
@@ -370,9 +379,9 @@ fun DirectoryPickerDialog(
                                     color = colors.secondaryLabel,
                                     modifier = Modifier.padding(horizontal = 14.dp),
                                 )
-                                GlassCard(
+                                SpecularCard(
                                     modifier = Modifier.fillMaxWidth(),
-                                    cornerRadius = 18.dp,
+                                    cornerRadius = 20.dp,
                                 ) {
                                     when {
                                         isLoading -> {
@@ -443,25 +452,28 @@ fun DirectoryPickerDialog(
                                                         .padding(horizontal = 16.dp, vertical = 10.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                 ) {
-                                                    val iconShape = RoundedCornerShape(9.dp)
+                                                    val iconShape = RoundedCornerShape(10.dp)
                                                     val iconTint = if (blocked) colors.tertiaryLabel else colors.accent
+                                                    val badgeBrush = if (blocked) {
+                                                        Brush.linearGradient(
+                                                            listOf(
+                                                                colors.tertiaryLabel.copy(alpha = if (colors.isDark) 0.20f else 0.12f),
+                                                                colors.tertiaryLabel.copy(alpha = if (colors.isDark) 0.12f else 0.07f),
+                                                            ),
+                                                        )
+                                                    } else {
+                                                        Brush.linearGradient(
+                                                            listOf(
+                                                                Color(0xFF3894FF).copy(alpha = if (colors.isDark) 0.24f else 0.16f),
+                                                                Color(0xFF1FC2D9).copy(alpha = if (colors.isDark) 0.14f else 0.10f),
+                                                            ),
+                                                        )
+                                                    }
                                                     Box(
                                                         modifier = Modifier
                                                             .size(36.dp)
                                                             .clip(iconShape)
-                                                            .background(
-                                                                Brush.verticalGradient(
-                                                                    listOf(
-                                                                        iconTint.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
-                                                                        iconTint.copy(alpha = if (colors.isDark) 0.11f else 0.07f),
-                                                                    ),
-                                                                ),
-                                                            )
-                                                            .border(
-                                                                width = 0.5.dp,
-                                                                color = iconTint.copy(alpha = if (colors.isDark) 0.26f else 0.18f),
-                                                                shape = iconShape,
-                                                            ),
+                                                            .background(badgeBrush),
                                                         contentAlignment = Alignment.Center,
                                                     ) {
                                                         Icon(

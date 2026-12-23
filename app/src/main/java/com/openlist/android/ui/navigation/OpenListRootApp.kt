@@ -42,7 +42,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.Dns
@@ -1263,13 +1262,13 @@ private fun PadGlassNavigationRail(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             HorizontalDivider(
                 thickness = 0.5.dp,
-                color = colors.separator.copy(alpha = 0.55f),
-                modifier = Modifier.padding(horizontal = 6.dp),
+                color = colors.separator.copy(alpha = if (colors.isDark) 0.22f else 0.12f),
+                modifier = Modifier.padding(horizontal = 10.dp),
             )
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             PadRailItem(
                 tab = RootTab.SETTINGS,
@@ -1288,7 +1287,12 @@ private fun PadRailItem(
 ) {
     val colors = LocalOpenListColors.current
     val rimBrush = rememberGlassRimBrush(colors)
-    val capsuleShape = RoundedCornerShape(15.dp)
+    val capsuleShape = RoundedCornerShape(16.dp)
+    val activePillFill = if (colors.isDark) {
+        Color.White.copy(alpha = 0.13f)
+    } else {
+        Color.White.copy(alpha = 0.80f)
+    }
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -1311,7 +1315,7 @@ private fun PadRailItem(
             .then(
                 if (selected) {
                     Modifier.shadow(
-                        elevation = if (colors.isDark) 4.dp else 3.dp,
+                        elevation = 3.dp,
                         shape = capsuleShape,
                         clip = false,
                         ambientColor = colors.glassShadow,
@@ -1322,14 +1326,10 @@ private fun PadRailItem(
                 },
             )
             .clip(capsuleShape)
-            .background(
-                if (selected) colors.glassActivePill else Color.Transparent,
-            )
+            .background(if (selected) activePillFill else Color.Transparent)
             .then(
                 if (selected) {
-                    Modifier
-                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.08f))
-                        .border(width = 0.75.dp, brush = rimBrush, shape = capsuleShape)
+                    Modifier.border(width = 0.65.dp, brush = rimBrush, shape = capsuleShape)
                 } else {
                     Modifier
                 },
@@ -1380,7 +1380,15 @@ private fun PadGlassSidebar(
 ) {
     val colors = LocalOpenListColors.current
     val rimBrush = rememberGlassRimBrush(colors)
-    val panelShape = RoundedCornerShape(24.dp)
+    // Concentric corner law: 26dp outer panel with 12dp inner padding -> 14dp interactive pills/rows
+    val panelShape = RoundedCornerShape(26.dp)
+    val rowShape = RoundedCornerShape(14.dp)
+    val activePillFill = if (colors.isDark) {
+        Color.White.copy(alpha = 0.13f)
+    } else {
+        Color.White.copy(alpha = 0.80f)
+    }
+    val sectionHeaderColor = colors.secondaryLabel.copy(alpha = 0.72f)
     val activeHostSubtitle = remember(activeServer.id, activeServer.baseUrlString, activeServer.name, activeServer.siteTitle) {
         activeServer.hostLabel()
     }
@@ -1410,7 +1418,7 @@ private fun PadGlassSidebar(
                 .fillMaxSize()
                 .padding(horizontal = 12.dp, vertical = 14.dp),
         ) {
-            // Brand Header with online host indicator & collapse toggle (zero OpenList/OpenList duplication)
+            // Brand Header with online host indicator & luminous specular collapse toggle
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1424,15 +1432,15 @@ private fun PadGlassSidebar(
                     contentDescription = "OpenList",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(36.dp)
                         .shadow(
                             elevation = 5.dp,
                             shape = brandShape,
-                            ambientColor = colors.accent.copy(alpha = 0.25f),
-                            spotColor = colors.accent.copy(alpha = 0.25f),
+                            ambientColor = colors.accent.copy(alpha = 0.22f),
+                            spotColor = colors.accent.copy(alpha = 0.22f),
                         )
                         .clip(brandShape)
-                        .border(width = 0.75.dp, brush = rimBrush, shape = brandShape),
+                        .border(width = 0.65.dp, brush = rimBrush, shape = brandShape),
                 )
 
                 Column(
@@ -1473,18 +1481,18 @@ private fun PadGlassSidebar(
                     }
                 }
 
-                // Subtle collapse-sidebar toggle button
+                // Luminous specular collapse-sidebar button (zero dark-gray wireframe border)
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(32.dp)
                         .clip(CircleShape)
                         .background(
                             if (colors.isDark) Color.White.copy(alpha = 0.08f)
-                            else Color.Black.copy(alpha = 0.05f),
+                            else Color.White.copy(alpha = 0.52f),
                         )
                         .border(
-                            width = 0.5.dp,
-                            color = colors.separator.copy(alpha = 0.65f),
+                            width = 0.65.dp,
+                            brush = rimBrush,
                             shape = CircleShape,
                         )
                         .clickable(onClick = onCollapseSidebar),
@@ -1499,9 +1507,9 @@ private fun PadGlassSidebar(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
-            // Scrollable middle body: Browse -> Servers -> Personal Favorites
+            // Scrollable middle body: Browse -> Servers -> Personal Favorites (only when populated)
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -1511,11 +1519,11 @@ private fun PadGlassSidebar(
                 Text(
                     text = "浏览",
                     style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.5.sp,
+                        letterSpacing = 0.2.sp,
                     ),
-                    color = colors.tertiaryLabel,
+                    color = sectionHeaderColor,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                 )
 
@@ -1530,83 +1538,87 @@ private fun PadGlassSidebar(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(16.dp))
 
-                // Section 2: Servers quick-switch with count badge
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "服务器",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.5.sp,
-                        ),
-                        color = colors.tertiaryLabel,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(
-                                if (colors.isDark) Color.White.copy(alpha = 0.08f)
-                                else Color.Black.copy(alpha = 0.06f),
-                            )
-                            .padding(horizontal = 7.dp, vertical = 1.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "${servers.size}",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            ),
-                            color = colors.tertiaryLabel,
-                            maxLines = 1,
-                        )
-                    }
-                }
+                // Section 2: Servers quick-switch (clean Apple header, unified floating white selection pill)
+                Text(
+                    text = "服务器",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.2.sp,
+                    ),
+                    color = sectionHeaderColor,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
 
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     servers.forEach { srv ->
                         val isActive = srv.id == activeServer.id
-                        val rowShape = RoundedCornerShape(11.dp)
                         val hostCaption = remember(srv.id, srv.baseUrlString, srv.name, srv.siteTitle, srv.authMode) {
                             val host = srv.hostLabel()
                             if (!host.equals(srv.displayName, ignoreCase = true)) host
                             else srv.authMode.displayName
                         }
+                        val interactionSource = remember(srv.id) { MutableInteractionSource() }
+                        val pressed by interactionSource.collectIsPressedAsState()
+                        val scale by animateFloatAsState(
+                            targetValue = if (pressed) 0.97f else 1f,
+                            animationSpec = spring(stiffness = Spring.StiffnessMedium, dampingRatio = 0.74f),
+                            label = "server_row_scale_${srv.id}",
+                        )
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 38.dp)
-                                .clip(rowShape)
-                                .background(
-                                    if (isActive) colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.09f)
-                                    else Color.Transparent,
+                                .heightIn(min = 42.dp)
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                }
+                                .then(
+                                    if (isActive) {
+                                        Modifier.shadow(
+                                            elevation = 3.dp,
+                                            shape = rowShape,
+                                            clip = false,
+                                            ambientColor = colors.glassShadow,
+                                            spotColor = colors.glassShadow,
+                                        )
+                                    } else {
+                                        Modifier
+                                    },
                                 )
-                                .clickable { onSelectServer(srv.id) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .clip(rowShape)
+                                .background(if (isActive) activePillFill else Color.Transparent)
+                                .then(
+                                    if (isActive) {
+                                        Modifier.border(width = 0.65.dp, brush = rimBrush, shape = rowShape)
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .clickable(
+                                    interactionSource = interactionSource,
+                                    indication = null,
+                                    onClick = { onSelectServer(srv.id) },
+                                )
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Dns,
                                 contentDescription = null,
                                 tint = if (isActive) colors.accent else colors.secondaryLabel,
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(17.dp),
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = srv.displayName,
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         fontSize = 13.5.sp,
-                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
                                     ),
                                     color = if (isActive) colors.label else colors.secondaryLabel,
                                     maxLines = 1,
@@ -1631,16 +1643,16 @@ private fun PadGlassSidebar(
                         }
                     }
 
-                    // Compact subtle "+ 添加服务器" action row
+                    // Concentric "+ 添加服务器" action row
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 36.dp)
-                            .clip(RoundedCornerShape(11.dp))
+                            .heightIn(min = 38.dp)
+                            .clip(rowShape)
                             .clickable(onClick = onAddServer)
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 11.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Add,
@@ -1661,61 +1673,32 @@ private fun PadGlassSidebar(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                // Section 3: Personal Favorites (rendered ONLY when favorites exist — zero empty wireframe box)
+                if (favoriteFolders.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(16.dp))
 
-                // Section 3: Personal Favorites (always populated with rows or subtle discovery hint)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
                     Text(
                         text = "个人收藏",
                         style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.5.sp,
+                            letterSpacing = 0.2.sp,
                         ),
-                        color = colors.tertiaryLabel,
-                        modifier = Modifier.weight(1f),
+                        color = sectionHeaderColor,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
-                    if (favoriteFolders.isNotEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(
-                                    if (colors.isDark) Color.White.copy(alpha = 0.08f)
-                                    else Color.Black.copy(alpha = 0.06f),
-                                )
-                                .padding(horizontal = 7.dp, vertical = 1.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "${favoriteFolders.size}",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                                color = colors.tertiaryLabel,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
 
-                if (favoriteFolders.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         favoriteFolders.forEach { fav ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 36.dp)
-                                    .clip(RoundedCornerShape(11.dp))
+                                    .heightIn(min = 38.dp)
+                                    .clip(rowShape)
                                     .clickable { onOpenFavoriteFolder(fav.path) }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    .padding(horizontal = 11.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Star,
@@ -1734,53 +1717,17 @@ private fun PadGlassSidebar(
                             }
                         }
                     }
-                } else {
-                    val hintShape = RoundedCornerShape(12.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 2.dp, vertical = 2.dp)
-                            .clip(hintShape)
-                            .background(
-                                if (colors.isDark) Color.White.copy(alpha = 0.04f)
-                                else Color.Black.copy(alpha = 0.03f),
-                            )
-                            .border(
-                                width = 0.5.dp,
-                                color = colors.separator.copy(alpha = 0.45f),
-                                shape = hintShape,
-                            )
-                            .padding(horizontal = 10.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.BookmarkBorder,
-                            contentDescription = null,
-                            tint = colors.tertiaryLabel,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "长按文件夹可添加到收藏",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontSize = 12.sp,
-                                lineHeight = 16.sp,
-                            ),
-                            color = colors.tertiaryLabel,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
                 }
             }
 
-            // Pinned Bottom Footer: Settings + Compact App Version & Privacy Lock Indicator
-            Spacer(modifier = Modifier.height(8.dp))
+            // Pinned Bottom Footer: whisper-soft inset divider + Settings + App Version & Privacy Lock Indicator
+            Spacer(modifier = Modifier.height(10.dp))
             HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp),
                 thickness = 0.5.dp,
-                color = colors.separator.copy(alpha = 0.65f),
+                color = colors.separator.copy(alpha = if (colors.isDark) 0.22f else 0.12f),
             )
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             SidebarNavItemRow(
                 label = RootTab.SETTINGS.sidebarLabel,
@@ -1845,7 +1792,12 @@ private fun SidebarNavItemRow(
 ) {
     val colors = LocalOpenListColors.current
     val rimBrush = rememberGlassRimBrush(colors)
-    val pillShape = RoundedCornerShape(13.dp)
+    val pillShape = RoundedCornerShape(14.dp)
+    val activePillFill = if (colors.isDark) {
+        Color.White.copy(alpha = 0.13f)
+    } else {
+        Color.White.copy(alpha = 0.80f)
+    }
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -1868,7 +1820,7 @@ private fun SidebarNavItemRow(
             .then(
                 if (selected) {
                     Modifier.shadow(
-                        elevation = if (colors.isDark) 4.dp else 3.dp,
+                        elevation = 3.dp,
                         shape = pillShape,
                         clip = false,
                         ambientColor = colors.glassShadow,
@@ -1879,14 +1831,10 @@ private fun SidebarNavItemRow(
                 },
             )
             .clip(pillShape)
-            .background(
-                if (selected) colors.glassActivePill else Color.Transparent,
-            )
+            .background(if (selected) activePillFill else Color.Transparent)
             .then(
                 if (selected) {
-                    Modifier
-                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.08f))
-                        .border(width = 0.75.dp, brush = rimBrush, shape = pillShape)
+                    Modifier.border(width = 0.65.dp, brush = rimBrush, shape = pillShape)
                 } else {
                     Modifier
                 },

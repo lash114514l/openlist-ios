@@ -11,7 +11,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,10 +27,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
@@ -108,7 +103,6 @@ import com.openlist.android.service.AudioTrackItem
 import com.openlist.android.service.ExternalPlayerLauncher
 import com.openlist.android.ui.browser.FileFormatIconBadge
 import com.openlist.android.ui.browser.FileThumbnailCard
-import com.openlist.android.ui.theme.AdaptiveLayoutMath
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.GlassCircle
@@ -123,6 +117,7 @@ import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.PadFloatingToolbar
 import com.openlist.android.ui.theme.PadSidebarToggleButton
 import com.openlist.android.ui.theme.ReadableContentContainer
+import com.openlist.android.ui.theme.SpecularCard
 import com.openlist.android.ui.theme.liquidGlass
 import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.CancellationException
@@ -134,7 +129,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.roundToInt
 
 private const val SEARCH_DEBOUNCE_MS = 320L
 private const val SEARCH_PAGE_SIZE = 60
@@ -719,7 +713,7 @@ fun GlobalSearchScreen(
         content = {
             AmbientGlassBackground()
 
-            // Results list / adaptive grid scrolling underneath floating Liquid Glass header
+            // Results list scrolling underneath floating Liquid Glass header
             when {
                 query.trim().isEmpty() -> {
                     Box(
@@ -733,12 +727,7 @@ fun GlobalSearchScreen(
                             ),
                         contentAlignment = Alignment.Center,
                     ) {
-                        GlassCard(
-                            modifier = Modifier
-                                .widthIn(max = 420.dp)
-                                .fillMaxWidth(),
-                            cornerRadius = 22.dp,
-                        ) {
+                        val emptyQueryContent: @Composable () -> Unit = {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -774,6 +763,25 @@ fun GlobalSearchScreen(
                                 )
                             }
                         }
+                        if (layoutInfo.isTabletOrWide) {
+                            SpecularCard(
+                                modifier = Modifier
+                                    .widthIn(max = 420.dp)
+                                    .fillMaxWidth(),
+                                cornerRadius = 20.dp,
+                            ) {
+                                emptyQueryContent()
+                            }
+                        } else {
+                            GlassCard(
+                                modifier = Modifier
+                                    .widthIn(max = 420.dp)
+                                    .fillMaxWidth(),
+                                cornerRadius = 22.dp,
+                            ) {
+                                emptyQueryContent()
+                            }
+                        }
                     }
                 }
                 mergedResults.isEmpty() && !isSearching -> {
@@ -788,7 +796,7 @@ fun GlobalSearchScreen(
                             ),
                         contentAlignment = Alignment.Center,
                     ) {
-                        GlassCard(cornerRadius = 20.dp) {
+                        val noResultsContent: @Composable () -> Unit = {
                             Column(
                                 modifier = Modifier.padding(horizontal = 26.dp, vertical = 22.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -810,83 +818,74 @@ fun GlobalSearchScreen(
                                 }
                             }
                         }
+                        if (layoutInfo.isTabletOrWide) {
+                            SpecularCard(cornerRadius = 20.dp) {
+                                noResultsContent()
+                            }
+                        } else {
+                            GlassCard(cornerRadius = 20.dp) {
+                                noResultsContent()
+                            }
+                        }
                     }
                 }
                 else -> {
-                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                        val availableWidthDp = maxWidth.value.roundToInt()
-                        val cols = AdaptiveLayoutMath.cardListColumns(availableWidthDp)
-                        val vaultCount = remember(mergedResults) { mergedResults.count { it.isFromVaultIndex } }
+                    val vaultCount = remember(mergedResults) { mergedResults.count { it.isFromVaultIndex } }
 
-                        if (cols >= 2) {
-                            LazyVerticalGrid(
-                                columns = GridCells.Fixed(cols),
+                    if (layoutInfo.isTabletOrWide) {
+                        ReadableContentContainer(
+                            maxWidth = 920.dp,
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            LazyColumn(
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(
                                     start = layoutInfo.contentHorizontalPadding,
                                     end = layoutInfo.contentHorizontalPadding,
-                                    top = headerHeightDp + 8.dp,
+                                    top = headerHeightDp + 6.dp,
                                     bottom = effectiveBottomPadding,
                                 ),
-                                horizontalArrangement = Arrangement.spacedBy(if (layoutInfo.isTabletOrWide) 16.dp else 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(if (layoutInfo.isTabletOrWide) 16.dp else 12.dp),
                             ) {
-                                item(span = { GridItemSpan(maxLineSpan) }, key = "search_count") {
+                                item(key = "search_count") {
                                     SearchResultCountBanner(
                                         totalResults = mergedResults.size,
                                         vaultCount = vaultCount,
                                     )
+                                    Spacer(modifier = Modifier.height(6.dp))
                                 }
 
-                                items(items = mergedResults, key = { it.id }) { node ->
-                                    val isOffline = node.fullPath in offlinePathSet
-                                    val isFav = FavoriteItem.makeId(server.id, node.isDir, node.fullPath) in favoriteKeySet
-                                    SearchResultGlassCard(
-                                        container = container,
-                                        server = server,
-                                        node = node,
-                                        isFavorite = isFav,
-                                        isOffline = isOffline,
-                                        onClick = { openNode(node) },
-                                        onLongClick = { actionTarget = node },
-                                    )
-                                }
-
-                                if (hasMoreRemote) {
-                                    item(span = { GridItemSpan(maxLineSpan) }, key = "load_more") {
-                                        SearchLoadMoreFooter(
-                                            isLoadingMore = isLoadingMore,
-                                            shownCount = remoteResults.size,
-                                            totalCount = remoteTotal,
-                                            onLoadMore = { loadMoreRemote() },
-                                        )
+                                if (mergedResults.size <= 150) {
+                                    item(key = "pad_grouped_results_card") {
+                                        SpecularCard(
+                                            cornerRadius = 20.dp,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            mergedResults.forEachIndexed { idx, node ->
+                                                val isOffline = node.fullPath in offlinePathSet
+                                                val isFav = FavoriteItem.makeId(server.id, node.isDir, node.fullPath) in favoriteKeySet
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .combinedClickable(
+                                                            onClick = { openNode(node) },
+                                                            onLongClick = { actionTarget = node },
+                                                        ),
+                                                ) {
+                                                    SearchResultRowContent(
+                                                        container = container,
+                                                        server = server,
+                                                        node = node,
+                                                        isFavorite = isFav,
+                                                        isOffline = isOffline,
+                                                    )
+                                                }
+                                                if (idx < mergedResults.lastIndex) {
+                                                    IosHairlineDivider(startIndent = 70.dp)
+                                                }
+                                            }
+                                        }
                                     }
-                                }
-                            }
-                        } else {
-                            val listHorizontalPad = if (layoutInfo.isTabletOrWide) {
-                                layoutInfo.contentHorizontalPadding
-                            } else {
-                                14.dp
-                            }
-                            val listContent: @Composable () -> Unit = {
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(
-                                        start = listHorizontalPad,
-                                        end = listHorizontalPad,
-                                        top = headerHeightDp + 6.dp,
-                                        bottom = effectiveBottomPadding,
-                                    ),
-                                ) {
-                                    item(key = "search_count") {
-                                        SearchResultCountBanner(
-                                            totalResults = mergedResults.size,
-                                            vaultCount = vaultCount,
-                                        )
-                                        Spacer(modifier = Modifier.height(6.dp))
-                                    }
-
+                                } else {
                                     itemsIndexed(items = mergedResults, key = { _, it -> it.id }) { idx, node ->
                                         val isOffline = node.fullPath in offlinePathSet
                                         val isFav = FavoriteItem.makeId(server.id, node.isDir, node.fullPath) in favoriteKeySet
@@ -902,28 +901,63 @@ fun GlobalSearchScreen(
                                             onLongClick = { actionTarget = node },
                                         )
                                     }
+                                }
 
-                                    if (hasMoreRemote) {
-                                        item(key = "load_more") {
-                                            SearchLoadMoreFooter(
-                                                isLoadingMore = isLoadingMore,
-                                                shownCount = remoteResults.size,
-                                                totalCount = remoteTotal,
-                                                onLoadMore = { loadMoreRemote() },
-                                            )
-                                        }
+                                if (hasMoreRemote) {
+                                    item(key = "load_more") {
+                                        SearchLoadMoreFooter(
+                                            isLoadingMore = isLoadingMore,
+                                            shownCount = remoteResults.size,
+                                            totalCount = remoteTotal,
+                                            onLoadMore = { loadMoreRemote() },
+                                        )
                                     }
                                 }
                             }
-                            if (layoutInfo.isTabletOrWide) {
-                                ReadableContentContainer(
-                                    maxWidth = 920.dp,
-                                    modifier = Modifier.fillMaxSize(),
-                                ) {
-                                    listContent()
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(
+                                start = 14.dp,
+                                end = 14.dp,
+                                top = headerHeightDp + 6.dp,
+                                bottom = effectiveBottomPadding,
+                            ),
+                        ) {
+                            item(key = "search_count") {
+                                SearchResultCountBanner(
+                                    totalResults = mergedResults.size,
+                                    vaultCount = vaultCount,
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
+
+                            itemsIndexed(items = mergedResults, key = { _, it -> it.id }) { idx, node ->
+                                val isOffline = node.fullPath in offlinePathSet
+                                val isFav = FavoriteItem.makeId(server.id, node.isDir, node.fullPath) in favoriteKeySet
+                                SearchResultGroupedRow(
+                                    container = container,
+                                    server = server,
+                                    node = node,
+                                    isFavorite = isFav,
+                                    isOffline = isOffline,
+                                    isFirst = idx == 0,
+                                    isLast = idx == mergedResults.lastIndex,
+                                    onClick = { openNode(node) },
+                                    onLongClick = { actionTarget = node },
+                                )
+                            }
+
+                            if (hasMoreRemote) {
+                                item(key = "load_more") {
+                                    SearchLoadMoreFooter(
+                                        isLoadingMore = isLoadingMore,
+                                        shownCount = remoteResults.size,
+                                        totalCount = remoteTotal,
+                                        onLoadMore = { loadMoreRemote() },
+                                    )
                                 }
-                            } else {
-                                listContent()
                             }
                         }
                     }
@@ -1233,33 +1267,6 @@ private fun SearchResultCountBanner(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SearchResultGlassCard(
-    container: AppContainer,
-    server: ServerConfig,
-    node: SearchResultNode,
-    isFavorite: Boolean,
-    isOffline: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-) {
-    GlassCard(
-        cornerRadius = 16.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-    ) {
-        SearchResultRowContent(
-            container = container,
-            server = server,
-            node = node,
-            isFavorite = isFavorite,
-            isOffline = isOffline,
-        )
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
 private fun SearchResultGroupedRow(
     container: AppContainer,
     server: ServerConfig,
@@ -1273,7 +1280,7 @@ private fun SearchResultGroupedRow(
 ) {
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
-    val cornerRadius = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp
+    val cornerRadius = if (layoutInfo.isTabletOrWide) 20.dp else 18.dp
     val shape = RoundedCornerShape(
         topStart = if (isFirst) cornerRadius else 0.dp,
         topEnd = if (isFirst) cornerRadius else 0.dp,
@@ -1281,12 +1288,17 @@ private fun SearchResultGroupedRow(
         bottomEnd = if (isLast) cornerRadius else 0.dp,
     )
     val rimBrush = rememberGlassRimBrush(colors)
+    val rowSurfaceColor = if (layoutInfo.isTabletOrWide) {
+        if (colors.isDark) Color(0xB31C1E26) else Color.White.copy(alpha = 0.78f)
+    } else {
+        colors.glassSurface
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(colors.glassSurface)
+            .background(rowSurfaceColor)
             .then(
                 if (layoutInfo.isTabletOrWide) {
                     Modifier
@@ -1304,7 +1316,7 @@ private fun SearchResultGroupedRow(
             isOffline = isOffline,
         )
         if (!isLast) {
-            IosHairlineDivider(startIndent = if (layoutInfo.isTabletOrWide) 64.dp else 74.dp)
+            IosHairlineDivider(startIndent = if (layoutInfo.isTabletOrWide) 70.dp else 74.dp)
         }
     }
 }
@@ -1320,16 +1332,17 @@ private fun SearchResultRowContent(
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
     val obj = remember(node) { node.toObject() }
-    val badgeSize = if (layoutInfo.isTabletOrWide) 36.dp else 48.dp
-    val badgeCorner = if (layoutInfo.isTabletOrWide) 9.dp else 11.dp
+    val badgeSize = if (layoutInfo.isTabletOrWide) 38.dp else 48.dp
+    val badgeCorner = if (layoutInfo.isTabletOrWide) 10.dp else 11.dp
     val rowHorizPad = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp
+    val rowSpacing = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = rowHorizPad, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(rowSpacing),
     ) {
         if (node.isDir) {
             FileFormatIconBadge(obj = obj, size = badgeSize)

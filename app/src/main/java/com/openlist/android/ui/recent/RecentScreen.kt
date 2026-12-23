@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -100,7 +99,9 @@ import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.PadFloatingToolbar
+import com.openlist.android.ui.theme.SpecularCard
 import com.openlist.android.ui.theme.rememberGlassRimBrush
+import com.openlist.android.ui.theme.specularCard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -558,7 +559,6 @@ private fun HistorySegmentList(
         val cols = AdaptiveLayoutMath.cardListColumns(maxWidth.value.roundToInt())
         val gridSpacing = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp
         val singleColPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
-        val cardCorner = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp
 
         if (cols >= 2) {
             LazyVerticalGrid(
@@ -592,18 +592,35 @@ private fun HistorySegmentList(
                     val matchedServer = serverById[item.serverId]
                     val localFile = container.offlineManager.localFileFast(item.serverId, item.path)
                         ?.takeIf { it.exists() }
-                    GlassCard(
-                        cornerRadius = 16.dp,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        HistoryRowContent(
-                            container = container,
-                            item = item,
-                            matchedServer = matchedServer,
-                            localOfflineFile = localFile,
-                            onOpen = { onOpen(item, matchedServer, localFile) },
-                            onDelete = { onDelete(item) },
-                        )
+                    if (layoutInfo.isTabletOrWide) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .specularCard(cornerRadius = 20.dp),
+                        ) {
+                            HistoryRowContent(
+                                container = container,
+                                item = item,
+                                matchedServer = matchedServer,
+                                localOfflineFile = localFile,
+                                onOpen = { onOpen(item, matchedServer, localFile) },
+                                onDelete = { onDelete(item) },
+                            )
+                        }
+                    } else {
+                        GlassCard(
+                            cornerRadius = 18.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            HistoryRowContent(
+                                container = container,
+                                item = item,
+                                matchedServer = matchedServer,
+                                localOfflineFile = localFile,
+                                onOpen = { onOpen(item, matchedServer, localFile) },
+                                onDelete = { onDelete(item) },
+                            )
+                        }
                     }
                 }
             }
@@ -638,24 +655,48 @@ private fun HistorySegmentList(
                             title = if (continueWatching.isNotEmpty()) "全部记录 (${history.size})" else "最近记录 (${history.size})",
                         )
                         Spacer(modifier = Modifier.height(6.dp))
-                        GlassCard(
-                            cornerRadius = cardCorner,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            history.forEachIndexed { index, item ->
-                                val matchedServer = serverById[item.serverId]
-                                val localFile = container.offlineManager.localFileFast(item.serverId, item.path)
-                                    ?.takeIf { it.exists() }
-                                HistoryRowContent(
-                                    container = container,
-                                    item = item,
-                                    matchedServer = matchedServer,
-                                    localOfflineFile = localFile,
-                                    onOpen = { onOpen(item, matchedServer, localFile) },
-                                    onDelete = { onDelete(item) },
-                                )
-                                if (index < history.lastIndex) {
-                                    IosHairlineDivider(startIndent = 104.dp)
+                        if (layoutInfo.isTabletOrWide) {
+                            SpecularCard(
+                                cornerRadius = 20.dp,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                history.forEachIndexed { index, item ->
+                                    val matchedServer = serverById[item.serverId]
+                                    val localFile = container.offlineManager.localFileFast(item.serverId, item.path)
+                                        ?.takeIf { it.exists() }
+                                    HistoryRowContent(
+                                        container = container,
+                                        item = item,
+                                        matchedServer = matchedServer,
+                                        localOfflineFile = localFile,
+                                        onOpen = { onOpen(item, matchedServer, localFile) },
+                                        onDelete = { onDelete(item) },
+                                    )
+                                    if (index < history.lastIndex) {
+                                        IosHairlineDivider(startIndent = 100.dp)
+                                    }
+                                }
+                            }
+                        } else {
+                            GlassCard(
+                                cornerRadius = 18.dp,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                history.forEachIndexed { index, item ->
+                                    val matchedServer = serverById[item.serverId]
+                                    val localFile = container.offlineManager.localFileFast(item.serverId, item.path)
+                                        ?.takeIf { it.exists() }
+                                    HistoryRowContent(
+                                        container = container,
+                                        item = item,
+                                        matchedServer = matchedServer,
+                                        localOfflineFile = localFile,
+                                        onOpen = { onOpen(item, matchedServer, localFile) },
+                                        onDelete = { onDelete(item) },
+                                    )
+                                    if (index < history.lastIndex) {
+                                        IosHairlineDivider(startIndent = 104.dp)
+                                    }
                                 }
                             }
                         }
@@ -710,7 +751,6 @@ private fun ContinueWatchingCard(
 ) {
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
-    val cardCorner = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp
     val obj = remember(item) { item.toObject() }
     val timestampLabel = remember(item.positionSeconds, item.durationSeconds) {
         if (item.durationSeconds > 1.0) {
@@ -720,25 +760,15 @@ private fun ContinueWatchingCard(
         }
     }
 
-    GlassCard(
-        cornerRadius = cardCorner,
-        modifier = Modifier
-            .width(228.dp)
-            .clickable(onClick = onClick),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(topStart = cardCorner, topEnd = cardCorner)),
-        ) {
+    val mediaPreview: @Composable (Modifier, Dp) -> Unit = { previewModifier, innerCorner ->
+        Box(modifier = previewModifier) {
             if (matchedServer != null) {
                 FileThumbnailCard(
                     container = container,
                     server = matchedServer,
                     path = item.path,
                     obj = obj,
-                    cornerRadius = 0.dp,
+                    cornerRadius = innerCorner,
                     showBadges = false,
                     progressRatio = 0.0,
                     modifier = Modifier.fillMaxSize(),
@@ -867,30 +897,88 @@ private fun ContinueWatchingCard(
                 )
             }
         }
+    }
 
+    if (layoutInfo.isTabletOrWide) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+                .width(240.dp)
+                .specularCard(cornerRadius = 20.dp)
+                .clickable(onClick = onClick)
+                .padding(8.dp),
         ) {
-            Text(
-                text = item.name,
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp,
-                ),
-                color = colors.label,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            mediaPreview(
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(12.dp)),
+                12.dp,
             )
-            Text(
-                text = "${item.serverName} · ${Formatters.formatRelativeDate(item.lastOpenedAtMs)}",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                color = colors.secondaryLabel,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                    ),
+                    color = colors.label,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${item.serverName} · ${Formatters.formatRelativeDate(item.lastOpenedAtMs)}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                    color = colors.secondaryLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    } else {
+        GlassCard(
+            cornerRadius = 18.dp,
+            modifier = Modifier
+                .width(228.dp)
+                .clickable(onClick = onClick),
+        ) {
+            mediaPreview(
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)),
+                0.dp,
             )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                    ),
+                    color = colors.label,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${item.serverName} · ${Formatters.formatRelativeDate(item.lastOpenedAtMs)}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                    color = colors.secondaryLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -905,16 +993,23 @@ private fun HistoryRowContent(
     onDelete: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val obj = remember(item) { item.toObject() }
     val canOpen = matchedServer != null || localOfflineFile != null
     val isFinished = item.isVideo && item.progressRatio >= 0.90
+    val thumbCorner = if (layoutInfo.isTabletOrWide) 12.dp else 10.dp
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (canOpen) Modifier.clickable(onClick = onOpen) else Modifier)
             .alpha(if (canOpen) 1f else 0.52f)
-            .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            .padding(
+                start = if (layoutInfo.isTabletOrWide) 8.dp else 12.dp,
+                end = 6.dp,
+                top = if (layoutInfo.isTabletOrWide) 8.dp else 10.dp,
+                bottom = if (layoutInfo.isTabletOrWide) 8.dp else 10.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -926,6 +1021,7 @@ private fun HistoryRowContent(
             progressRatio = item.progressRatio,
             width = 80.dp,
             height = 48.dp,
+            cornerRadius = thumbCorner,
         )
 
         Column(
@@ -990,7 +1086,7 @@ private fun HistoryRowContent(
                             .height(3.dp)
                             .clip(CircleShape),
                         color = if (isFinished) colors.success else colors.accent,
-                        trackColor = colors.separator,
+                        trackColor = colors.separator.copy(alpha = if (colors.isDark) 0.45f else 0.25f),
                     )
                     if (isFinished) {
                         Row(
@@ -1070,7 +1166,6 @@ private fun FavoritesSegmentList(
         val cols = AdaptiveLayoutMath.cardListColumns(maxWidth.value.roundToInt())
         val gridSpacing = if (layoutInfo.isTabletOrWide) 16.dp else 12.dp
         val singleColPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
-        val cardCorner = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp
 
         if (cols >= 2) {
             LazyVerticalGrid(
@@ -1092,18 +1187,35 @@ private fun FavoritesSegmentList(
                     } else {
                         null
                     }
-                    GlassCard(
-                        cornerRadius = 16.dp,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        FavoriteRowContent(
-                            container = container,
-                            fav = fav,
-                            matchedServer = matchedServer,
-                            localOfflineFile = localFile,
-                            onOpen = { onOpen(fav, matchedServer, localFile) },
-                            onDelete = { onDelete(fav) },
-                        )
+                    if (layoutInfo.isTabletOrWide) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .specularCard(cornerRadius = 20.dp),
+                        ) {
+                            FavoriteRowContent(
+                                container = container,
+                                fav = fav,
+                                matchedServer = matchedServer,
+                                localOfflineFile = localFile,
+                                onOpen = { onOpen(fav, matchedServer, localFile) },
+                                onDelete = { onDelete(fav) },
+                            )
+                        }
+                    } else {
+                        GlassCard(
+                            cornerRadius = 18.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            FavoriteRowContent(
+                                container = container,
+                                fav = fav,
+                                matchedServer = matchedServer,
+                                localOfflineFile = localFile,
+                                onOpen = { onOpen(fav, matchedServer, localFile) },
+                                onDelete = { onDelete(fav) },
+                            )
+                        }
                     }
                 }
             }
@@ -1121,28 +1233,56 @@ private fun FavoritesSegmentList(
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SectionLabelRow(title = "已收藏 (${favorites.size})")
                         Spacer(modifier = Modifier.height(6.dp))
-                        GlassCard(
-                            cornerRadius = cardCorner,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            favorites.forEachIndexed { index, fav ->
-                                val matchedServer = serverById[fav.serverId]
-                                val localFile = if (!fav.isFolder) {
-                                    container.offlineManager.localFileFast(fav.serverId, fav.path)
-                                        ?.takeIf { it.exists() }
-                                } else {
-                                    null
+                        if (layoutInfo.isTabletOrWide) {
+                            SpecularCard(
+                                cornerRadius = 20.dp,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                favorites.forEachIndexed { index, fav ->
+                                    val matchedServer = serverById[fav.serverId]
+                                    val localFile = if (!fav.isFolder) {
+                                        container.offlineManager.localFileFast(fav.serverId, fav.path)
+                                            ?.takeIf { it.exists() }
+                                    } else {
+                                        null
+                                    }
+                                    FavoriteRowContent(
+                                        container = container,
+                                        fav = fav,
+                                        matchedServer = matchedServer,
+                                        localOfflineFile = localFile,
+                                        onOpen = { onOpen(fav, matchedServer, localFile) },
+                                        onDelete = { onDelete(fav) },
+                                    )
+                                    if (index < favorites.lastIndex) {
+                                        IosHairlineDivider(startIndent = 96.dp)
+                                    }
                                 }
-                                FavoriteRowContent(
-                                    container = container,
-                                    fav = fav,
-                                    matchedServer = matchedServer,
-                                    localOfflineFile = localFile,
-                                    onOpen = { onOpen(fav, matchedServer, localFile) },
-                                    onDelete = { onDelete(fav) },
-                                )
-                                if (index < favorites.lastIndex) {
-                                    IosHairlineDivider(startIndent = 100.dp)
+                            }
+                        } else {
+                            GlassCard(
+                                cornerRadius = 18.dp,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                favorites.forEachIndexed { index, fav ->
+                                    val matchedServer = serverById[fav.serverId]
+                                    val localFile = if (!fav.isFolder) {
+                                        container.offlineManager.localFileFast(fav.serverId, fav.path)
+                                            ?.takeIf { it.exists() }
+                                    } else {
+                                        null
+                                    }
+                                    FavoriteRowContent(
+                                        container = container,
+                                        fav = fav,
+                                        matchedServer = matchedServer,
+                                        localOfflineFile = localFile,
+                                        onOpen = { onOpen(fav, matchedServer, localFile) },
+                                        onDelete = { onDelete(fav) },
+                                    )
+                                    if (index < favorites.lastIndex) {
+                                        IosHairlineDivider(startIndent = 100.dp)
+                                    }
                                 }
                             }
                         }
@@ -1163,15 +1303,22 @@ private fun FavoriteRowContent(
     onDelete: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val layoutInfo = LocalWindowLayoutInfo.current
     val obj = remember(fav) { fav.toObject() }
     val canOpen = if (fav.isFolder) matchedServer != null else (matchedServer != null || localOfflineFile != null)
+    val thumbCorner = if (layoutInfo.isTabletOrWide) 12.dp else 10.dp
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (canOpen) Modifier.clickable(onClick = onOpen) else Modifier)
             .alpha(if (canOpen) 1f else 0.52f)
-            .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            .padding(
+                start = if (layoutInfo.isTabletOrWide) 8.dp else 12.dp,
+                end = 6.dp,
+                top = if (layoutInfo.isTabletOrWide) 8.dp else 10.dp,
+                bottom = if (layoutInfo.isTabletOrWide) 8.dp else 10.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -1191,6 +1338,7 @@ private fun FavoriteRowContent(
                 progressRatio = 0.0,
                 width = 76.dp,
                 height = 46.dp,
+                cornerRadius = thumbCorner,
             )
         }
 
@@ -1297,16 +1445,17 @@ private fun RecentThumbnailCell(
     progressRatio: Double,
     width: Dp,
     height: Dp,
+    cornerRadius: Dp = 10.dp,
 ) {
     val colors = LocalOpenListColors.current
-    val shape = RoundedCornerShape(10.dp)
+    val shape = RoundedCornerShape(cornerRadius)
     if (matchedServer != null) {
         FileThumbnailCard(
             container = container,
             server = matchedServer,
             path = path,
             obj = obj,
-            cornerRadius = 10.dp,
+            cornerRadius = cornerRadius,
             showBadges = false,
             progressRatio = progressRatio,
             modifier = Modifier.size(width = width, height = height),

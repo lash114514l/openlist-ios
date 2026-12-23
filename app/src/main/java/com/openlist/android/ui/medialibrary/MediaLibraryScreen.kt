@@ -119,8 +119,10 @@ import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.PadFloatingToolbar
+import com.openlist.android.ui.theme.SpecularCard
 import com.openlist.android.ui.theme.liquidGlass
 import com.openlist.android.ui.theme.rememberGlassRimBrush
+import com.openlist.android.ui.theme.specularCard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -646,7 +648,7 @@ fun MediaLibraryScreen(
                                             ),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        GlassCard(cornerRadius = 20.dp) {
+                                        val emptyScanContent: @Composable () -> Unit = {
                                             Column(
                                                 modifier = Modifier.padding(24.dp),
                                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -661,6 +663,11 @@ fun MediaLibraryScreen(
                                                     Text("重新扫描目录", color = colors.accent, fontWeight = FontWeight.SemiBold)
                                                 }
                                             }
+                                        }
+                                        if (layoutInfo.isTabletOrWide) {
+                                            SpecularCard(cornerRadius = 20.dp) { emptyScanContent() }
+                                        } else {
+                                            GlassCard(cornerRadius = 20.dp) { emptyScanContent() }
                                         }
                                     }
                                 }
@@ -728,12 +735,7 @@ fun MediaLibraryScreen(
                                             ),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        GlassCard(
-                                            modifier = Modifier
-                                                .widthIn(max = 440.dp)
-                                                .fillMaxWidth(),
-                                            cornerRadius = 20.dp,
-                                        ) {
+                                        val errorContent: @Composable () -> Unit = {
                                             Column(
                                                 modifier = Modifier.padding(22.dp),
                                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -755,6 +757,21 @@ fun MediaLibraryScreen(
                                                 }
                                             }
                                         }
+                                        if (layoutInfo.isTabletOrWide) {
+                                            SpecularCard(
+                                                modifier = Modifier
+                                                    .widthIn(max = 440.dp)
+                                                    .fillMaxWidth(),
+                                                cornerRadius = 20.dp,
+                                            ) { errorContent() }
+                                        } else {
+                                            GlassCard(
+                                                modifier = Modifier
+                                                    .widthIn(max = 440.dp)
+                                                    .fillMaxWidth(),
+                                                cornerRadius = 20.dp,
+                                            ) { errorContent() }
+                                        }
                                     }
                                 }
                                 items.isEmpty() -> {
@@ -769,7 +786,7 @@ fun MediaLibraryScreen(
                                             ),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        GlassCard(cornerRadius = 20.dp) {
+                                        val emptyServerContent: @Composable () -> Unit = {
                                             Column(
                                                 modifier = Modifier.padding(24.dp),
                                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -784,6 +801,11 @@ fun MediaLibraryScreen(
                                                     Text("扫描目录文件", color = colors.accent, fontWeight = FontWeight.SemiBold)
                                                 }
                                             }
+                                        }
+                                        if (layoutInfo.isTabletOrWide) {
+                                            SpecularCard(cornerRadius = 20.dp) { emptyServerContent() }
+                                        } else {
+                                            GlassCard(cornerRadius = 20.dp) { emptyServerContent() }
                                         }
                                     }
                                 }
@@ -857,25 +879,22 @@ fun MediaLibraryScreen(
                         }
                     }
 
-                    // Pad docked right Liquid Glass Inspector (padded below floating header)
+                    // Pad docked right SpecularCard Inspector (padded cleanly below floating header)
                     if (showDockedInspector) {
-                        Row(
+                        Box(
                             modifier = Modifier
-                                .width(360.dp)
+                                .width(376.dp)
                                 .fillMaxHeight()
-                                .background(colors.glassSurface)
-                                .padding(top = headerHeightDp),
+                                .padding(
+                                    top = headerHeightDp + 8.dp,
+                                    end = layoutInfo.contentHorizontalPadding,
+                                    bottom = navBarBottom + 16.dp,
+                                ),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .width(0.5.dp)
-                                    .background(colors.separator),
-                            )
                             Column(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight(),
+                                    .fillMaxSize()
+                                    .specularCard(cornerRadius = 20.dp),
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -1120,7 +1139,7 @@ fun MediaLibraryScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp),
-                            cornerRadius = 16.dp,
+                            cornerRadius = if (layoutInfo.isTabletOrWide) 20.dp else 16.dp,
                             tint = colors.accent,
                             useBackdrop = true,
                             elevated = true,
@@ -1167,7 +1186,7 @@ fun MediaLibraryScreen(
                                         .height(3.5.dp)
                                         .clip(CircleShape),
                                     color = colors.accent,
-                                    trackColor = colors.separator,
+                                    trackColor = colors.separator.copy(alpha = if (colors.isDark) 0.45f else 0.25f),
                                 )
                             }
                         }
@@ -1273,112 +1292,143 @@ private fun MediaPosterCard(
     onClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
-    val shape = RoundedCornerShape(16.dp)
-    val defaultRimBrush = rememberGlassRimBrush(colors)
-    val rimBrush = if (isSelected) {
-        Brush.linearGradient(listOf(colors.accent, colors.teal))
-    } else {
-        defaultRimBrush
-    }
+    val layoutInfo = LocalWindowLayoutInfo.current
+    val selectionBrush = Brush.linearGradient(listOf(colors.accent, colors.teal))
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(2f / 3f)
-            .shadow(
-                elevation = if (colors.isDark) 8.dp else 4.dp,
-                shape = shape,
-                ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.32f else 0.10f),
-                spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.32f else 0.10f),
+    val posterInner: @Composable () -> Unit = {
+        Box(modifier = Modifier.fillMaxSize()) {
+            AuthenticatedPosterImage(
+                container = container,
+                server = server,
+                item = item,
+                status = status,
+                modifier = Modifier.fillMaxSize(),
             )
-            .clip(shape)
-            .background(colors.glassSurface)
-            .border(width = if (isSelected) 2.dp else 0.65.dp, brush = rimBrush, shape = shape)
-            .clickable(onClick = onClick),
-    ) {
-        AuthenticatedPosterImage(
-            container = container,
-            server = server,
-            item = item,
-            status = status,
-            modifier = Modifier.fillMaxSize(),
-        )
 
-        // Rating frosted pill in top-trailing corner
-        if (item.rating > 0.0) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(7.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.42f))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.34f), CircleShape)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Star,
-                    contentDescription = null,
-                    tint = Color(0xFFFFD60A),
-                    modifier = Modifier.size(11.dp),
-                )
-                Text(
-                    text = String.format(Locale.US, "%.1f", item.rating),
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    color = Color.White,
-                )
-            }
-        }
-
-        // Frosted bottom gradient metadata overlay
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            Color.Transparent,
-                            Color.Black.copy(alpha = 0.56f),
-                            Color.Black.copy(alpha = 0.84f),
-                        ),
-                    ),
-                )
-                .padding(horizontal = 9.dp, vertical = 8.dp),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = item.displayTitle,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp,
-                        lineHeight = 15.sp,
-                    ),
-                    color = Color.White,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val sub = buildString {
-                    if (item.displayYear.isNotEmpty()) append(item.displayYear)
-                    if (item.fileSize > 0L) {
-                        if (isNotEmpty()) append(" · ")
-                        append(Formatters.formatBytes(item.fileSize))
-                    }
-                }
-                if (sub.isNotEmpty()) {
+            // Rating frosted pill in top-trailing corner
+            if (item.rating > 0.0) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(7.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.42f))
+                        .border(0.5.dp, Color.White.copy(alpha = 0.34f), CircleShape)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Star,
+                        contentDescription = null,
+                        tint = Color(0xFFFFD60A),
+                        modifier = Modifier.size(11.dp),
+                    )
                     Text(
-                        text = sub,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = Color.White.copy(alpha = 0.78f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = String.format(Locale.US, "%.1f", item.rating),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = Color.White,
                     )
                 }
             }
+
+            // Frosted bottom gradient metadata overlay
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.56f),
+                                Color.Black.copy(alpha = 0.84f),
+                            ),
+                        ),
+                    )
+                    .padding(horizontal = 9.dp, vertical = 8.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = item.displayTitle,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            lineHeight = 15.sp,
+                        ),
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val sub = buildString {
+                        if (item.displayYear.isNotEmpty()) append(item.displayYear)
+                        if (item.fileSize > 0L) {
+                            if (isNotEmpty()) append(" · ")
+                            append(Formatters.formatBytes(item.fileSize))
+                        }
+                    }
+                    if (sub.isNotEmpty()) {
+                        Text(
+                            text = sub,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = Color.White.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (layoutInfo.isTabletOrWide) {
+        val outerShape = RoundedCornerShape(20.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f)
+                .specularCard(cornerRadius = 20.dp)
+                .then(
+                    if (isSelected) {
+                        Modifier.border(width = 2.dp, brush = selectionBrush, shape = outerShape)
+                    } else {
+                        Modifier
+                    },
+                )
+                .clickable(onClick = onClick)
+                .padding(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(14.dp)),
+            ) {
+                posterInner()
+            }
+        }
+    } else {
+        val shape = RoundedCornerShape(16.dp)
+        val defaultRimBrush = rememberGlassRimBrush(colors)
+        val rimBrush = if (isSelected) selectionBrush else defaultRimBrush
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f)
+                .shadow(
+                    elevation = if (colors.isDark) 8.dp else 4.dp,
+                    shape = shape,
+                    ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.32f else 0.10f),
+                    spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.32f else 0.10f),
+                )
+                .clip(shape)
+                .background(colors.glassSurface)
+                .border(width = if (isSelected) 2.dp else 0.65.dp, brush = rimBrush, shape = shape)
+                .clickable(onClick = onClick),
+        ) {
+            posterInner()
         }
     }
 }
@@ -1392,87 +1442,118 @@ private fun ScannedMediaCard(
     onClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
-    val shape = RoundedCornerShape(16.dp)
-    val defaultRimBrush = rememberGlassRimBrush(colors)
-    val rimBrush = if (isSelected) {
-        Brush.linearGradient(listOf(colors.accent, colors.teal))
-    } else {
-        defaultRimBrush
-    }
+    val layoutInfo = LocalWindowLayoutInfo.current
+    val selectionBrush = Brush.linearGradient(listOf(colors.accent, colors.teal))
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(3f / 4f)
-            .clip(shape)
-            .background(colors.glassSurface)
-            .border(width = if (isSelected) 2.dp else 0.65.dp, brush = rimBrush, shape = shape)
-            .clickable(onClick = onClick),
-    ) {
-        FileThumbnailCard(
-            container = container,
-            server = server,
-            path = entry.path,
-            obj = entry.obj,
-            cornerRadius = 16.dp,
-            showBadges = false,
-            modifier = Modifier.fillMaxSize(),
-        )
-
-        // Media kind badge top-end
-        val kindIcon = when {
-            entry.obj.isVideo -> Icons.Rounded.Movie
-            entry.obj.isImage -> Icons.Rounded.Image
-            else -> Icons.Rounded.MusicNote
-        }
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(7.dp)
-                .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.42f))
-                .border(0.5.dp, Color.White.copy(alpha = 0.34f), CircleShape)
-                .padding(5.dp),
-        ) {
-            Icon(
-                imageVector = kindIcon,
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(12.dp),
+    val cardInner: @Composable (Dp) -> Unit = { innerCorner ->
+        Box(modifier = Modifier.fillMaxSize()) {
+            FileThumbnailCard(
+                container = container,
+                server = server,
+                path = entry.path,
+                obj = entry.obj,
+                cornerRadius = innerCorner,
+                showBadges = false,
+                modifier = Modifier.fillMaxSize(),
             )
-        }
 
-        // Frosted metadata footer overlay
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f), Color.Black.copy(alpha = 0.86f)),
-                    ),
-                )
-                .padding(horizontal = 9.dp, vertical = 8.dp),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = entry.obj.name,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp,
-                        lineHeight = 15.sp,
-                    ),
-                    color = Color.White,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = Formatters.formatBytes(entry.obj.size),
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = Color.White.copy(alpha = 0.78f),
-                    maxLines = 1,
+            // Media kind badge top-end
+            val kindIcon = when {
+                entry.obj.isVideo -> Icons.Rounded.Movie
+                entry.obj.isImage -> Icons.Rounded.Image
+                else -> Icons.Rounded.MusicNote
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(7.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .border(0.5.dp, Color.White.copy(alpha = 0.34f), CircleShape)
+                    .padding(5.dp),
+            ) {
+                Icon(
+                    imageVector = kindIcon,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp),
                 )
             }
+
+            // Frosted metadata footer overlay
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f), Color.Black.copy(alpha = 0.86f)),
+                        ),
+                    )
+                    .padding(horizontal = 9.dp, vertical = 8.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = entry.obj.name,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            lineHeight = 15.sp,
+                        ),
+                        color = Color.White,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = Formatters.formatBytes(entry.obj.size),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = Color.White.copy(alpha = 0.78f),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+
+    if (layoutInfo.isTabletOrWide) {
+        val outerShape = RoundedCornerShape(20.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(3f / 4f)
+                .specularCard(cornerRadius = 20.dp)
+                .then(
+                    if (isSelected) {
+                        Modifier.border(width = 2.dp, brush = selectionBrush, shape = outerShape)
+                    } else {
+                        Modifier
+                    },
+                )
+                .clickable(onClick = onClick)
+                .padding(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(14.dp)),
+            ) {
+                cardInner(14.dp)
+            }
+        }
+    } else {
+        val shape = RoundedCornerShape(16.dp)
+        val defaultRimBrush = rememberGlassRimBrush(colors)
+        val rimBrush = if (isSelected) selectionBrush else defaultRimBrush
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(3f / 4f)
+                .clip(shape)
+                .background(colors.glassSurface)
+                .border(width = if (isSelected) 2.dp else 0.65.dp, brush = rimBrush, shape = shape)
+                .clickable(onClick = onClick),
+        ) {
+            cardInner(16.dp)
         }
     }
 }
@@ -1498,7 +1579,7 @@ private fun ScannedMediaInspectorContent(
             server = server,
             path = entry.path,
             obj = entry.obj,
-            cornerRadius = 16.dp,
+            cornerRadius = 14.dp,
             showBadges = true,
             modifier = Modifier
                 .fillMaxWidth()

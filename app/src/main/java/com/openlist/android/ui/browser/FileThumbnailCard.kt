@@ -77,7 +77,6 @@ import com.openlist.android.core.util.Formatters
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.preview.previewCacheKey
 import com.openlist.android.ui.theme.LocalOpenListColors
-import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -124,26 +123,27 @@ fun FileFormatIconBadge(
 ) {
     val colors = LocalOpenListColors.current
     val style = rememberFormatStyle(obj)
-    val shape = RoundedCornerShape(size * 0.25f)
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(
-            style.color.copy(alpha = if (colors.isDark) 0.28f else 0.18f),
-            style.color.copy(alpha = if (colors.isDark) 0.10f else 0.06f),
-        ),
-    )
+    val shape = RoundedCornerShape(size * 0.26f)
+    val badgeFill = if (obj.isFolder) {
+        Brush.linearGradient(
+            listOf(
+                Color(0xFF3894FF).copy(alpha = if (colors.isDark) 0.24f else 0.16f),
+                Color(0xFF1FC2D9).copy(alpha = if (colors.isDark) 0.14f else 0.10f),
+            ),
+        )
+    } else {
+        Brush.linearGradient(
+            listOf(
+                style.color.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
+                style.color.copy(alpha = if (colors.isDark) 0.12f else 0.08f),
+            ),
+        )
+    }
     Box(
         modifier = modifier
             .size(size)
             .clip(shape)
-            .background(
-                Brush.linearGradient(
-                    listOf(
-                        style.color.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
-                        style.color.copy(alpha = if (colors.isDark) 0.11f else 0.07f),
-                    ),
-                ),
-            )
-            .border(width = 0.5.dp, brush = rimBrush, shape = shape),
+            .background(badgeFill),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -173,10 +173,8 @@ fun FileThumbnailCard(
     showSizePill: Boolean = false,
     showBorder: Boolean = true,
 ) {
-    val colors = LocalOpenListColors.current
     val settings by container.appState.settings.collectAsState()
     val shape = RoundedCornerShape(cornerRadius)
-    val rimBrush = rememberGlassRimBrush(colors)
 
     val cacheKey = remember(server.id, path, obj.modified, obj.size) {
         container.thumbnailLoader.cacheKey(server.id, path, obj)
@@ -292,7 +290,11 @@ fun FileThumbnailCard(
             .clip(shape)
             .then(
                 if (showBorder) {
-                    Modifier.border(width = 0.5.dp, brush = rimBrush, shape = shape)
+                    Modifier.border(
+                        width = 0.5.dp,
+                        color = Color.White.copy(alpha = 0.25f),
+                        shape = shape,
+                    )
                 } else {
                     Modifier
                 },

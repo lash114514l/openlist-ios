@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -40,7 +41,6 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -84,6 +84,7 @@ import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.GlassCircle
 import com.openlist.android.ui.theme.GlassPill
+import com.openlist.android.ui.theme.GlassSectionHeader
 import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
@@ -96,6 +97,7 @@ import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.PadFloatingToolbar
 import com.openlist.android.ui.theme.PadSidebarToggleButton
 import com.openlist.android.ui.theme.ReadableContentContainer
+import com.openlist.android.ui.theme.SpecularCard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -375,7 +377,6 @@ fun CryptSettingsScreen(
 
     val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
     val readableMaxWidth = if (layoutInfo.isTabletOrWide) 840.dp else Dp.Unspecified
-    val cardCorner = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp
     val bottomClearance = if (!showBackButton && currentAudioTrack != null) 96.dp else 32.dp
     val topBarHeightDp = with(density) {
         if (topBarHeightPx > 0) topBarHeightPx.toDp() else 92.dp
@@ -400,11 +401,7 @@ fun CryptSettingsScreen(
                     // Hero Liquid Glass explanation card
                     item(key = "crypt_intro") {
                         ReadableContentContainer(maxWidth = readableMaxWidth) {
-                            GlassCard(
-                                modifier = Modifier.fillMaxWidth(),
-                                cornerRadius = cardCorner,
-                                tint = colors.brandAccent,
-                            ) {
+                            val introContent: @Composable () -> Unit = {
                                 Column(
                                     modifier = Modifier.padding(16.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -437,13 +434,29 @@ fun CryptSettingsScreen(
                                     )
                                 }
                             }
+                            if (layoutInfo.isTabletOrWide) {
+                                SpecularCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    cornerRadius = 20.dp,
+                                ) {
+                                    introContent()
+                                }
+                            } else {
+                                GlassCard(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    cornerRadius = 18.dp,
+                                    tint = colors.brandAccent,
+                                ) {
+                                    introContent()
+                                }
+                            }
                         }
                     }
 
                     // Import & Manual Config
                     item(key = "crypt_actions") {
                         ReadableContentContainer(maxWidth = readableMaxWidth) {
-                            IosGroupedSection(title = "配置管理") {
+                            CryptSpecularSection(title = "配置管理") {
                                 IosSettingsRow(
                                     icon = Icons.Rounded.CloudDownload,
                                     iconTint = colors.accent,
@@ -484,7 +497,7 @@ fun CryptSettingsScreen(
                     // UCDP Unified Ciphertext Data Plane Telemetry & Controls
                     item(key = "ucdp_telemetry") {
                         ReadableContentContainer(maxWidth = readableMaxWidth) {
-                            IosGroupedSection(
+                            CryptSpecularSection(
                                 title = "UCDP 统一密文数据面遥测与控制",
                                 footer = "浏览和播放加密盘时，已验证的 64 KiB 密文块会持久化在本地稀疏块存储；触发离线下载时可直接零流量复用。文件名索引经本机 AES-256-GCM 加密为 .vidx 文件落盘，锁屏时自动清空内存明文。",
                             ) {
@@ -635,13 +648,24 @@ fun CryptSettingsScreen(
                     if (cryptProfiles.isEmpty()) {
                         item(key = "profiles_empty") {
                             ReadableContentContainer(maxWidth = readableMaxWidth) {
-                                GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = cardCorner) {
-                                    Text(
-                                        text = "尚未配置任何本地解密挂载点。可点击上方「从服务端自动导入」或「手动添加」。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.secondaryLabel,
-                                        modifier = Modifier.padding(16.dp),
-                                    )
+                                if (layoutInfo.isTabletOrWide) {
+                                    SpecularCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
+                                        Text(
+                                            text = "尚未配置任何本地解密挂载点。可点击上方「从服务端自动导入」或「手动添加」。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.secondaryLabel,
+                                            modifier = Modifier.padding(16.dp),
+                                        )
+                                    }
+                                } else {
+                                    GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+                                        Text(
+                                            text = "尚未配置任何本地解密挂载点。可点击上方「从服务端自动导入」或「手动添加」。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.secondaryLabel,
+                                            modifier = Modifier.padding(16.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -848,6 +872,42 @@ fun CryptSettingsScreen(
 }
 
 @Composable
+private fun CryptSpecularSection(
+    title: String? = null,
+    footer: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val layoutInfo = LocalWindowLayoutInfo.current
+    if (layoutInfo.isTabletOrWide) {
+        val colors = LocalOpenListColors.current
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (!title.isNullOrBlank()) {
+                GlassSectionHeader(title = title)
+            }
+            SpecularCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 20.dp,
+                content = content,
+            )
+            if (!footer.isNullOrBlank()) {
+                Text(
+                    text = footer,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.tertiaryLabel,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 7.dp),
+                )
+            }
+        }
+    } else {
+        IosGroupedSection(
+            title = title,
+            footer = footer,
+            content = content,
+        )
+    }
+}
+
+@Composable
 private fun CryptProfileCard(
     profile: CryptProfile,
     serverName: String,
@@ -866,10 +926,7 @@ private fun CryptProfileCard(
         (profile.filenameEncryption.equals("standard", ignoreCase = true) &&
             profile.filenameEncoding.lowercase(Locale.ROOT) !in setOf("base32", "base64"))
 
-    GlassCard(
-        modifier = Modifier.fillMaxWidth(),
-        cornerRadius = if (layoutInfo.isTabletOrWide) 16.dp else 18.dp,
-    ) {
+    val cardContent: @Composable () -> Unit = {
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -927,7 +984,7 @@ private fun CryptProfileCard(
                 )
             }
 
-            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+            IosHairlineDivider(startIndent = 0.dp)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -990,6 +1047,22 @@ private fun CryptProfileCard(
                     Text("删除", color = colors.danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
             }
+        }
+    }
+
+    if (layoutInfo.isTabletOrWide) {
+        SpecularCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = 20.dp,
+        ) {
+            cardContent()
+        }
+    } else {
+        GlassCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = 18.dp,
+        ) {
+            cardContent()
         }
     }
 }

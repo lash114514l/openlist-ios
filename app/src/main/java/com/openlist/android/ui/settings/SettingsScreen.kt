@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -89,6 +90,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -108,6 +110,7 @@ import com.openlist.android.core.util.Formatters
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassBadge
+import com.openlist.android.ui.theme.GlassSectionHeader
 import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
@@ -119,8 +122,9 @@ import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.PadFloatingToolbar
 import com.openlist.android.ui.theme.PadSidebarState
 import com.openlist.android.ui.theme.ReadableContentContainer
+import com.openlist.android.ui.theme.SpecularCard
 import com.openlist.android.ui.theme.WindowWidthTier
-import com.openlist.android.ui.theme.liquidGlass
+import com.openlist.android.ui.theme.rememberGlassRimBrush
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -254,7 +258,7 @@ fun SettingsScreen(
     val enabledCryptCount = remember(cryptProfiles) { cryptProfiles.count { it.isEnabled } }
 
     val serversSection: @Composable () -> Unit = {
-        IosGroupedSection(title = "OPENLIST 服务器") {
+        SettingsSpecularSection(title = "OPENLIST 服务器") {
             servers.forEach { server ->
                 val isActive = server.id == activeServer?.id
                 val hasProbeResult = serverLatencies.containsKey(server.id)
@@ -310,7 +314,7 @@ fun SettingsScreen(
     }
 
     val playbackSection: @Composable () -> Unit = {
-        IosGroupedSection(
+        SettingsSpecularSection(
             title = "播放与画廊",
             footer = "内置 ExoPlayer 支持硬解、软解回退及 UCDP 加密盘直连流式播放；若需调用第三方播放器，可在上方指定默认应用。",
         ) {
@@ -381,7 +385,7 @@ fun SettingsScreen(
     }
 
     val previewSection: @Composable () -> Unit = {
-        IosGroupedSection(
+        SettingsSpecularSection(
             title = "视频封面与预览",
             footer = "支持 PDF、TXT/代码/JSON/Markdown（含 GB18030 与 512 KB 大文件分片）、HTML/SVG 沙箱预览及压缩包在线浏览、本地 ZIP/CBZ 解析与漫画模式。",
         ) {
@@ -495,7 +499,7 @@ fun SettingsScreen(
     }
 
     val privacySection: @Composable (useInnerTwoPane: Boolean) -> Unit = { useInnerTwoPane ->
-        IosGroupedSection(title = "隐私、加密盘与离线存储") {
+        SettingsSpecularSection(title = "隐私、加密盘与离线存储") {
             SettingsSwitchRow(
                 icon = Icons.Rounded.Fingerprint,
                 iconTint = colors.accent,
@@ -677,7 +681,7 @@ fun SettingsScreen(
     }
 
     val aboutSection: @Composable () -> Unit = {
-        IosGroupedSection(title = "诊断与关于") {
+        SettingsSpecularSection(title = "诊断与关于") {
             IosSettingsRow(
                 icon = Icons.Rounded.AutoAwesome,
                 iconTint = colors.purple,
@@ -821,7 +825,7 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxHeight()
                         .width(0.5.dp)
-                        .background(colors.separator),
+                        .background(colors.separator.copy(alpha = if (colors.isDark) 0.24f else 0.14f)),
                 )
 
                 // Right Detail Pane (clear root sidebar state so toggle renders only once in left Settings header)
@@ -1456,17 +1460,27 @@ private fun SettingsCategoryRow(
     val colors = LocalOpenListColors.current
     val rowShape = RoundedCornerShape(14.dp)
     val badgeShape = RoundedCornerShape(8.dp)
+    val rimBrush = rememberGlassRimBrush(colors)
 
     val rowModifier = if (selected) {
         Modifier
             .fillMaxWidth()
-            .liquidGlass(
+            .shadow(
+                elevation = 3.dp,
                 shape = rowShape,
-                tint = colors.accent,
-                clear = false,
-                elevated = false,
-                elevation = if (colors.isDark) 6.dp else 4.dp,
+                clip = false,
+                ambientColor = colors.glassShadow,
+                spotColor = colors.glassShadow,
             )
+            .clip(rowShape)
+            .background(
+                if (colors.isDark) {
+                    Color.White.copy(alpha = 0.13f)
+                } else {
+                    Color.White.copy(alpha = 0.80f)
+                },
+            )
+            .border(width = 0.65.dp, brush = rimBrush, shape = rowShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp)
     } else {
@@ -1554,5 +1568,41 @@ private fun SettingsCategoryRow(
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun SettingsSpecularSection(
+    title: String? = null,
+    footer: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val layoutInfo = LocalWindowLayoutInfo.current
+    if (layoutInfo.isTabletOrWide) {
+        val colors = LocalOpenListColors.current
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (!title.isNullOrBlank()) {
+                GlassSectionHeader(title = title)
+            }
+            SpecularCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 20.dp,
+                content = content,
+            )
+            if (!footer.isNullOrBlank()) {
+                Text(
+                    text = footer,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.tertiaryLabel,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 7.dp),
+                )
+            }
+        }
+    } else {
+        IosGroupedSection(
+            title = title,
+            footer = footer,
+            content = content,
+        )
     }
 }

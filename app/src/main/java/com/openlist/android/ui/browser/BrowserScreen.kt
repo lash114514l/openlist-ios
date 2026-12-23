@@ -137,17 +137,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -195,8 +187,9 @@ import com.openlist.android.ui.theme.LocalPadSidebarState
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.PadFloatingToolbar
 import com.openlist.android.ui.theme.PadSidebarToggleButton
+import com.openlist.android.ui.theme.SpecularCard
 import com.openlist.android.ui.theme.liquidGlass
-import com.openlist.android.ui.theme.rememberGlassRimBrush
+import com.openlist.android.ui.theme.specularCard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -378,91 +371,6 @@ private fun sanitizeProviderName(raw: String?): String? {
     return when (trimmed.lowercase(Locale.ROOT)) {
         "unknown", "none", "null", "n/a" -> null
         else -> trimmed
-    }
-}
-
-private fun Modifier.groupedTableCardBorder(
-    isTopCap: Boolean,
-    isBottomCap: Boolean,
-    cornerRadius: Dp = 16.dp,
-    borderColor: Color,
-    strokeWidth: Dp = 0.75.dp,
-): Modifier = this.drawWithContent {
-    drawContent()
-    val w = size.width
-    val h = size.height
-    if (w <= 0f || h <= 0f) return@drawWithContent
-    val sw = strokeWidth.toPx()
-    val half = sw / 2f
-    val r = cornerRadius.toPx().coerceAtMost(((minOf(w, h) - sw).coerceAtLeast(0f)) / 2f)
-    val stroke = Stroke(width = sw)
-
-    when {
-        isTopCap && isBottomCap -> {
-            drawRoundRect(
-                color = borderColor,
-                topLeft = Offset(half, half),
-                size = Size((w - sw).coerceAtLeast(0f), (h - sw).coerceAtLeast(0f)),
-                cornerRadius = CornerRadius(r, r),
-                style = stroke,
-            )
-        }
-        isTopCap -> {
-            val path = Path().apply {
-                moveTo(half, h)
-                lineTo(half, half + r)
-                arcTo(
-                    rect = Rect(half, half, half + 2f * r, half + 2f * r),
-                    startAngleDegrees = 180f,
-                    sweepAngleDegrees = 90f,
-                    forceMoveTo = false,
-                )
-                lineTo(w - half - r, half)
-                arcTo(
-                    rect = Rect(w - half - 2f * r, half, w - half, half + 2f * r),
-                    startAngleDegrees = 270f,
-                    sweepAngleDegrees = 90f,
-                    forceMoveTo = false,
-                )
-                lineTo(w - half, h)
-            }
-            drawPath(path = path, color = borderColor, style = stroke)
-        }
-        isBottomCap -> {
-            val path = Path().apply {
-                moveTo(half, 0f)
-                lineTo(half, h - half - r)
-                arcTo(
-                    rect = Rect(half, h - half - 2f * r, half + 2f * r, h - half),
-                    startAngleDegrees = 180f,
-                    sweepAngleDegrees = -90f,
-                    forceMoveTo = false,
-                )
-                lineTo(w - half - r, h - half)
-                arcTo(
-                    rect = Rect(w - half - 2f * r, h - half - 2f * r, w - half, h - half),
-                    startAngleDegrees = 90f,
-                    sweepAngleDegrees = -90f,
-                    forceMoveTo = false,
-                )
-                lineTo(w - half, 0f)
-            }
-            drawPath(path = path, color = borderColor, style = stroke)
-        }
-        else -> {
-            drawLine(
-                color = borderColor,
-                start = Offset(half, 0f),
-                end = Offset(half, h),
-                strokeWidth = sw,
-            )
-            drawLine(
-                color = borderColor,
-                start = Offset(w - half, 0f),
-                end = Offset(w - half, h),
-                strokeWidth = sw,
-            )
-        }
     }
 }
 
@@ -1457,9 +1365,10 @@ fun BrowserScreen(
                             }
                         }
                         else -> {
-                            // Phone: iOS Inset-Grouped Glass List | Pad: macOS Finder / iPadOS 26 Files Table
+                            // Unified iOS 26 SpecularCard(22.dp) for <= 200 items, virtualized translucent fallback for > 200 items
                             val listHorizontalPad = layoutInfo.contentHorizontalPadding
                             val showWideColumns = layoutInfo.isTabletOrWide && availableWidthDp >= 640
+                            val useUnifiedSpecularCard = displayedObjects.size <= 200
 
                             LazyColumn(
                                 contentPadding = PaddingValues(
@@ -1506,49 +1415,103 @@ fun BrowserScreen(
                                     }
                                 }
 
-                                itemsIndexed(items = displayedObjects, key = { _, it -> it.id }) { idx, obj ->
-                                    val fullPath = PathUtils.join(currentPath, obj.wireName)
-                                    val hist = historyMap[fullPath]
-                                    val isFav = FavoriteItem.makeId(server.id, obj.isFolder, fullPath) in favoriteKeySet
-                                    val isOffline = fullPath in offlinePathSet
-                                    val downloadId = OfflineFileRecord.makeId(server.id, fullPath)
-                                    val activeTask = activeDownloadMap[downloadId]
-                                    val isSelected = obj.id in selectedIds
-                                    val siblingCover = coverPairing.videoToCoverPath[obj.id]
-                                    val isFirst = idx == 0
-                                    val isLast = idx == displayedObjects.lastIndex
+                                if (useUnifiedSpecularCard) {
+                                    item(key = "specular_file_list") {
+                                        SpecularCard(
+                                            cornerRadius = 22.dp,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            displayedObjects.forEachIndexed { idx, obj ->
+                                                val fullPath = PathUtils.join(currentPath, obj.wireName)
+                                                val hist = historyMap[fullPath]
+                                                val isFav = FavoriteItem.makeId(server.id, obj.isFolder, fullPath) in favoriteKeySet
+                                                val isOffline = fullPath in offlinePathSet
+                                                val downloadId = OfflineFileRecord.makeId(server.id, fullPath)
+                                                val activeTask = activeDownloadMap[downloadId]
+                                                val isSelected = obj.id in selectedIds
+                                                val siblingCover = coverPairing.videoToCoverPath[obj.id]
+                                                val isFirst = idx == 0
+                                                val isLast = idx == displayedObjects.lastIndex
 
-                                    BrowserGroupedListRow(
-                                        container = container,
-                                        server = server,
-                                        fullPath = fullPath,
-                                        obj = obj,
-                                        history = hist,
-                                        isFavorite = isFav,
-                                        isOffline = isOffline,
-                                        downloadProgress = activeTask?.progress?.toFloat(),
-                                        isSelecting = isSelecting,
-                                        isSelected = isSelected,
-                                        siblingCoverPath = siblingCover,
-                                        thumbRefreshNonce = thumbRefreshNonce,
-                                        showWideColumns = showWideColumns,
-                                        isPadTableStyle = layoutInfo.isTabletOrWide,
-                                        hasIntegratedHeader = showWideColumns,
-                                        isFirst = isFirst,
-                                        isLast = isLast,
-                                        onClick = {
-                                            if (isSelecting) {
-                                                selectedIds = if (isSelected) selectedIds - obj.id else selectedIds + obj.id
-                                            } else {
-                                                openObject(obj)
+                                                BrowserGroupedListRow(
+                                                    container = container,
+                                                    server = server,
+                                                    fullPath = fullPath,
+                                                    obj = obj,
+                                                    history = hist,
+                                                    isFavorite = isFav,
+                                                    isOffline = isOffline,
+                                                    downloadProgress = activeTask?.progress?.toFloat(),
+                                                    isSelecting = isSelecting,
+                                                    isSelected = isSelected,
+                                                    siblingCoverPath = siblingCover,
+                                                    thumbRefreshNonce = thumbRefreshNonce,
+                                                    showWideColumns = showWideColumns,
+                                                    isPadTableStyle = layoutInfo.isTabletOrWide,
+                                                    insideSpecularCard = true,
+                                                    isFirst = isFirst,
+                                                    isLast = isLast,
+                                                    onClick = {
+                                                        if (isSelecting) {
+                                                            selectedIds = if (isSelected) selectedIds - obj.id else selectedIds + obj.id
+                                                        } else {
+                                                            openObject(obj)
+                                                        }
+                                                    },
+                                                    onLongClick = {
+                                                        if (!isSelecting) {
+                                                            contextMenuTarget = obj
+                                                        }
+                                                    },
+                                                )
                                             }
-                                        },
-                                        onLongClick = {
-                                            if (!isSelecting) {
-                                                contextMenuTarget = obj
-                                            }
-                                        },
-                                    )
+                                        }
+                                    }
+                                } else {
+                                    itemsIndexed(items = displayedObjects, key = { _, it -> it.id }) { idx, obj ->
+                                        val fullPath = PathUtils.join(currentPath, obj.wireName)
+                                        val hist = historyMap[fullPath]
+                                        val isFav = FavoriteItem.makeId(server.id, obj.isFolder, fullPath) in favoriteKeySet
+                                        val isOffline = fullPath in offlinePathSet
+                                        val downloadId = OfflineFileRecord.makeId(server.id, fullPath)
+                                        val activeTask = activeDownloadMap[downloadId]
+                                        val isSelected = obj.id in selectedIds
+                                        val siblingCover = coverPairing.videoToCoverPath[obj.id]
+                                        val isFirst = idx == 0
+                                        val isLast = idx == displayedObjects.lastIndex
+
+                                        BrowserGroupedListRow(
+                                            container = container,
+                                            server = server,
+                                            fullPath = fullPath,
+                                            obj = obj,
+                                            history = hist,
+                                            isFavorite = isFav,
+                                            isOffline = isOffline,
+                                            downloadProgress = activeTask?.progress?.toFloat(),
+                                            isSelecting = isSelecting,
+                                            isSelected = isSelected,
+                                            siblingCoverPath = siblingCover,
+                                            thumbRefreshNonce = thumbRefreshNonce,
+                                            showWideColumns = showWideColumns,
+                                            isPadTableStyle = layoutInfo.isTabletOrWide,
+                                            insideSpecularCard = false,
+                                            isFirst = isFirst,
+                                            isLast = isLast,
+                                            onClick = {
+                                                if (isSelecting) {
+                                                    selectedIds = if (isSelected) selectedIds - obj.id else selectedIds + obj.id
+                                                } else {
+                                                    openObject(obj)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                if (!isSelecting) {
+                                                    contextMenuTarget = obj
+                                                }
+                                            },
+                                        )
+                                    }
                                 }
 
                                 if (readmeText.isNotEmpty()) {
@@ -1984,16 +1947,7 @@ fun BrowserScreen(
                         } else {
                             server.displayName
                         }
-                        val padRootTitle = if (rootPath == "/") rootDisplayLabel else currentFolderTitle
-                        val padRootSubtitle = buildString {
-                            if (!isLoading && displayedObjects.isNotEmpty()) {
-                                append("${displayedObjects.size} 项")
-                            }
-                            if (isCryptDir) {
-                                if (isNotEmpty()) append(" · ")
-                                append(if (isRawCryptRemoteDir) "Crypt 已解密" else "Crypt 挂载")
-                            }
-                        }.ifBlank { null }
+                        val rootDisplayTitle = if (rootPath == "/") rootDisplayLabel else currentFolderTitle
 
                         val padBreadcrumbScroll = rememberScrollState()
                         LaunchedEffect(currentPath, breadcrumbs.size) {
@@ -2003,8 +1957,8 @@ fun BrowserScreen(
                         }
 
                         PadFloatingToolbar(
-                            title = padRootTitle,
-                            subtitle = padRootSubtitle,
+                            title = rootDisplayTitle,
+                            subtitle = null,
                             leading = when {
                                 canGoUp -> {
                                     {
@@ -2123,36 +2077,30 @@ fun BrowserScreen(
                                 null
                             },
                             trailing = {
-                                GlassCapsule(
+                                // Standalone circular Search orb matching iOS 26 floating Liquid Glass
+                                GlassCircle(
+                                    size = 40.dp,
+                                    tint = if (showInlineFilter) colors.accent else null,
                                     chromaticAberration = true,
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                    onClick = {
+                                        showInlineFilter = !showInlineFilter
+                                        if (!showInlineFilter) filterQuery = ""
+                                    },
                                 ) {
-                                    // Compact in-folder search toggle
-                                    Box(
-                                        modifier = Modifier
-                                            .size(32.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (showInlineFilter) {
-                                                    colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.14f)
-                                                } else {
-                                                    Color.Transparent
-                                                },
-                                            )
-                                            .clickable {
-                                                showInlineFilter = !showInlineFilter
-                                                if (!showInlineFilter) filterQuery = ""
-                                            },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Search,
-                                            contentDescription = "搜索当前目录",
-                                            tint = colors.accent,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = Icons.Rounded.Search,
+                                        contentDescription = "搜索当前目录",
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
 
+                                // Refined action capsule cluster (View Toggle | Sort | + | …)
+                                GlassCapsule(
+                                    modifier = Modifier.height(40.dp),
+                                    chromaticAberration = true,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
                                     // View-mode toggle (Grid / List)
                                     Box(
                                         modifier = Modifier
@@ -2176,7 +2124,7 @@ fun BrowserScreen(
                                             },
                                             contentDescription = "切换视图",
                                             tint = colors.accent,
-                                            modifier = Modifier.size(18.dp),
+                                            modifier = Modifier.size(19.dp),
                                         )
                                     }
 
@@ -2193,7 +2141,7 @@ fun BrowserScreen(
                                                 imageVector = Icons.Rounded.SwapVert,
                                                 contentDescription = "排序",
                                                 tint = colors.accent,
-                                                modifier = Modifier.size(18.dp),
+                                                modifier = Modifier.size(19.dp),
                                             )
                                         }
                                         SortDropdownMenuContent()
@@ -2233,7 +2181,7 @@ fun BrowserScreen(
                                                 imageVector = Icons.Rounded.MoreHoriz,
                                                 contentDescription = "更多操作",
                                                 tint = colors.accent,
-                                                modifier = Modifier.size(18.dp),
+                                                modifier = Modifier.size(19.dp),
                                             )
                                         }
                                         OverflowDropdownMenuContent(includePadQuickShortcuts = true)
@@ -3612,108 +3560,119 @@ private fun PadTableColumnHeader(
     onSelectSort: (SortField) -> Unit,
 ) {
     val colors = LocalOpenListColors.current
-    val topCapShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
-    val borderColor = colors.separator.copy(alpha = if (colors.isDark) 0.48f else 0.36f)
-    val headerBg = colors.elevatedSurface.copy(alpha = if (colors.isDark) 0.62f else 0.86f)
+    val inactiveColor = colors.secondaryLabel.copy(alpha = 0.70f)
+    val activeColor = colors.label.copy(alpha = 0.88f)
+    val headerTextStyle = MaterialTheme.typography.labelSmall.copy(
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+    )
 
-    @Composable
-    fun SortableHeaderCell(
-        label: String,
-        field: SortField,
-        alignment: Arrangement.Horizontal,
-        modifier: Modifier = Modifier,
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        val isActive = sortField == field
+        if (isSelecting) {
+            Spacer(modifier = Modifier.width(22.dp))
+        }
+        Spacer(modifier = Modifier.width(38.dp))
+
+        val isNameActive = sortField == SortField.NAME
         Row(
-            modifier = modifier
+            modifier = Modifier
+                .weight(1f)
                 .clip(RoundedCornerShape(6.dp))
-                .clickable { onSelectSort(field) }
-                .padding(horizontal = 4.dp, vertical = 4.dp),
+                .clickable { onSelectSort(SortField.NAME) }
+                .padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = alignment,
         ) {
             Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 12.sp,
-                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                    letterSpacing = 0.1.sp,
-                ),
-                color = if (isActive) colors.label else colors.secondaryLabel,
+                text = "名称",
+                style = headerTextStyle,
+                color = if (isNameActive) activeColor else inactiveColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (isActive) {
+            if (isNameActive) {
+                Spacer(modifier = Modifier.width(2.dp))
                 Icon(
                     imageVector = if (sortAscending) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
                     contentDescription = if (sortAscending) "升序" else "降序",
                     tint = colors.accent,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(14.dp),
                 )
             }
         }
-    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(topCapShape)
-            .background(headerBg)
-            .groupedTableCardBorder(
-                isTopCap = true,
-                isBottomCap = false,
-                cornerRadius = 16.dp,
-                borderColor = borderColor,
-                strokeWidth = 0.75.dp,
-            ),
-    ) {
+        Text(
+            text = "类型",
+            style = headerTextStyle,
+            color = inactiveColor,
+            textAlign = TextAlign.Start,
+            maxLines = 1,
+            modifier = Modifier.width(84.dp),
+        )
+
+        val isSizeActive = sortField == SortField.SIZE
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 38.dp)
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .width(96.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { onSelectSort(SortField.SIZE) }
+                .padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (isSelecting) {
-                Spacer(modifier = Modifier.width(22.dp))
-            }
-            Spacer(modifier = Modifier.width(36.dp))
-            SortableHeaderCell(
-                label = "名称",
-                field = SortField.NAME,
-                alignment = Arrangement.spacedBy(2.dp, Alignment.Start),
-                modifier = Modifier.weight(1f),
-            )
             Text(
-                text = "类型",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.1.sp,
-                ),
-                color = colors.secondaryLabel,
+                text = "大小",
+                style = headerTextStyle,
+                color = if (isSizeActive) activeColor else inactiveColor,
                 maxLines = 1,
-                modifier = Modifier.width(84.dp),
+                overflow = TextOverflow.Ellipsis,
             )
-            SortableHeaderCell(
-                label = "大小",
-                field = SortField.SIZE,
-                alignment = Arrangement.spacedBy(2.dp, Alignment.End),
-                modifier = Modifier.width(96.dp),
-            )
-            SortableHeaderCell(
-                label = "修改时间",
-                field = SortField.MODIFIED,
-                alignment = Arrangement.spacedBy(2.dp, Alignment.End),
-                modifier = Modifier.width(148.dp),
-            )
-            Spacer(modifier = Modifier.width(28.dp))
+            if (isSizeActive) {
+                Spacer(modifier = Modifier.width(2.dp))
+                Icon(
+                    imageVector = if (sortAscending) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (sortAscending) "升序" else "降序",
+                    tint = colors.accent,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
         }
-        HorizontalDivider(
-            thickness = 0.5.dp,
-            color = colors.separator.copy(alpha = if (colors.isDark) 0.55f else 0.42f),
-        )
+
+        val isModifiedActive = sortField == SortField.MODIFIED
+        Row(
+            modifier = Modifier
+                .width(152.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { onSelectSort(SortField.MODIFIED) }
+                .padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "修改时间",
+                style = headerTextStyle,
+                color = if (isModifiedActive) activeColor else inactiveColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (isModifiedActive) {
+                Spacer(modifier = Modifier.width(2.dp))
+                Icon(
+                    imageVector = if (sortAscending) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = if (sortAscending) "升序" else "降序",
+                    tint = colors.accent,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(24.dp))
     }
 }
 
@@ -3743,7 +3702,7 @@ private fun BrowserGridCell(
         Modifier.border(
             width = 2.dp,
             brush = Brush.linearGradient(listOf(colors.accent, colors.teal)),
-            shape = RoundedCornerShape(if (isCompactWall) 8.dp else 16.dp),
+            shape = RoundedCornerShape(if (isCompactWall) 8.dp else 20.dp),
         )
     } else {
         Modifier
@@ -3798,27 +3757,22 @@ private fun BrowserGridCell(
             }
         }
     } else if (isTabletOrWide) {
-        val cardShape = RoundedCornerShape(16.dp)
-        val borderColor = colors.separator.copy(alpha = if (colors.isDark) 0.44f else 0.30f)
+        val selectedFill = if (isSelected) {
+            if (colors.isDark) Color(0xCC1E2C42) else Color(0xEBEBF4FF)
+        } else {
+            null
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(cardShape)
-                .background(
-                    if (isSelected) {
-                        colors.accent.copy(alpha = if (colors.isDark) 0.18f else 0.09f)
-                    } else {
-                        colors.cardBackground.copy(alpha = if (colors.isDark) 0.88f else 0.96f)
-                    },
+                .specularCard(
+                    cornerRadius = 20.dp,
+                    fillColor = selectedFill,
+                    elevation = 8.dp,
                 )
-                .then(
-                    if (isSelected) {
-                        selectionBorderMod
-                    } else {
-                        Modifier.border(width = 0.5.dp, color = borderColor, shape = cardShape)
-                    },
-                )
-                .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+                .then(selectionBorderMod)
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                .padding(6.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -3830,13 +3784,13 @@ private fun BrowserGridCell(
                     server = server,
                     path = fullPath,
                     obj = obj,
-                    cornerRadius = 0.dp,
+                    cornerRadius = 14.dp,
                     showBadges = true,
                     progressRatio = progress,
                     siblingCoverPath = siblingCoverPath,
                     isCompactTile = false,
                     refreshNonce = thumbRefreshNonce,
-                    showBorder = false,
+                    showBorder = true,
                     modifier = Modifier.fillMaxSize(),
                 )
                 if (isFavorite || isOffline || downloadProgress != null) {
@@ -3869,7 +3823,7 @@ private fun BrowserGridCell(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(start = 6.dp, end = 6.dp, top = 8.dp, bottom = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Text(
@@ -3903,18 +3857,22 @@ private fun BrowserGridCell(
             }
         }
     } else {
-        GlassCard(
-            cornerRadius = 16.dp,
+        val selectedFill = if (isSelected) {
+            if (colors.isDark) Color(0xCC1E2C42) else Color(0xEBEBF4FF)
+        } else {
+            null
+        }
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .shadow(
-                    elevation = if (colors.isDark) 6.dp else 3.dp,
-                    shape = RoundedCornerShape(16.dp),
-                    ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.28f else 0.07f),
-                    spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.28f else 0.07f),
+                .specularCard(
+                    cornerRadius = 20.dp,
+                    fillColor = selectedFill,
+                    elevation = 6.dp,
                 )
                 .then(selectionBorderMod)
-                .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                .padding(6.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -3932,6 +3890,7 @@ private fun BrowserGridCell(
                     siblingCoverPath = siblingCoverPath,
                     isCompactTile = false,
                     refreshNonce = thumbRefreshNonce,
+                    showBorder = true,
                     modifier = Modifier.fillMaxSize(),
                 )
                 if (isFavorite || isOffline || downloadProgress != null) {
@@ -3964,7 +3923,7 @@ private fun BrowserGridCell(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(start = 6.dp, end = 6.dp, top = 7.dp, bottom = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
@@ -4014,7 +3973,7 @@ private fun BrowserGroupedListRow(
     thumbRefreshNonce: Int,
     showWideColumns: Boolean = false,
     isPadTableStyle: Boolean = false,
-    hasIntegratedHeader: Boolean = false,
+    insideSpecularCard: Boolean = false,
     isFirst: Boolean,
     isLast: Boolean,
     onClick: () -> Unit,
@@ -4022,21 +3981,28 @@ private fun BrowserGroupedListRow(
 ) {
     val colors = LocalOpenListColors.current
     val progress = history?.progressRatio ?: 0.0
+    val selectedBg = colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.10f)
+    val fallbackSurface = if (colors.isDark) Color(0xB31C1E26) else Color.White.copy(alpha = 0.78f)
+    val rowContainerModifier = if (insideSpecularCard) {
+        Modifier
+            .fillMaxWidth()
+            .background(if (isSelected) selectedBg else Color.Transparent)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    } else {
+        val rowShape = RoundedCornerShape(
+            topStart = if (isFirst) 22.dp else 0.dp,
+            topEnd = if (isFirst) 22.dp else 0.dp,
+            bottomStart = if (isLast) 22.dp else 0.dp,
+            bottomEnd = if (isLast) 22.dp else 0.dp,
+        )
+        Modifier
+            .fillMaxWidth()
+            .clip(rowShape)
+            .background(if (isSelected) selectedBg else fallbackSurface)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    }
 
     if (isPadTableStyle) {
-        val isTopCap = isFirst && !hasIntegratedHeader
-        val rowShape = RoundedCornerShape(
-            topStart = if (isTopCap) 16.dp else 0.dp,
-            topEnd = if (isTopCap) 16.dp else 0.dp,
-            bottomStart = if (isLast) 16.dp else 0.dp,
-            bottomEnd = if (isLast) 16.dp else 0.dp,
-        )
-        val borderColor = colors.separator.copy(alpha = if (colors.isDark) 0.48f else 0.36f)
-        val rowBg = if (isSelected) {
-            colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.11f)
-        } else {
-            colors.cardBackground.copy(alpha = if (colors.isDark) 0.88f else 0.96f)
-        }
         val showMediaThumb = !obj.isFolder && (
             obj.isImage ||
                 obj.isVideo ||
@@ -4044,27 +4010,14 @@ private fun BrowserGroupedListRow(
                 !siblingCoverPath.isNullOrBlank()
             )
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(rowShape)
-                .background(rowBg)
-                .groupedTableCardBorder(
-                    isTopCap = isTopCap,
-                    isBottomCap = isLast,
-                    cornerRadius = 16.dp,
-                    borderColor = borderColor,
-                    strokeWidth = 0.75.dp,
-                )
-                .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-        ) {
+        Column(modifier = rowContainerModifier) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 54.dp)
-                    .padding(horizontal = 16.dp, vertical = 9.dp),
+                    .heightIn(min = 58.dp)
+                    .padding(horizontal = 18.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 if (isSelecting) {
                     Icon(
@@ -4081,19 +4034,19 @@ private fun BrowserGroupedListRow(
                         server = server,
                         path = fullPath,
                         obj = obj,
-                        cornerRadius = 9.dp,
+                        cornerRadius = 10.dp,
                         showBadges = false,
                         progressRatio = progress,
                         siblingCoverPath = siblingCoverPath,
                         isCompactTile = true,
                         refreshNonce = thumbRefreshNonce,
                         showBorder = false,
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(38.dp),
                     )
                 } else {
                     FileFormatIconBadge(
                         obj = obj,
-                        size = 36.dp,
+                        size = 38.dp,
                     )
                 }
 
@@ -4109,8 +4062,8 @@ private fun BrowserGroupedListRow(
                             text = obj.name,
                             style = MaterialTheme.typography.bodyMedium.copy(
                                 fontWeight = FontWeight.Medium,
-                                fontSize = 15.sp,
-                                lineHeight = 20.sp,
+                                fontSize = 15.5.sp,
+                                lineHeight = 21.sp,
                             ),
                             color = colors.label,
                             maxLines = if (showWideColumns) 1 else 2,
@@ -4160,7 +4113,7 @@ private fun BrowserGroupedListRow(
                             Text(
                                 text = if (obj.isFolder) "文件夹" else Formatters.formatBytes(obj.size),
                                 style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 12.sp,
+                                    fontSize = 12.5.sp,
                                     fontFeatureSettings = "tnum",
                                 ),
                                 color = colors.secondaryLabel,
@@ -4169,10 +4122,10 @@ private fun BrowserGroupedListRow(
                                 Text(
                                     text = "· ${Formatters.formatDate(obj.modifiedEpochMs)}",
                                     style = MaterialTheme.typography.labelSmall.copy(
-                                        fontSize = 12.sp,
+                                        fontSize = 12.5.sp,
                                         fontFeatureSettings = "tnum",
                                     ),
-                                    color = colors.tertiaryLabel,
+                                    color = colors.secondaryLabel,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -4196,8 +4149,9 @@ private fun BrowserGroupedListRow(
                 if (showWideColumns) {
                     Text(
                         text = fileTypeLabel(obj),
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp),
                         color = colors.secondaryLabel,
+                        textAlign = TextAlign.Start,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.width(84.dp),
@@ -4205,7 +4159,7 @@ private fun BrowserGroupedListRow(
                     Text(
                         text = if (obj.isFolder) "—" else Formatters.formatBytes(obj.size),
                         style = MaterialTheme.typography.bodySmall.copy(
-                            fontSize = 13.sp,
+                            fontSize = 13.5.sp,
                             fontFeatureSettings = "tnum",
                         ),
                         color = if (obj.isFolder) colors.tertiaryLabel else colors.secondaryLabel,
@@ -4217,17 +4171,17 @@ private fun BrowserGroupedListRow(
                     Text(
                         text = if (obj.modifiedEpochMs > 0L) Formatters.formatDate(obj.modifiedEpochMs) else "—",
                         style = MaterialTheme.typography.bodySmall.copy(
-                            fontSize = 13.sp,
+                            fontSize = 13.5.sp,
                             fontFeatureSettings = "tnum",
                         ),
-                        color = colors.tertiaryLabel,
+                        color = colors.secondaryLabel,
                         textAlign = TextAlign.End,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.width(148.dp),
+                        modifier = Modifier.width(152.dp),
                     )
                     Box(
-                        modifier = Modifier.width(28.dp),
+                        modifier = Modifier.width(24.dp),
                         contentAlignment = Alignment.CenterEnd,
                     ) {
                         if (obj.isFolder) {
@@ -4280,43 +4234,14 @@ private fun BrowserGroupedListRow(
             }
 
             if (!isLast) {
-                HorizontalDivider(
-                    modifier = Modifier.padding(start = if (isSelecting) 98.dp else 64.dp),
-                    thickness = 0.5.dp,
-                    color = colors.separator.copy(alpha = if (colors.isDark) 0.50f else 0.38f),
-                )
+                IosHairlineDivider(startIndent = if (isSelecting) 106.dp else 70.dp)
             }
         }
         return
     }
 
-    // Phone (COMPACT) layout — preserved intact
-    val rowShape = RoundedCornerShape(
-        topStart = if (isFirst) 18.dp else 0.dp,
-        topEnd = if (isFirst) 18.dp else 0.dp,
-        bottomStart = if (isLast) 18.dp else 0.dp,
-        bottomEnd = if (isLast) 18.dp else 0.dp,
-    )
-    val rimBrush = rememberGlassRimBrush(colors)
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(rowShape)
-            .background(
-                if (isSelected) {
-                    colors.accent.copy(alpha = if (colors.isDark) 0.20f else 0.10f)
-                } else {
-                    colors.glassSurface
-                },
-            )
-            .border(
-                width = 0.6.dp,
-                brush = rimBrush,
-                shape = rowShape,
-            )
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-    ) {
+    // Phone (COMPACT) layout inside unified SpecularCard (or translucent fallback for > 200 items)
+    Column(modifier = rowContainerModifier) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4413,7 +4338,7 @@ private fun BrowserGroupedListRow(
                     textAlign = TextAlign.End,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.width(148.dp),
+                    modifier = Modifier.width(152.dp),
                 )
             }
 
@@ -4461,7 +4386,7 @@ private fun BrowserGroupedListRow(
         }
 
         if (!isLast) {
-            IosHairlineDivider(startIndent = if (isSelecting) 118.dp else 96.dp)
+            IosHairlineDivider(startIndent = if (isSelecting) 130.dp else 96.dp)
         }
     }
 }

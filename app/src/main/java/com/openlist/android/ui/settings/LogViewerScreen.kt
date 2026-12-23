@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -81,6 +82,7 @@ import com.openlist.android.ui.theme.GlassCircle
 import com.openlist.android.ui.theme.GlassFloatingBar
 import com.openlist.android.ui.theme.GlassPill
 import com.openlist.android.ui.theme.GlassTopBar
+import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.LiquidGlassBackdropHost
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalPadSidebarState
@@ -88,6 +90,7 @@ import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.PadFloatingToolbar
 import com.openlist.android.ui.theme.PadSidebarToggleButton
 import com.openlist.android.ui.theme.ReadableContentContainer
+import com.openlist.android.ui.theme.SpecularCard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -221,22 +224,58 @@ fun LogViewerScreen(
                         maxWidth = readableMaxWidth,
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        SelectionContainer(modifier = Modifier.fillMaxSize()) {
-                            LazyColumn(
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(
-                                    start = listHorizontalPad,
-                                    end = listHorizontalPad,
-                                    top = topChromeDp + 8.dp,
-                                    bottom = bottomClearance,
-                                ),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                        if (layoutInfo.isTabletOrWide) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .windowInsetsPadding(WindowInsets.navigationBars)
+                                    .padding(
+                                        start = listHorizontalPad,
+                                        end = listHorizontalPad,
+                                        top = topChromeDp + 8.dp,
+                                        bottom = 16.dp,
+                                    ),
                             ) {
-                                items(filteredEntries, key = { it.id }) { entry ->
-                                    LogEntryCard(entry = entry)
+                                SpecularCard(
+                                    cornerRadius = 20.dp,
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                                        LazyColumn(
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentPadding = PaddingValues(
+                                                top = 6.dp,
+                                                bottom = bottomClearance,
+                                            ),
+                                        ) {
+                                            itemsIndexed(filteredEntries, key = { _, it -> it.id }) { idx, entry ->
+                                                LogConsoleRow(entry = entry)
+                                                if (idx < filteredEntries.lastIndex) {
+                                                    IosHairlineDivider(startIndent = 14.dp)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                item(key = "logs_nav_spacer") {
-                                    Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                            }
+                        } else {
+                            SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(
+                                        start = listHorizontalPad,
+                                        end = listHorizontalPad,
+                                        top = topChromeDp + 8.dp,
+                                        bottom = bottomClearance,
+                                    ),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    items(filteredEntries, key = { it.id }) { entry ->
+                                        LogEntryCard(entry = entry)
+                                    }
+                                    item(key = "logs_nav_spacer") {
+                                        Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars))
+                                    }
                                 }
                             }
                         }
@@ -421,7 +460,7 @@ fun LogViewerScreen(
                                         .padding(horizontal = 3.dp)
                                         .width(1.dp)
                                         .height(16.dp)
-                                        .background(colors.separator),
+                                        .background(colors.separator.copy(alpha = if (colors.isDark) 0.30f else 0.18f)),
                                 )
                                 categories.forEach { category ->
                                     LogFilterChip(
@@ -575,6 +614,68 @@ private fun LogFilterChip(
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             ),
             color = if (selected) tint else colors.label,
+        )
+    }
+}
+
+@Composable
+private fun LogConsoleRow(entry: LogEntry) {
+    val colors = LocalOpenListColors.current
+    val levelColor = logLevelColor(entry.level, colors)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = entry.level.name,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                ),
+                color = levelColor,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(levelColor.copy(alpha = 0.16f))
+                    .padding(horizontal = 7.dp, vertical = 1.dp),
+            )
+            Text(
+                text = entry.category,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp,
+                ),
+                color = colors.accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            Text(
+                text = AppLogger.formatTimestamp(entry.timestampMs),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                ),
+                color = colors.tertiaryLabel,
+            )
+        }
+        Text(
+            text = entry.message,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+            ),
+            color = colors.label,
         )
     }
 }

@@ -281,8 +281,8 @@ fun Modifier.liquidGlass(
                 shadow = {
                     if (resolvedElevation > 0.dp) {
                         Shadow(
-                            radius = (resolvedElevation * 2.2f).coerceIn(10.dp, 28.dp),
-                            offset = DpOffset(0.dp, (resolvedElevation * 0.45f).coerceIn(2.dp, 10.dp)),
+                            radius = (resolvedElevation * 2.4f).coerceIn(12.dp, 26.dp),
+                            offset = DpOffset(0.dp, (resolvedElevation * 0.4f).coerceIn(2.dp, 8.dp)),
                             color = shadowColor,
                         )
                     } else {
@@ -402,9 +402,93 @@ fun Modifier.liquidGlass(
 }
 
 /**
- * Rich ambient radial mesh gradient backdrop matching iOS `AmbientGlassBackground` in LiquidGlass.swift
- * so live Liquid Glass lenses have luminous blue, cyan, and indigo/violet light to refract in both
- * light and dark themes.
+ * Apple iOS 26 specular content-layer card modifier matching `SpecularSurfaceCard` in
+ * `LiquidGlass.swift` 1:1: whisper-soft ambient shadow, pure luminous translucent white fill
+ * in light mode (obsidian glass in dark mode), subtle top-to-bottom internal sheen, and a
+ * directional luminous white specular rim (never a dark-gray wireframe border).
+ */
+fun Modifier.specularCard(
+    cornerRadius: Dp = 20.dp,
+    fillColor: Color? = null,
+    elevation: Dp = 10.dp,
+): Modifier = composed {
+    val colors = LocalOpenListColors.current
+    val shape = RoundedCornerShape(cornerRadius)
+    val resolvedFill = fillColor ?: if (colors.isDark) {
+        Color(0xB31C1E26)
+    } else {
+        Color.White.copy(alpha = 0.78f)
+    }
+    val sheenBrush = remember(colors.isDark) {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.00f to Color.White.copy(alpha = if (colors.isDark) 0.06f else 0.14f),
+                0.48f to Color.White.copy(alpha = if (colors.isDark) 0.02f else 0.04f),
+                1.00f to Color.Transparent,
+            ),
+        )
+    }
+    val specularRimBrush = remember(colors.isDark) {
+        Brush.linearGradient(
+            colors = if (colors.isDark) {
+                listOf(
+                    Color.White.copy(alpha = 0.22f),
+                    Color.White.copy(alpha = 0.05f),
+                )
+            } else {
+                listOf(
+                    Color.White.copy(alpha = 0.85f),
+                    Color.White.copy(alpha = 0.18f),
+                )
+            },
+            start = Offset.Zero,
+            end = Offset.Infinite,
+        )
+    }
+
+    this
+        .then(
+            if (elevation > 0.dp) {
+                Modifier.shadow(
+                    elevation = elevation,
+                    shape = shape,
+                    clip = false,
+                    ambientColor = colors.glassShadow,
+                    spotColor = colors.glassShadow,
+                )
+            } else {
+                Modifier
+            },
+        )
+        .clip(shape)
+        .background(resolvedFill)
+        .background(sheenBrush)
+        .border(width = 0.75.dp, brush = specularRimBrush, shape = shape)
+}
+
+/**
+ * Convenience container wrapping [Modifier.specularCard] around a [Column] with optional
+ * [contentPadding], matching iOS `SpecularSurfaceCard`.
+ */
+@Composable
+fun SpecularCard(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 20.dp,
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .specularCard(cornerRadius = cornerRadius)
+            .padding(contentPadding),
+        content = content,
+    )
+}
+
+/**
+ * Clean ambient radial mesh gradient backdrop matching iOS `AmbientGlassBackground` in
+ * `LiquidGlass.swift` on the `#F2F2F7` (`groupedBackground`) canvas so white specular cards
+ * and floating Liquid Glass chrome pop with crisp Apple contrast in light and dark themes.
  */
 @Composable
 fun AmbientGlassBackground(modifier: Modifier = Modifier) {
@@ -420,62 +504,62 @@ fun AmbientGlassBackground(modifier: Modifier = Modifier) {
         val h = size.height
         val baseDim = max(w, h).coerceAtLeast(1f)
 
-        // Top-leading luminous Apple blue orb
-        val bluePeak = AmbientBlue.copy(alpha = if (isDark) 0.34f else 0.21f)
+        // Top-leading luminous Apple blue bloom
+        val bluePeak = AmbientBlue.copy(alpha = if (isDark) 0.32f else 0.11f)
         drawRect(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.00f to bluePeak,
                     0.12f to bluePeak,
-                    0.56f to bluePeak.copy(alpha = bluePeak.alpha * 0.40f),
+                    0.56f to bluePeak.copy(alpha = bluePeak.alpha * 0.38f),
                     1.00f to Color.Transparent,
                 ),
                 center = Offset(w * 0.06f, h * 0.04f),
-                radius = baseDim * 0.72f,
+                radius = baseDim * 0.70f,
             ),
         )
 
-        // Top-trailing luminous cyan orb
-        val cyanPeak = AmbientCyan.copy(alpha = if (isDark) 0.28f else 0.18f)
+        // Top-trailing luminous cyan bloom
+        val cyanPeak = AmbientCyan.copy(alpha = if (isDark) 0.26f else 0.09f)
         drawRect(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.00f to cyanPeak,
                     0.10f to cyanPeak,
-                    0.54f to cyanPeak.copy(alpha = cyanPeak.alpha * 0.38f),
+                    0.54f to cyanPeak.copy(alpha = cyanPeak.alpha * 0.36f),
                     1.00f to Color.Transparent,
                 ),
                 center = Offset(w * 0.96f, h * 0.08f),
-                radius = baseDim * 0.62f,
+                radius = baseDim * 0.60f,
             ),
         )
 
-        // Mid-leading soft atmospheric aqua-blue drift for sidebars & centered glass cards
-        val midPeak = AmbientBlue.copy(alpha = if (isDark) 0.16f else 0.09f)
+        // Mid-leading ultra-subtle atmospheric drift behind sidebars
+        val midPeak = AmbientBlue.copy(alpha = if (isDark) 0.14f else 0.035f)
         drawRect(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.00f to midPeak,
-                    0.48f to midPeak.copy(alpha = midPeak.alpha * 0.35f),
+                    0.48f to midPeak.copy(alpha = midPeak.alpha * 0.32f),
                     1.00f to Color.Transparent,
                 ),
                 center = Offset(w * 0.16f, h * 0.56f),
-                radius = baseDim * 0.52f,
+                radius = baseDim * 0.48f,
             ),
         )
 
-        // Bottom luminous indigo-violet orb giving bottom floating TabBars rich chromatic refraction
-        val indigoPeak = AmbientIndigo.copy(alpha = if (isDark) 0.25f else 0.14f)
+        // Bottom luminous indigo bloom giving bottom floating chrome soft refraction
+        val indigoPeak = AmbientIndigo.copy(alpha = if (isDark) 0.24f else 0.05f)
         drawRect(
             brush = Brush.radialGradient(
                 colorStops = arrayOf(
                     0.00f to indigoPeak,
                     0.12f to indigoPeak,
-                    0.58f to indigoPeak.copy(alpha = indigoPeak.alpha * 0.36f),
+                    0.58f to indigoPeak.copy(alpha = indigoPeak.alpha * 0.34f),
                     1.00f to Color.Transparent,
                 ),
                 center = Offset(w * 0.56f, h * 0.96f),
-                radius = baseDim * 0.70f,
+                radius = baseDim * 0.66f,
             ),
         )
     }
@@ -1089,8 +1173,8 @@ fun PadFloatingToolbar(
     val topScrim = remember(colors.groupedBackground, colors.isDark) {
         Brush.verticalGradient(
             colorStops = arrayOf(
-                0.00f to colors.groupedBackground.copy(alpha = if (colors.isDark) 0.72f else 0.62f),
-                0.65f to colors.groupedBackground.copy(alpha = 0.32f),
+                0.00f to colors.groupedBackground.copy(alpha = if (colors.isDark) 0.68f else 0.42f),
+                0.62f to colors.groupedBackground.copy(alpha = if (colors.isDark) 0.28f else 0.16f),
                 1.00f to Color.Transparent,
             ),
         )
@@ -1105,8 +1189,8 @@ fun PadFloatingToolbar(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(start = horizontalPadding, end = horizontalPadding, top = 12.dp, bottom = 10.dp)
-                .heightIn(min = 44.dp),
+                .padding(start = horizontalPadding, end = horizontalPadding, top = 16.dp, bottom = 10.dp)
+                .heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1132,6 +1216,7 @@ fun PadFloatingToolbar(
                     )
                 }
             } else {
+                val subtitleText = subtitle?.takeIf { it.isNotBlank() }
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.Center,
@@ -1139,17 +1224,17 @@ fun PadFloatingToolbar(
                     Text(
                         text = title,
                         style = MaterialTheme.typography.headlineSmall.copy(
-                            fontSize = 22.sp,
+                            fontSize = if (subtitleText != null) 24.sp else 28.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.3).sp,
+                            letterSpacing = if (subtitleText != null) (-0.4).sp else (-0.5).sp,
                         ),
                         color = colors.label,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (!subtitle.isNullOrBlank()) {
+                    if (subtitleText != null) {
                         Text(
-                            text = subtitle,
+                            text = subtitleText,
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
@@ -1461,7 +1546,7 @@ fun IosHairlineDivider(
     HorizontalDivider(
         modifier = modifier.padding(start = startIndent),
         thickness = 0.5.dp,
-        color = colors.separator,
+        color = colors.separator.copy(alpha = if (colors.isDark) 0.28f else 0.16f),
     )
 }
 
