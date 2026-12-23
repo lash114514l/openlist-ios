@@ -18,7 +18,9 @@ object TextEncodingDetector {
 
     private val utf32LeCharset: Charset? = runCatching { Charset.forName("UTF-32LE") }.getOrNull()
     private val utf32BeCharset: Charset? = runCatching { Charset.forName("UTF-32BE") }.getOrNull()
-    private val gb18030Charset: Charset? = runCatching { Charset.forName("GB18030") }.getOrNull()
+    private val gb18030Charset: Charset? =
+        runCatching { Charset.forName("GB18030") }.getOrNull()
+            ?: runCatching { Charset.forName("GBK") }.getOrNull()
 
     fun decode(bytes: ByteArray, isTruncated: Boolean = false): DecodedTextResult {
         // UTF-32 BOM must be checked before UTF-16 BOM (UTF-32 LE starts with FF FE 00 00).

@@ -35,6 +35,14 @@ data class OpenListColors(
     val secondaryLabel: Color,
     val tertiaryLabel: Color,
     val isDark: Boolean,
+    val glassBorderMid: Color = if (isDark) GlassBorderMidDark else GlassBorderMidLight,
+    val glassSheenTop: Color = if (isDark) GlassInnerSheenTopDark else GlassInnerSheenTopLight,
+    val glassSheenBottom: Color = if (isDark) GlassInnerSheenBottomDark else GlassInnerSheenBottomLight,
+    val glassBarSurface: Color = if (isDark) GlassBarSurfaceDark else GlassBarSurfaceLight,
+    val glassClearSurface: Color = if (isDark) GlassClearSurfaceDark else GlassClearSurfaceLight,
+    val glassActivePill: Color = if (isDark) GlassActivePillDark else GlassActivePillLight,
+    val glassShadow: Color = if (isDark) GlassShadowDark else GlassShadowLight,
+    val glassSpecularLine: Color = if (isDark) GlassSpecularLineDark else GlassSpecularLineLight,
 )
 
 val LightOpenListColors = OpenListColors(
@@ -57,6 +65,14 @@ val LightOpenListColors = OpenListColors(
     secondaryLabel = IosSecondaryLabelLight,
     tertiaryLabel = IosTertiaryLabelLight,
     isDark = false,
+    glassBorderMid = GlassBorderMidLight,
+    glassSheenTop = GlassInnerSheenTopLight,
+    glassSheenBottom = GlassInnerSheenBottomLight,
+    glassBarSurface = GlassBarSurfaceLight,
+    glassClearSurface = GlassClearSurfaceLight,
+    glassActivePill = GlassActivePillLight,
+    glassShadow = GlassShadowLight,
+    glassSpecularLine = GlassSpecularLineLight,
 )
 
 val DarkOpenListColors = OpenListColors(
@@ -79,6 +95,14 @@ val DarkOpenListColors = OpenListColors(
     secondaryLabel = IosSecondaryLabelDark,
     tertiaryLabel = IosTertiaryLabelDark,
     isDark = true,
+    glassBorderMid = GlassBorderMidDark,
+    glassSheenTop = GlassInnerSheenTopDark,
+    glassSheenBottom = GlassInnerSheenBottomDark,
+    glassBarSurface = GlassBarSurfaceDark,
+    glassClearSurface = GlassClearSurfaceDark,
+    glassActivePill = GlassActivePillDark,
+    glassShadow = GlassShadowDark,
+    glassSpecularLine = GlassSpecularLineDark,
 )
 
 val LocalOpenListColors = staticCompositionLocalOf { LightOpenListColors }
@@ -130,23 +154,25 @@ private val OpenListTypography = Typography(
         fontWeight = FontWeight.Bold,
         fontSize = 32.sp,
         lineHeight = 38.sp,
-        letterSpacing = (-0.4).sp,
+        letterSpacing = (-0.45).sp,
     ),
     headlineMedium = TextStyle(
         fontWeight = FontWeight.Bold,
         fontSize = 24.sp,
         lineHeight = 30.sp,
-        letterSpacing = (-0.2).sp,
+        letterSpacing = (-0.25).sp,
     ),
     titleLarge = TextStyle(
         fontWeight = FontWeight.SemiBold,
         fontSize = 20.sp,
-        lineHeight = 26.sp,
+        lineHeight = 25.sp,
+        letterSpacing = (-0.15).sp,
     ),
     titleMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,
         fontSize = 17.sp,
         lineHeight = 22.sp,
+        letterSpacing = (-0.1).sp,
     ),
     titleSmall = TextStyle(
         fontWeight = FontWeight.Medium,

@@ -8,7 +8,7 @@ import kotlinx.serialization.Serializable
 data class WatchHistoryItem(
     val id: String,
     val serverId: String,
-    val serverName: String,
+    val serverName: String = "",
     val path: String,
     val name: String,
     val size: Long = 0L,
@@ -47,7 +47,8 @@ data class WatchHistoryItem(
     }
 
     companion object {
-        fun makeId(serverId: String, path: String): String = "$serverId|$path"
+        fun makeId(serverId: String, path: String): String =
+            "$serverId|${PathUtils.normalizePath(path)}"
     }
 }
 
@@ -55,7 +56,7 @@ data class WatchHistoryItem(
 data class FavoriteItem(
     val id: String,
     val serverId: String,
-    val serverName: String,
+    val serverName: String = "",
     val path: String,
     val name: String,
     val size: Long = 0L,
@@ -91,6 +92,6 @@ data class FavoriteItem(
 
     companion object {
         fun makeId(serverId: String, isFolder: Boolean, path: String): String =
-            "$serverId|${if (isFolder) "D" else "F"}|$path"
+            "$serverId|${if (isFolder) "D" else "F"}|${PathUtils.normalizePath(path)}"
     }
 }

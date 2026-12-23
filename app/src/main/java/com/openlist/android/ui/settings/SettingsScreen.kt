@@ -6,6 +6,7 @@ import android.os.Build
 import android.widget.Toast
 import androidx.biometric.BiometricManager
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,15 +27,16 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
@@ -45,12 +47,14 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Javascript
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SkipNext
@@ -65,7 +69,6 @@ import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.WrapText
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -77,6 +80,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,6 +89,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -106,10 +111,15 @@ import com.openlist.android.ui.theme.IosSettingsRow
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
+import com.openlist.android.ui.theme.WindowWidthTier
+import com.openlist.android.ui.theme.liquidGlass
+import com.openlist.android.ui.theme.rememberGlassSheenBrush
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class SettingsPickerDialog {
     EXTERNAL_PLAYER,
@@ -131,6 +141,11 @@ private enum class SettingsCategory(
     DIAGNOSTICS("诊断、日志与关于", Icons.Rounded.Info),
 }
 
+private data class DeviceAuthCheckResult(
+    val available: Boolean,
+    val message: String? = null,
+)
+
 @Composable
 fun SettingsScreen(
     container: AppContainer,
@@ -151,10 +166,14 @@ fun SettingsScreen(
     val favorites by container.appState.favorites.collectAsState()
     val offlineRecords by container.offlineManager.records.collectAsState()
     val guardrailPolicy by container.guardrailMonitor.policy.collectAsState()
+    val currentAudioTrack by container.audioPlayerManager.currentTrack.collectAsState()
 
     var thumbCacheBytes by remember { mutableLongStateOf(0L) }
     var previewCacheBytes by remember { mutableLongStateOf(0L) }
     var offlineBytes by remember { mutableLongStateOf(0L) }
+    var cryptBlockCacheBytes by remember { mutableLongStateOf(0L) }
+    var vaultIndexEntries by remember { mutableIntStateOf(0) }
+    var vaultIndexDiskBytes by remember { mutableLongStateOf(0L) }
 
     var serverLatencies by remember { mutableStateOf<Map<String, Long?>>(emptyMap()) }
     var isProbingServers by remember { mutableStateOf(false) }
@@ -167,10 +186,29 @@ fun SettingsScreen(
     var infoAlertMessage by remember { mutableStateOf<String?>(null) }
     var selectedCategory by remember { mutableStateOf(SettingsCategory.SERVERS) }
 
+    // Clear COMPACT floating tab bar + optional MiniAudioPlayerBar cleanly
+    val bottomBarClearance = when (layoutInfo.widthTier) {
+        WindowWidthTier.COMPACT -> if (currentAudioTrack != null) 172.dp else 104.dp
+        WindowWidthTier.MEDIUM,
+        WindowWidthTier.EXPANDED,
+        -> if (currentAudioTrack != null) 96.dp else 32.dp
+    }
+
     suspend fun refreshStorageSizes() {
-        thumbCacheBytes = container.diskImageCache.diskUsageBytes()
-        previewCacheBytes = container.previewFileCache.diskUsageBytes()
-        offlineBytes = container.offlineManager.totalDiskBytes()
+        val snapshot = withContext(Dispatchers.IO) {
+            val thumbs = container.diskImageCache.diskUsageBytes()
+            val previews = container.previewFileCache.diskUsageBytes()
+            val offline = container.offlineManager.totalDiskBytes()
+            val blockTelemetry = container.blockStore.telemetry()
+            val vaultTelemetry = container.vaultIndex.telemetry()
+            Triple(Triple(thumbs, previews, offline), blockTelemetry.ephemeralBytes, vaultTelemetry)
+        }
+        thumbCacheBytes = snapshot.first.first
+        previewCacheBytes = snapshot.first.second
+        offlineBytes = snapshot.first.third
+        cryptBlockCacheBytes = snapshot.second
+        vaultIndexEntries = snapshot.third.entryCount
+        vaultIndexDiskBytes = snapshot.third.diskBytes
     }
 
     suspend fun probeAllServers() {
@@ -199,10 +237,17 @@ fun SettingsScreen(
         }
     }
 
+    // Keep offline disk usage in sync when downloads finish or are deleted
+    LaunchedEffect(offlineRecords.size) {
+        offlineBytes = withContext(Dispatchers.IO) {
+            container.offlineManager.totalDiskBytes()
+        }
+    }
+
     val enabledCryptCount = remember(cryptProfiles) { cryptProfiles.count { it.isEnabled } }
 
     val serversSection: @Composable () -> Unit = {
-        IosGroupedSection(title = "服务器管理") {
+        IosGroupedSection(title = "OPENLIST 服务器") {
             servers.forEach { server ->
                 val isActive = server.id == activeServer?.id
                 val hasProbeResult = serverLatencies.containsKey(server.id)
@@ -331,7 +376,7 @@ fun SettingsScreen(
     val previewSection: @Composable () -> Unit = {
         IosGroupedSection(
             title = "视频封面与预览",
-            footer = "支持 PDF、TXT/代码/JSON/Markdown（含 GB18030 与 512 KB 大文件分片）、HTML/SVG 沙箱预览及压缩包在线浏览与漫画模式。",
+            footer = "支持 PDF、TXT/代码/JSON/Markdown（含 GB18030 与 512 KB 大文件分片）、HTML/SVG 沙箱预览及压缩包在线浏览、本地 ZIP/CBZ 解析与漫画模式。",
         ) {
             SettingsSwitchRow(
                 icon = Icons.Rounded.Image,
@@ -375,8 +420,12 @@ fun SettingsScreen(
                 onClick = if (thumbCacheBytes > 0L) {
                     {
                         scope.launch {
-                            container.diskImageCache.clearAll()
-                            thumbCacheBytes = container.diskImageCache.diskUsageBytes()
+                            withContext(Dispatchers.IO) {
+                                container.diskImageCache.clearAll()
+                            }
+                            thumbCacheBytes = withContext(Dispatchers.IO) {
+                                container.diskImageCache.diskUsageBytes()
+                            }
                             Toast.makeText(context, "已清除封面缓存", Toast.LENGTH_SHORT).show()
                         }
                     }
@@ -422,8 +471,12 @@ fun SettingsScreen(
                 onClick = if (previewCacheBytes > 0L) {
                     {
                         scope.launch {
-                            container.previewFileCache.clearAll()
-                            previewCacheBytes = container.previewFileCache.diskUsageBytes()
+                            withContext(Dispatchers.IO) {
+                                container.previewFileCache.clearAll()
+                            }
+                            previewCacheBytes = withContext(Dispatchers.IO) {
+                                container.previewFileCache.diskUsageBytes()
+                            }
                             Toast.makeText(context, "已清除文档预览缓存", Toast.LENGTH_SHORT).show()
                         }
                     }
@@ -443,10 +496,16 @@ fun SettingsScreen(
                 checked = settings.appLockEnabled,
                 onCheckedChange = { enable ->
                     if (enable) {
-                        if (canAuthenticateDevice(context)) {
+                        val check = checkDeviceAuthentication(context)
+                        if (check.available) {
                             container.appState.updateSettings { it.copy(appLockEnabled = true) }
+                            container.appLockManager.onAppResumed(
+                                container.appState.settings.value.copy(appLockEnabled = true),
+                            )
                         } else {
-                            infoAlertMessage = "当前设备未启用锁屏密码或生物识别，无法开启应用锁。"
+                            container.appState.updateSettings { it.copy(appLockEnabled = false) }
+                            container.appLockManager.syncInitialEnabled(false)
+                            infoAlertMessage = check.message ?: "当前设备未启用锁屏密码或生物识别，无法开启应用锁。"
                         }
                     } else {
                         container.appState.updateSettings { it.copy(appLockEnabled = false) }
@@ -506,26 +565,21 @@ fun SettingsScreen(
                 title = "Rclone Crypt 加密直链配置",
                 subtitle = "本地 XSalsa20-Poly1305 解密与 UCDP 数据面",
                 trailing = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = if (enabledCryptCount > 0) "$enabledCryptCount 个已启用" else "未配置",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (enabledCryptCount > 0) colors.success else colors.secondaryLabel,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(
-                                    if (enabledCryptCount > 0) {
-                                        colors.success.copy(alpha = 0.14f)
-                                    } else {
-                                        colors.elevatedSurface
-                                    },
-                                )
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
+                    Text(
+                        text = if (enabledCryptCount > 0) "$enabledCryptCount 个已启用" else "未配置",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (enabledCryptCount > 0) colors.success else colors.secondaryLabel,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(
+                                if (enabledCryptCount > 0) {
+                                    colors.success.copy(alpha = 0.16f)
+                                } else {
+                                    colors.elevatedSurface
+                                },
+                            )
+                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                    )
                 },
                 onClick = if (layoutInfo.useTwoPaneDetailLayout) {
                     { selectedCategory = SettingsCategory.CRYPT }
@@ -542,6 +596,56 @@ fun SettingsScreen(
                 showChevron = false,
                 onClick = if (offlineBytes > 0L || offlineRecords.isNotEmpty()) {
                     { showClearOfflineConfirm = true }
+                } else {
+                    null
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.Memory,
+                iconTint = colors.warning,
+                title = "清除密文块缓存",
+                subtitle = "UCDP 稀疏密文块临时缓存",
+                value = Formatters.formatBytes(cryptBlockCacheBytes),
+                showChevron = false,
+                onClick = if (cryptBlockCacheBytes > 0L) {
+                    {
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                container.blockStore.clearEphemeral()
+                            }
+                            cryptBlockCacheBytes = withContext(Dispatchers.IO) {
+                                container.blockStore.telemetry().ephemeralBytes
+                            }
+                            Toast.makeText(context, "已清除密文块缓存", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
+            IosHairlineDivider()
+            IosSettingsRow(
+                icon = Icons.Rounded.Search,
+                iconTint = colors.purple,
+                title = "清空本地加密索引",
+                subtitle = if (vaultIndexDiskBytes > 0L) "索引文件 ${Formatters.formatBytes(vaultIndexDiskBytes)}" else null,
+                value = if (vaultIndexEntries > 0) "$vaultIndexEntries 项" else "空",
+                showChevron = false,
+                onClick = if (vaultIndexEntries > 0 || vaultIndexDiskBytes > 0L) {
+                    {
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                container.vaultIndex.clearAll()
+                            }
+                            val updated = withContext(Dispatchers.IO) {
+                                container.vaultIndex.telemetry()
+                            }
+                            vaultIndexEntries = updated.entryCount
+                            vaultIndexDiskBytes = updated.diskBytes
+                            Toast.makeText(context, "已清空本地加密索引", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 } else {
                     null
                 },
@@ -577,6 +681,14 @@ fun SettingsScreen(
 
     val aboutSection: @Composable () -> Unit = {
         IosGroupedSection(title = "诊断与关于") {
+            IosSettingsRow(
+                icon = Icons.Rounded.AutoAwesome,
+                iconTint = colors.purple,
+                title = "界面风格",
+                value = "Liquid Glass (iOS 26)",
+                showChevron = false,
+            )
+            IosHairlineDivider()
             IosSettingsRow(
                 icon = Icons.Rounded.Info,
                 iconTint = colors.accent,
@@ -615,18 +727,21 @@ fun SettingsScreen(
         }
     }
 
+    val barSheen = rememberGlassSheenBrush(colors)
+
     Box(modifier = Modifier.fillMaxSize()) {
         AmbientGlassBackground()
 
         if (layoutInfo.useTwoPaneDetailLayout) {
             val currentActiveServer = activeServer
             Row(modifier = Modifier.fillMaxSize()) {
-                // Left Category List (iPadOS Settings sidebar)
+                // Left Category List (iPadOS 26 Liquid Glass Settings sidebar)
                 Column(
                     modifier = Modifier
-                        .width(276.dp)
+                        .width(284.dp)
                         .fillMaxHeight()
-                        .background(colors.cardBackground.copy(alpha = 0.72f)),
+                        .background(colors.glassBarSurface)
+                        .background(barSheen),
                 ) {
                     Column(
                         modifier = Modifier
@@ -643,14 +758,19 @@ fun SettingsScreen(
                             color = colors.label,
                         )
                     }
-                    HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+                    GlassSpecularHeaderDivider()
 
                     LazyColumn(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        contentPadding = PaddingValues(
+                            start = 12.dp,
+                            end = 12.dp,
+                            top = 12.dp,
+                            bottom = bottomBarClearance,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         items(
                             count = SettingsCategory.entries.size,
@@ -699,11 +819,11 @@ fun SettingsScreen(
                     }
                 }
 
-                // Subtle trailing hairline divider
+                // Specular glass pane separator
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
-                        .width(0.5.dp)
+                        .width(0.6.dp)
                         .background(colors.separator),
                 )
 
@@ -724,7 +844,8 @@ fun SettingsScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(colors.cardBackground.copy(alpha = 0.88f))
+                                    .background(colors.glassBarSurface)
+                                    .background(barSheen)
                                     .statusBarsPadding()
                                     .padding(horizontal = 24.dp, vertical = 14.dp),
                             ) {
@@ -739,15 +860,17 @@ fun SettingsScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+                            GlassSpecularHeaderDivider()
 
                             LazyColumn(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth(),
                                 contentPadding = PaddingValues(
-                                    horizontal = layoutInfo.contentHorizontalPadding,
-                                    vertical = 20.dp,
+                                    start = layoutInfo.contentHorizontalPadding,
+                                    end = layoutInfo.contentHorizontalPadding,
+                                    top = 20.dp,
+                                    bottom = bottomBarClearance,
                                 ),
                                 verticalArrangement = Arrangement.spacedBy(22.dp),
                             ) {
@@ -777,11 +900,12 @@ fun SettingsScreen(
             val sectionMaxWidth = if (layoutInfo.isMedium) 680.dp else Dp.Unspecified
 
             Column(modifier = Modifier.fillMaxSize()) {
-                // iOS-style Large Navigation Header
+                // iOS 26 Liquid Glass Large Navigation Header
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(colors.cardBackground.copy(alpha = 0.88f))
+                        .background(colors.glassBarSurface)
+                        .background(barSheen)
                         .windowInsetsPadding(WindowInsets.statusBars)
                         .padding(horizontal = 20.dp, vertical = 14.dp),
                 ) {
@@ -794,7 +918,7 @@ fun SettingsScreen(
                         color = colors.label,
                     )
                 }
-                HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+                GlassSpecularHeaderDivider()
 
                 LazyColumn(
                     modifier = Modifier
@@ -804,7 +928,7 @@ fun SettingsScreen(
                         start = horizontalPad,
                         end = horizontalPad,
                         top = 16.dp,
-                        bottom = 32.dp,
+                        bottom = bottomBarClearance,
                     ),
                     verticalArrangement = Arrangement.spacedBy(22.dp),
                 ) {
@@ -880,11 +1004,11 @@ fun SettingsScreen(
         SettingsPickerDialog.SUBTITLE_SCALE -> {
             val values = listOf(0.85, 1.0, 1.2, 1.4)
             val labels = listOf("小 (0.85x)", "标准 (1.0x)", "大 (1.2x)", "超大 (1.4x)")
+            val matchIdx = values.indexOfFirst { kotlin.math.abs(it - settings.subtitleFontScale) < 0.05 }
             SingleChoiceDialog(
                 title = "字幕字号",
                 options = labels,
-                selectedIndex = values.indexOfFirst { kotlin.math.abs(it - settings.subtitleFontScale) < 0.05 }
-                    .coerceAtLeast(1),
+                selectedIndex = if (matchIdx >= 0) matchIdx else 1,
                 onSelect = { idx ->
                     container.appState.updateSettings { it.copy(subtitleFontScale = values[idx]) }
                     activePicker = null
@@ -896,11 +1020,11 @@ fun SettingsScreen(
         SettingsPickerDialog.SLIDESHOW_INTERVAL -> {
             val values = listOf(3.0, 4.0, 6.0, 8.0)
             val labels = listOf("3 秒", "4 秒", "6 秒", "8 秒")
+            val matchIdx = values.indexOfFirst { kotlin.math.abs(it - settings.slideshowIntervalSeconds) < 0.1 }
             SingleChoiceDialog(
                 title = "幻灯片切换间隔",
                 options = labels,
-                selectedIndex = values.indexOfFirst { kotlin.math.abs(it - settings.slideshowIntervalSeconds) < 0.1 }
-                    .coerceAtLeast(1),
+                selectedIndex = if (matchIdx >= 0) matchIdx else 1,
                 onSelect = { idx ->
                     container.appState.updateSettings { it.copy(slideshowIntervalSeconds = values[idx]) }
                     activePicker = null
@@ -912,11 +1036,11 @@ fun SettingsScreen(
         SettingsPickerDialog.VIDEO_THUMB_FRACTION -> {
             val values = listOf(0.1, 0.25, 0.5)
             val labels = listOf("10% 处", "25% 处", "50% 处")
+            val matchIdx = values.indexOfFirst { kotlin.math.abs(it - settings.videoThumbFraction) < 0.05 }
             SingleChoiceDialog(
                 title = "本地抽帧位置",
                 options = labels,
-                selectedIndex = values.indexOfFirst { kotlin.math.abs(it - settings.videoThumbFraction) < 0.05 }
-                    .coerceAtLeast(0),
+                selectedIndex = if (matchIdx >= 0) matchIdx else 0,
                 onSelect = { idx ->
                     container.appState.updateSettings { it.copy(videoThumbFraction = values[idx]) }
                     activePicker = null
@@ -928,11 +1052,11 @@ fun SettingsScreen(
         SettingsPickerDialog.TEXT_FONT_SIZE -> {
             val values = listOf(11.0, 13.0, 15.0, 17.0)
             val labels = listOf("11 sp", "13 sp（标准）", "15 sp", "17 sp")
+            val matchIdx = values.indexOfFirst { kotlin.math.abs(it - settings.textPreviewFontSize) < 0.5 }
             SingleChoiceDialog(
                 title = "文本 / 代码默认字号",
                 options = labels,
-                selectedIndex = values.indexOfFirst { kotlin.math.abs(it - settings.textPreviewFontSize) < 0.5 }
-                    .coerceAtLeast(1),
+                selectedIndex = if (matchIdx >= 0) matchIdx else 1,
                 onSelect = { idx ->
                     container.appState.updateSettings { it.copy(textPreviewFontSize = values[idx]) }
                     activePicker = null
@@ -978,8 +1102,12 @@ fun SettingsScreen(
                     onClick = {
                         showClearOfflineConfirm = false
                         scope.launch {
-                            container.offlineManager.clearAll()
-                            offlineBytes = container.offlineManager.totalDiskBytes()
+                            withContext(Dispatchers.IO) {
+                                container.offlineManager.clearAll()
+                            }
+                            offlineBytes = withContext(Dispatchers.IO) {
+                                container.offlineManager.totalDiskBytes()
+                            }
                             Toast.makeText(context, "已清空全部离线文件", Toast.LENGTH_SHORT).show()
                         }
                     },
@@ -1054,11 +1182,30 @@ fun SettingsScreen(
             text = { Text(msg) },
             confirmButton = {
                 TextButton(onClick = { infoAlertMessage = null }) {
-                    Text("确定", color = colors.accent)
+                    Text("确定", color = colors.accent, fontWeight = FontWeight.SemiBold)
                 }
             },
         )
     }
+}
+
+@Composable
+private fun GlassSpecularHeaderDivider() {
+    val colors = LocalOpenListColors.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(0.6.dp)
+            .background(
+                Brush.horizontalGradient(
+                    colors = listOf(
+                        colors.separator.copy(alpha = 0.25f),
+                        colors.glassBorder.copy(alpha = if (colors.isDark) 0.28f else 0.65f),
+                        colors.separator.copy(alpha = 0.25f),
+                    ),
+                ),
+            ),
+    )
 }
 
 @Composable
@@ -1076,7 +1223,7 @@ private fun ServerRowItem(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onSelect)
-            .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -1086,7 +1233,7 @@ private fun ServerRowItem(
             modifier = Modifier.size(22.dp),
         )
         Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = server.displayName,
                 style = MaterialTheme.typography.bodyLarge.copy(
@@ -1122,7 +1269,7 @@ private fun ServerRowItem(
                 }
                 if (hasProbeResult) {
                     val (badgeText, badgeColor) = when {
-                        latencyMs == null -> "离线" to colors.secondaryLabel
+                        latencyMs == null -> "离线" to colors.danger
                         latencyMs < 200L -> "${latencyMs} ms" to colors.success
                         latencyMs < 600L -> "${latencyMs} ms" to colors.warning
                         else -> "${latencyMs} ms" to colors.danger
@@ -1135,9 +1282,9 @@ private fun ServerRowItem(
                         ),
                         color = badgeColor,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
+                            .clip(CircleShape)
                             .background(badgeColor.copy(alpha = 0.14f))
-                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
                     )
                 }
             }
@@ -1253,19 +1400,40 @@ private fun subtitleScaleLabel(scale: Double): String = when {
     else -> "超大"
 }
 
-private fun canAuthenticateDevice(context: Context): Boolean {
+private fun checkDeviceAuthentication(context: Context): DeviceAuthCheckResult {
+    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    val isDeviceSecure = km?.isDeviceSecure == true
+
     val authenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         BiometricManager.Authenticators.BIOMETRIC_STRONG or
             BiometricManager.Authenticators.BIOMETRIC_WEAK or
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
     } else {
-        BiometricManager.Authenticators.BIOMETRIC_WEAK or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        BiometricManager.Authenticators.BIOMETRIC_WEAK
     }
-    val canAuth = BiometricManager.from(context).canAuthenticate(authenticators)
-    if (canAuth == BiometricManager.BIOMETRIC_SUCCESS) return true
-    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-    return km?.isDeviceSecure == true
+
+    val status = runCatching {
+        BiometricManager.from(context).canAuthenticate(authenticators)
+    }.getOrDefault(BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE)
+
+    if (status == BiometricManager.BIOMETRIC_SUCCESS || isDeviceSecure) {
+        return DeviceAuthCheckResult(available = true)
+    }
+
+    val reason = when (status) {
+        BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE ->
+            "当前设备无生物识别硬件且未设置系统锁屏密码，请先在系统设置中开启锁屏密码。"
+
+        BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE ->
+            "生物识别硬件暂不可用且未设置系统锁屏密码，请检查系统安全设置。"
+
+        BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ->
+            "尚未录入指纹 / 面容或系统锁屏密码，请先在系统设置中配置后再开启应用锁。"
+
+        else ->
+            "当前设备未启用锁屏密码或生物识别，无法开启应用锁。"
+    }
+    return DeviceAuthCheckResult(available = false, message = reason)
 }
 
 @Composable
@@ -1280,31 +1448,66 @@ private fun SettingsCategoryRow(
     onClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
-    val rowBg = if (selected) colors.accent else Color.Transparent
-    val titleColor = if (selected) Color.White else colors.label
-    val subtitleColor = if (selected) Color.White.copy(alpha = 0.82f) else colors.secondaryLabel
+    val rowShape = RoundedCornerShape(14.dp)
+    val badgeShape = RoundedCornerShape(8.dp)
+
+    val rowModifier = if (selected) {
+        Modifier
+            .fillMaxWidth()
+            .liquidGlass(
+                shape = rowShape,
+                tint = colors.accent,
+                clear = false,
+                elevated = false,
+                elevation = if (colors.isDark) 6.dp else 4.dp,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .clip(rowShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    }
 
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(rowBg)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+        modifier = rowModifier,
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // Glossy iOS 26 squircle icon badge
         Box(
             modifier = Modifier
                 .size(30.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (selected) Color.White.copy(alpha = 0.22f) else iconTint),
+                .clip(badgeShape)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            iconTint.copy(alpha = 0.96f),
+                            iconTint,
+                        ),
+                    ),
+                )
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.24f),
+                            Color.Transparent,
+                        ),
+                    ),
+                )
+                .border(
+                    width = 0.5.dp,
+                    color = Color.White.copy(alpha = 0.28f),
+                    shape = badgeShape,
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = Color.White,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(17.dp),
             )
         }
         Spacer(modifier = Modifier.width(12.dp))
@@ -1315,7 +1518,7 @@ private fun SettingsCategoryRow(
                     fontSize = 14.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 ),
-                color = titleColor,
+                color = if (selected) colors.accent else colors.label,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1323,7 +1526,7 @@ private fun SettingsCategoryRow(
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
-                    color = subtitleColor,
+                    color = colors.secondaryLabel,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1338,16 +1541,16 @@ private fun SettingsCategoryRow(
                     fontWeight = FontWeight.SemiBold,
                 ),
                 color = when {
-                    selected -> Color.White
                     badgeActive -> colors.success
+                    selected -> colors.accent
                     else -> colors.secondaryLabel
                 },
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(CircleShape)
                     .background(
                         when {
-                            selected -> Color.White.copy(alpha = 0.22f)
-                            badgeActive -> colors.success.copy(alpha = 0.14f)
+                            badgeActive -> colors.success.copy(alpha = 0.16f)
+                            selected -> colors.accent.copy(alpha = 0.14f)
                             else -> colors.elevatedSurface
                         },
                     )

@@ -34,7 +34,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
@@ -57,6 +61,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.net.URI
 import java.util.Locale
+import kotlin.math.abs
 
 data class StoryboardFrame(
     val timestampSeconds: Double,
@@ -66,13 +71,26 @@ data class StoryboardFrame(
 private val STORYBOARD_FRACTIONS = doubleArrayOf(0.10, 0.28, 0.48, 0.68, 0.86)
 private const val STORYBOARD_MAX_WIDTH = 320
 private const val STORYBOARD_MAX_HEIGHT = 180
+private const val STORYBOARD_USER_AGENT = "OpenList-Android/1.9.3"
+
+/**
+ * Returns the closest pre-extracted storyboard keyframe to [targetSeconds], or `null` if none exist.
+ */
+fun nearestStoryboardFrame(
+    frames: List<StoryboardFrame>,
+    targetSeconds: Double,
+): StoryboardFrame? {
+    if (frames.isEmpty() || !targetSeconds.isFinite()) return null
+    return frames.minByOrNull { abs(it.timestampSeconds - targetSeconds) }
+}
 
 internal fun shouldSkipStoryboardExtraction(url: String): Boolean {
     val trimmed = url.trim()
     if (trimmed.isEmpty()) return true
     val lowered = trimmed.lowercase(Locale.ROOT)
     val pathPart = lowered.substringBefore('?').substringBefore('#')
-    if (pathPart.endsWith(".m3u8")) return true
+    if (pathPart.endsWith(".m3u8") || pathPart.endsWith(".mpd")) return true
+    if (lowered.startsWith("rtsp://") || lowered.startsWith("rtmp://")) return true
     if (lowered.startsWith("file://") || lowered.startsWith("/")) return false
 
     val host = runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
@@ -89,7 +107,7 @@ internal fun shouldSkipStoryboardExtraction(url: String): Boolean {
 
 /**
  * Extracts 5 keyframe previews at `[10%, 28%, 48%, 68%, 86%]` via [MediaMetadataRetriever].
- * Automatically skipped for HLS manifests and local loopback proxy streams.
+ * Automatically skipped for HLS/DASH manifests, live streams, and local loopback proxy streams.
  */
 suspend fun extractStoryboardFrames(
     url: String,
@@ -112,7 +130,13 @@ suspend fun extractStoryboardFrames(
             } else if (trimmed.startsWith("/")) {
                 retriever.setDataSource(trimmed)
             } else {
-                retriever.setDataSource(trimmed, headers)
+                val effectiveHeaders = LinkedHashMap<String, String>(headers.size + 1).apply {
+                    putAll(headers)
+                    if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                        put("User-Agent", STORYBOARD_USER_AGENT)
+                    }
+                }
+                retriever.setDataSource(trimmed, effectiveHeaders)
             }
 
             val metaDurationMs = retriever
@@ -137,8 +161,16 @@ suspend fun extractStoryboardFrames(
                     timestampSeconds = (durationMs * fraction) / 1_000.0,
                     bitmap = bitmap,
                 )
-                frames.add(frame)
-                onFrameReady(frame)
+                try {
+                    currentCoroutineContext().ensureActive()
+                    onFrameReady(frame)
+                    frames.add(frame)
+                } catch (ce: CancellationException) {
+                    if (!bitmap.isRecycled) {
+                        runCatching { bitmap.recycle() }
+                    }
+                    throw ce
+                }
             }
             frames
         } catch (ce: CancellationException) {
@@ -190,7 +222,7 @@ private fun extractScaledFrame(retriever: MediaMetadataRetriever, timeUs: Long):
 }
 
 /**
- * Horizontal storyboard keyframe strip matching iOS `storyboardSection` card styling.
+ * Horizontal storyboard keyframe strip matching iOS `storyboardSection` Liquid Glass styling.
  */
 @Composable
 fun StoryboardStrip(
@@ -262,18 +294,34 @@ private fun StoryboardFrameTile(
     frame: StoryboardFrame,
     onClick: () -> Unit,
 ) {
+    if (frame.bitmap.isRecycled) return
     val imageBitmap = remember(frame.bitmap) { frame.bitmap.asImageBitmap() }
-    val tileShape = RoundedCornerShape(10.dp)
+    val tileShape = RoundedCornerShape(12.dp)
+    val rimBrush = remember {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.42f),
+                Color.White.copy(alpha = 0.14f),
+                Color.White.copy(alpha = 0.06f),
+            ),
+        )
+    }
 
     Box(
         modifier = Modifier
-            .width(126.dp)
-            .height(74.dp)
+            .width(132.dp)
+            .height(76.dp)
+            .shadow(
+                elevation = 8.dp,
+                shape = tileShape,
+                ambientColor = Color.Black.copy(alpha = 0.38f),
+                spotColor = Color.Black.copy(alpha = 0.38f),
+            )
             .clip(tileShape)
             .background(Color.Black)
             .border(
-                width = 0.6.dp,
-                color = Color.White.copy(alpha = 0.22f),
+                width = 0.75.dp,
+                brush = rimBrush,
                 shape = tileShape,
             )
             .clickable(onClick = onClick),
@@ -296,15 +344,16 @@ private fun StoryboardFrameTile(
                 .align(Alignment.BottomEnd)
                 .padding(5.dp)
                 .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.64f))
-                .padding(horizontal = 6.dp, vertical = 2.dp),
+                .background(Color(0xB8101217))
+                .border(0.5.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                .padding(horizontal = 7.dp, vertical = 2.dp),
         )
     }
 }
 
 /**
- * Renders the active external SRT/VTT cue inside a high-contrast translucent dark pill
- * matching iOS subtitle styling.
+ * Renders the active external SRT/VTT cue inside a high-contrast translucent dark Liquid Glass pill
+ * matching iOS `AetherSubtitleOverlay` styling.
  */
 @Composable
 fun SubtitleOverlay(
@@ -342,11 +391,20 @@ fun SubtitleOverlay(
     val clampedScale = fontScale.coerceIn(0.6, 2.0)
     val fontSizeSp = (16.0 * clampedScale).sp
     val lineHeightSp = (22.0 * clampedScale).sp
+    val pillShape = RoundedCornerShape(10.dp)
+    val rimBrush = remember {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.26f),
+                Color.White.copy(alpha = 0.06f),
+            ),
+        )
+    }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .padding(horizontal = 18.dp)
+            .padding(horizontal = 20.dp)
             .padding(bottom = bottomPadding),
         contentAlignment = Alignment.BottomCenter,
     ) {
@@ -356,13 +414,19 @@ fun SubtitleOverlay(
                 fontSize = fontSizeSp,
                 lineHeight = lineHeightSp,
                 fontWeight = FontWeight.SemiBold,
+                shadow = Shadow(
+                    color = Color.Black.copy(alpha = 0.85f),
+                    offset = Offset(0f, 1.5f),
+                    blurRadius = 4f,
+                ),
             ),
             color = Color.White,
             textAlign = TextAlign.Center,
             modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color.Black.copy(alpha = 0.70f))
-                .padding(horizontal = 12.dp, vertical = 5.dp),
+                .clip(pillShape)
+                .background(Color(0xB80C0D12))
+                .border(0.5.dp, rimBrush, pillShape)
+                .padding(horizontal = 14.dp, vertical = 6.dp),
         )
     }
 }

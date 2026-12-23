@@ -108,6 +108,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
@@ -125,6 +126,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -303,10 +305,13 @@ private fun VideoPlayerContent(
     // Auto-resume banner
     var resumeBannerSeconds by remember { mutableStateOf<Double?>(null) }
 
-    // Playlist sheet & action busy states
+    // Modal sheets & action busy states
     var showPlaylistSheet by remember { mutableStateOf(false) }
+    var showSubtitleSheet by remember { mutableStateOf(false) }
+    var showExternalPlayerSheet by remember { mutableStateOf(false) }
     var isSavingToGallery by remember { mutableStateOf(false) }
     var isPreparingShare by remember { mutableStateOf(false) }
+    var hasLoadedCurrentTrack by remember { mutableStateOf(false) }
 
     // Storyboard state
     val storyboardFrames = remember { mutableStateListOf<StoryboardFrame>() }
@@ -332,60 +337,88 @@ private fun VideoPlayerContent(
         container.audioPlayerManager.suspendForExternalPlayback()
     }
 
-    // Build same-origin OkHttpClient for Media3 so Authorization header is strictly sent to server origin only
-    val serverBase = remember(server) { server.normalizedBaseUrl ?: server.baseUrlString }
+    // Keep updated references for network interceptor, listeners & disposal
     val latestServer by rememberUpdatedState(server)
+    val latestCurrentPath by rememberUpdatedState(currentPath)
+    val latestCurrentObj by rememberUpdatedState(currentObj)
+    val latestResolvedSource by rememberUpdatedState(resolvedSource)
+    val latestIsLoadingSource by rememberUpdatedState(isLoadingSource)
+    val latestHasLoadedCurrentTrack by rememberUpdatedState(hasLoadedCurrentTrack)
+    val latestSettings by rememberUpdatedState(settings)
+    val latestCurrentIndex by rememberUpdatedState(currentIndex)
+    val latestPlaylist by rememberUpdatedState(effectivePlaylist)
+
+    // Build same-origin OkHttpClient for Media3:
+    // - Attaches raw Authorization header ONLY for non-crypt same-origin server requests
+    // - Strips Authorization on any cross-origin redirect or 127.0.0.1 local Crypt proxy hop
+    // - Ensures a sensible User-Agent header is present
+    val serverBase = remember(server) { server.normalizedBaseUrl ?: server.baseUrlString }
     val mediaOkHttpClient = remember(server.id, serverBase) {
         OpenListApi.transferClient.newBuilder()
             .addNetworkInterceptor { chain ->
                 val original = chain.request()
                 val reqUrl = original.url.toString()
+                val isLoopbackCrypt = latestResolvedSource?.isCrypt == true &&
+                    PathUtils.isLoopbackHost(original.url.host)
                 val token = container.appState.tokenFor(latestServer.id)
-                val nextReq = if (token.isNotEmpty() && PathUtils.isSameOrigin(reqUrl, serverBase)) {
-                    original.newBuilder()
-                        .header("Authorization", token)
-                        .build()
-                } else {
-                    original.newBuilder()
-                        .removeHeader("Authorization")
-                        .build()
+                val builder = original.newBuilder()
+                if (original.header("User-Agent").isNullOrBlank()) {
+                    builder.header("User-Agent", "OpenList-Android/1.9.3")
                 }
-                chain.proceed(nextReq)
+                if (!isLoopbackCrypt && token.isNotEmpty() && PathUtils.isSameOrigin(reqUrl, serverBase)) {
+                    builder.header("Authorization", token)
+                } else {
+                    builder.removeHeader("Authorization")
+                }
+                chain.proceed(builder.build())
             }
             .build()
     }
 
     val exoPlayer = remember(context, mediaOkHttpClient) {
         val httpFactory = OkHttpDataSource.Factory(mediaOkHttpClient)
+            .setUserAgent("OpenList-Android/1.9.3")
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
     }
 
-    // Keep updated references for listeners & disposal
-    val latestCurrentPath by rememberUpdatedState(currentPath)
-    val latestCurrentObj by rememberUpdatedState(currentObj)
-    val latestResolvedSource by rememberUpdatedState(resolvedSource)
-    val latestSettings by rememberUpdatedState(settings)
-    val latestCurrentIndex by rememberUpdatedState(currentIndex)
-    val latestPlaylist by rememberUpdatedState(effectivePlaylist)
+    fun restoreWindowState() {
+        val act = activity ?: return
+        val window = act.window ?: return
+        act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        resetWindowBrightness(act)
+        WindowCompat.getInsetsController(window, view)
+            .show(WindowInsetsCompat.Type.systemBars())
+    }
 
-    fun saveWatchProgress(forceImmediate: Boolean) {
+    fun saveWatchProgress(
+        forceImmediate: Boolean,
+        overridePositionSeconds: Double? = null,
+    ) {
+        val source = latestResolvedSource ?: return
+        if (!latestHasLoadedCurrentTrack || latestIsLoadingSource) return
         val dur = (exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L) / 1000.0
-        val pos = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0
+        val pos = (overridePositionSeconds ?: (exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0))
+            .coerceAtLeast(0.0)
         val effectiveDur = if (dur > 0.0) dur else durationSeconds
-        val source = latestResolvedSource
-        if (pos <= 0.0 && effectiveDur <= 0.0 && !forceImmediate) return
+        if (pos <= 0.0 && effectiveDur <= 0.0) return
         container.appState.recordHistory(
             server = server,
             path = latestCurrentPath,
             name = latestCurrentObj.name,
-            size = source?.effectiveSize?.takeIf { it > 0L } ?: latestCurrentObj.size,
+            size = source.effectiveSize.takeIf { it > 0L } ?: latestCurrentObj.size,
             isVideo = true,
-            thumb = source?.effectiveThumb?.ifEmpty { latestCurrentObj.thumb } ?: latestCurrentObj.thumb,
-            sign = source?.effectiveSign?.ifEmpty { latestCurrentObj.sign } ?: latestCurrentObj.sign,
+            thumb = source.effectiveThumb.ifEmpty { latestCurrentObj.thumb },
+            sign = source.effectiveSign.ifEmpty { latestCurrentObj.sign },
             positionSeconds = pos,
             durationSeconds = effectiveDur,
             forceImmediatePersist = forceImmediate,
@@ -415,16 +448,18 @@ private fun VideoPlayerContent(
         forceTranscodeNonce += 1
     }
 
-    fun switchToIndex(nextIdx: Int) {
+    fun switchToIndex(nextIdx: Int, saveBeforeSwitch: Boolean = true) {
         if (nextIdx !in effectivePlaylist.indices || nextIdx == currentIndex) return
-        saveWatchProgress(forceImmediate = true)
+        if (saveBeforeSwitch) {
+            saveWatchProgress(forceImmediate = true)
+        }
         currentIndex = nextIdx
         attemptedAutoTranscodeForKey = null
         forceTranscodeNonce = 0
         resumeBannerSeconds = null
     }
 
-    // ExoPlayer state listener
+    // ExoPlayer state listener & deterministic release
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -441,9 +476,10 @@ private fun VideoPlayerContent(
                     durationSeconds = durMs / 1000.0
                 }
                 if (playbackState == Player.STATE_ENDED) {
-                    saveWatchProgress(forceImmediate = true)
+                    val endPos = (durMs.takeIf { it != C.TIME_UNSET && it > 0L } ?: exoPlayer.currentPosition) / 1000.0
+                    saveWatchProgress(forceImmediate = true, overridePositionSeconds = endPos)
                     if (latestSettings.autoPlayNext && latestCurrentIndex + 1 < latestPlaylist.size) {
-                        switchToIndex(latestCurrentIndex + 1)
+                        switchToIndex(latestCurrentIndex + 1, saveBeforeSwitch = false)
                     }
                 }
             }
@@ -544,27 +580,34 @@ private fun VideoPlayerContent(
                 insetsController.show(WindowInsetsCompat.Type.systemBars())
             }
         }
+        onDispose {}
+    }
+
+    // Unconditionally restore orientation, system bars, keep-screen-on, and brightness on screen exit
+    DisposableEffect(activity, view) {
         onDispose {
-            if (window != null && isFullscreen) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                WindowCompat.getInsetsController(window, view)
-                    .show(WindowInsetsCompat.Type.systemBars())
-            }
+            restoreWindowState()
         }
     }
 
     BackHandler {
-        if (isFullscreen) {
-            isFullscreen = false
-        } else {
-            saveWatchProgress(forceImmediate = true)
-            onDismiss()
+        when {
+            showSubtitleSheet -> showSubtitleSheet = false
+            showExternalPlayerSheet -> showExternalPlayerSheet = false
+            showPlaylistSheet -> showPlaylistSheet = false
+            isFullscreen -> isFullscreen = false
+            else -> {
+                saveWatchProgress(forceImmediate = true)
+                restoreWindowState()
+                onDismiss()
+            }
         }
     }
 
     // Resolve playback source on track change / reload / manual or auto HLS transcode
     LaunchedEffect(currentPath, reloadNonce, forceTranscodeNonce) {
         val previousCryptSession = resolvedSource?.registeredCryptSession?.session
+        hasLoadedCurrentTrack = false
         isLoadingSource = true
         errorMessage = null
         resolvedSource = null
@@ -649,6 +692,7 @@ private fun VideoPlayerContent(
 
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
+            hasLoadedCurrentTrack = true
             isLoadingSource = false
 
             if (resolved.isHlsTranscode) {
@@ -908,9 +952,14 @@ private fun VideoPlayerContent(
                         type = if (mime.startsWith("video/")) mime else "video/*"
                         putExtra(Intent.EXTRA_STREAM, uri)
                         putExtra(Intent.EXTRA_SUBJECT, currentObj.name)
+                        clipData = ClipData.newRawUri(currentObj.name, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    context.startActivity(Intent.createChooser(shareIntent, "分享视频"))
+                    val chooser = Intent.createChooser(shareIntent, "分享视频").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(chooser)
                 } else if (!src.externalUrl.isNullOrBlank() &&
                     !ExternalPlayerLauncher.isBlockedLocalOrLoopbackUrl(src.externalUrl)
                 ) {
@@ -919,7 +968,10 @@ private fun VideoPlayerContent(
                         putExtra(Intent.EXTRA_SUBJECT, currentObj.name)
                         putExtra(Intent.EXTRA_TEXT, "${currentObj.name}\n${src.externalUrl}")
                     }
-                    context.startActivity(Intent.createChooser(shareIntent, "分享视频链接"))
+                    val chooser = Intent.createChooser(shareIntent, "分享视频链接").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(chooser)
                 } else {
                     snackbarHostState.showSnackbar("加密流请先离线下载后再分享")
                 }
@@ -927,6 +979,31 @@ private fun VideoPlayerContent(
                 snackbarHostState.showSnackbar("分享失败：${t.message ?: "未知错误"}")
             } finally {
                 isPreparingShare = false
+            }
+        }
+    }
+
+    fun launchExternalVideoPlayer(app: ExternalPlayerApp) {
+        val urlToLaunch = latestResolvedSource?.externalUrl
+        if (urlToLaunch.isNullOrBlank() || ExternalPlayerLauncher.isBlockedLocalOrLoopbackUrl(urlToLaunch)) {
+            scope.launch {
+                snackbarHostState.showSnackbar("离线/加密代理流不支持直接唤起外部播放器")
+            }
+            return
+        }
+        val res = ExternalPlayerLauncher.launch(
+            context = context,
+            app = app,
+            url = urlToLaunch,
+            title = latestCurrentObj.name,
+        )
+        res.onSuccess {
+            if (exoPlayer.isPlaying) {
+                exoPlayer.pause()
+            }
+        }.onFailure { err ->
+            scope.launch {
+                snackbarHostState.showSnackbar(err.message ?: "无法唤起外部播放器")
             }
         }
     }
@@ -994,6 +1071,7 @@ private fun VideoPlayerContent(
                         val ms = (sec * 1000.0).toLong().coerceAtLeast(0L)
                         exoPlayer.seekTo(ms)
                         currentSeconds = sec
+                        saveWatchProgress(forceImmediate = true, overridePositionSeconds = sec)
                     },
                     onChangeRate = { rate ->
                         playbackRate = rate
@@ -1011,9 +1089,26 @@ private fun VideoPlayerContent(
                             currentSeconds = currentSeconds,
                             offsetSeconds = subtitleOffsetSeconds,
                             fontScale = settings.subtitleFontScale,
-                            bottomPadding = if (!isInPiPMode && controlsVisible && !isLocked) 74.dp else 16.dp,
+                            bottomPadding = if (!isInPiPMode && controlsVisible && !isLocked) 78.dp else 18.dp,
                         )
                     },
+                    storyboardFrames = storyboardFrames,
+                    hasSubtitles = subtitleCandidates.isNotEmpty(),
+                    subtitleActive = selectedSubtitleId != null,
+                    hasPlaylist = effectivePlaylist.size > 1,
+                    hasPreviousEpisode = currentIndex > 0,
+                    hasNextEpisode = currentIndex + 1 < effectivePlaylist.size,
+                    canOpenExternalPlayer = !resolvedSource?.externalUrl.isNullOrBlank(),
+                    onBack = {
+                        saveWatchProgress(forceImmediate = true)
+                        restoreWindowState()
+                        onDismiss()
+                    },
+                    onOpenSubtitles = { showSubtitleSheet = true },
+                    onOpenPlaylist = { showPlaylistSheet = true },
+                    onOpenExternalPlayer = { showExternalPlayerSheet = true },
+                    onPreviousEpisode = { switchToIndex(currentIndex - 1) },
+                    onNextEpisode = { switchToIndex(currentIndex + 1) },
                 )
 
                 // Loading / buffering spinner
@@ -1021,7 +1116,8 @@ private fun VideoPlayerContent(
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.52f))
+                            .background(Color(0xB312141A))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.24f), CircleShape)
                             .padding(14.dp),
                     ) {
                         CircularProgressIndicator(
@@ -1039,7 +1135,7 @@ private fun VideoPlayerContent(
                     exit = fadeOut() + slideOutVertically { it / 2 },
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(start = 12.dp, bottom = 60.dp),
+                        .padding(start = 12.dp, bottom = 68.dp),
                 ) {
                     val resumedAt = resumeBannerSeconds ?: 0.0
                     FloatingGlassCapsule(tint = Color.Black) {
@@ -1069,6 +1165,7 @@ private fun VideoPlayerContent(
                                 exoPlayer.seekTo(0L)
                                 currentSeconds = 0.0
                                 resumeBannerSeconds = null
+                                saveWatchProgress(forceImmediate = true, overridePositionSeconds = 0.0)
                             },
                         )
                         Icon(
@@ -1082,16 +1179,31 @@ private fun VideoPlayerContent(
                     }
                 }
 
-                // Error overlay with Retry & HLS Transcode fallback
+                // Liquid Glass Error overlay with Retry & HLS Transcode fallback
                 if (errorMessage != null && !isInPiPMode) {
+                    val errorShape = RoundedCornerShape(22.dp)
+                    val errorRim = Brush.linearGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.36f),
+                            Color.White.copy(alpha = 0.12f),
+                            Color.White.copy(alpha = 0.05f),
+                        ),
+                    )
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.80f))
+                            .background(Color.Black.copy(alpha = 0.72f))
                             .padding(20.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Column(
+                            modifier = Modifier
+                                .widthIn(max = 360.dp)
+                                .fillMaxWidth()
+                                .clip(errorShape)
+                                .background(Color(0xD915171F))
+                                .border(0.75.dp, errorRim, errorShape)
+                                .padding(horizontal = 22.dp, vertical = 20.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
@@ -1114,6 +1226,7 @@ private fun VideoPlayerContent(
                                         errorMessage = null
                                         reloadNonce += 1
                                     },
+                                    shape = CircleShape,
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = IosSystemBlueDark,
                                     ),
@@ -1136,6 +1249,7 @@ private fun VideoPlayerContent(
                                             errorMessage = null
                                             triggerTranscodeFallback(manual = true)
                                         },
+                                        shape = CircleShape,
                                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                                     ) {
                                         Icon(
@@ -1221,6 +1335,7 @@ private fun VideoPlayerContent(
                 onSeekTo = { targetSec ->
                     exoPlayer.seekTo((targetSec * 1000.0).toLong().coerceAtLeast(0L))
                     currentSeconds = targetSec
+                    saveWatchProgress(forceImmediate = true, overridePositionSeconds = targetSec)
                 },
             )
         }
@@ -1245,24 +1360,7 @@ private fun VideoPlayerContent(
         ExternalPlayerCard(
             externalUrl = resolvedSource?.externalUrl,
             title = currentObj.name,
-            onLaunchPlayer = { app ->
-                val urlToLaunch = resolvedSource?.externalUrl ?: resolvedSource?.playbackUrl.orEmpty()
-                val res = ExternalPlayerLauncher.launch(
-                    context = context,
-                    app = app,
-                    url = urlToLaunch,
-                    title = currentObj.name,
-                )
-                res.onSuccess {
-                    if (exoPlayer.isPlaying) {
-                        exoPlayer.pause()
-                    }
-                }.onFailure { err ->
-                    scope.launch {
-                        snackbarHostState.showSnackbar(err.message ?: "无法唤起外部播放器")
-                    }
-                }
-            },
+            onLaunchPlayer = { app -> launchExternalVideoPlayer(app) },
         )
 
         // 6. Related Files Card
@@ -1311,6 +1409,7 @@ private fun VideoPlayerContent(
                         size = 38.dp,
                         onClick = {
                             saveWatchProgress(forceImmediate = true)
+                            restoreWindowState()
                             onDismiss()
                         },
                     ) {
@@ -1406,6 +1505,7 @@ private fun VideoPlayerContent(
                                 onSeekTo = { targetSec ->
                                     exoPlayer.seekTo((targetSec * 1000.0).toLong().coerceAtLeast(0L))
                                     currentSeconds = targetSec
+                                    saveWatchProgress(forceImmediate = true, overridePositionSeconds = targetSec)
                                 },
                             )
                         }
@@ -1494,18 +1594,21 @@ private fun VideoPlayerContent(
         )
     }
 
-    // Playlist Selector Sheet
+    // Playlist Selector Liquid Glass Sheet
     if (showPlaylistSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showPlaylistSheet = false },
             sheetState = sheetState,
-            containerColor = colors.cardBackground,
-            contentColor = colors.label,
+            containerColor = Color(0xF2121318),
+            contentColor = Color.White,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            dragHandle = { PlayerDarkGlassDragHandle() },
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 24.dp),
             ) {
@@ -1525,23 +1628,25 @@ private fun VideoPlayerContent(
                     Text(
                         text = "播放列表 (${effectivePlaylist.size})",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = colors.label,
+                        color = Color.White,
                         modifier = Modifier.weight(1f),
                     )
                 }
 
                 LazyColumn(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    itemsIndexed(effectivePlaylist) { idx, (epPath, epObj) ->
+                    itemsIndexed(effectivePlaylist) { idx, (_, epObj) ->
                         val selected = idx == currentIndex
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(
-                                    if (selected) colors.accent.copy(alpha = 0.18f) else Color.Transparent,
+                                    if (selected) colors.accent.copy(alpha = 0.20f) else Color.Transparent,
                                 )
                                 .clickable {
                                     showPlaylistSheet = false
@@ -1566,7 +1671,7 @@ private fun VideoPlayerContent(
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                     ),
-                                    color = if (selected) colors.accent else colors.label,
+                                    color = if (selected) colors.accent else Color.White,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1594,6 +1699,103 @@ private fun VideoPlayerContent(
                 }
             }
         }
+    }
+
+    // Fullscreen Subtitle Selector Liquid Glass Sheet
+    if (showSubtitleSheet && subtitleCandidates.isNotEmpty()) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showSubtitleSheet = false },
+            sheetState = sheetState,
+            containerColor = Color(0xF2121318),
+            contentColor = Color.White,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            dragHandle = { PlayerDarkGlassDragHandle() },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+            ) {
+                ExternalSubtitleCard(
+                    candidates = subtitleCandidates,
+                    selectedId = selectedSubtitleId,
+                    isLoading = isLoadingSubtitle,
+                    errorMessage = subtitleError,
+                    offsetSeconds = subtitleOffsetSeconds,
+                    onSelectSubtitle = { id -> selectedSubtitleId = id },
+                    onAdjustOffset = { delta ->
+                        subtitleOffsetSeconds = (subtitleOffsetSeconds + delta).coerceIn(-30.0, 30.0)
+                    },
+                    onResetOffset = { subtitleOffsetSeconds = 0.0 },
+                )
+            }
+        }
+    }
+
+    // Fullscreen External Player Liquid Glass Sheet
+    if (showExternalPlayerSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showExternalPlayerSheet = false },
+            sheetState = sheetState,
+            containerColor = Color(0xF2121318),
+            contentColor = Color.White,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            dragHandle = { PlayerDarkGlassDragHandle() },
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+            ) {
+                ExternalPlayerCard(
+                    externalUrl = resolvedSource?.externalUrl,
+                    title = currentObj.name,
+                    onLaunchPlayer = { app ->
+                        showExternalPlayerSheet = false
+                        launchExternalVideoPlayer(app)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerDarkGlassDragHandle() {
+    val topRim = remember {
+        Brush.horizontalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.06f),
+                Color.White.copy(alpha = 0.34f),
+                Color.White.copy(alpha = 0.06f),
+            ),
+        )
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(0.75.dp)
+                .background(topRim),
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Box(
+            modifier = Modifier
+                .width(38.dp)
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.32f)),
+        )
+        Spacer(modifier = Modifier.height(10.dp))
     }
 }
 
@@ -1856,7 +2058,7 @@ private fun VideoInfoAndActionsCard(
                 }
             }
 
-            IosHairlineDivider()
+            IosHairlineDivider(startIndent = 0.dp)
 
             // Action row matching iOS action bar
             Row(

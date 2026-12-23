@@ -76,4 +76,17 @@ data class AppSettings(
 ) {
     val preferredPlayer: ExternalPlayerApp
         get() = ExternalPlayerApp.fromId(preferredPlayerId)
+
+    /**
+     * Clamps numeric settings to safe bounds after loading from disk or user updates
+     * (prevents non-finite or out-of-range values from crashing Compose layouts or caches).
+     */
+    fun sanitized(): AppSettings = copy(
+        videoThumbFraction = if (videoThumbFraction.isFinite()) videoThumbFraction.coerceIn(0.05, 0.95) else 0.1,
+        slideshowIntervalSeconds = if (slideshowIntervalSeconds.isFinite()) slideshowIntervalSeconds.coerceIn(2.0, 120.0) else 4.0,
+        subtitleFontScale = if (subtitleFontScale.isFinite()) subtitleFontScale.coerceIn(0.7, 2.5) else 1.0,
+        gridColumnCount = gridColumnCount.coerceIn(2, 4),
+        textPreviewFontSize = if (textPreviewFontSize.isFinite()) textPreviewFontSize.coerceIn(10.0, 32.0) else 13.0,
+        ciphertextCacheCapMb = ciphertextCacheCapMb.coerceIn(32, 8192),
+    )
 }

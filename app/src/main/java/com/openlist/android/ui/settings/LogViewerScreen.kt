@@ -21,30 +21,30 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -68,13 +69,23 @@ import com.openlist.android.core.util.AppLogger
 import com.openlist.android.core.util.LogEntry
 import com.openlist.android.core.util.LogLevel
 import com.openlist.android.ui.theme.AmbientGlassBackground
+import com.openlist.android.ui.theme.EmptyStateGlassCard
+import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassPill
+import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
+import com.openlist.android.ui.theme.liquidGlass
+import com.openlist.android.ui.theme.rememberGlassSheenBrush
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private const val ALL_CATEGORIES = "全部"
+private const val MAX_CLIPBOARD_LOG_CHARS = 250_000
 
 @Composable
 fun LogViewerScreen(
@@ -87,13 +98,27 @@ fun LogViewerScreen(
 
     val entries by AppLogger.entries.collectAsState()
     var selectedLevel by remember { mutableStateOf<LogLevel?>(null) }
+    var selectedCategory by remember { mutableStateOf(ALL_CATEGORIES) }
     var searchQuery by remember { mutableStateOf("") }
     var showClearConfirm by remember { mutableStateOf(false) }
 
-    val filteredEntries = remember(entries, selectedLevel, searchQuery) {
+    val categories = remember(entries) {
+        val unique = entries.map { it.category }.distinct().sorted()
+        listOf(ALL_CATEGORIES) + unique
+    }
+
+    // Reset category filter if previously selected category no longer exists after clear/trim
+    LaunchedEffect(categories) {
+        if (selectedCategory != ALL_CATEGORIES && selectedCategory !in categories) {
+            selectedCategory = ALL_CATEGORIES
+        }
+    }
+
+    val filteredEntries = remember(entries, selectedLevel, selectedCategory, searchQuery) {
         val q = searchQuery.trim()
         entries.asReversed().filter { entry ->
             (selectedLevel == null || entry.level == selectedLevel) &&
+                (selectedCategory == ALL_CATEGORIES || entry.category == selectedCategory) &&
                 (q.isEmpty() ||
                     entry.message.contains(q, ignoreCase = true) ||
                     entry.category.contains(q, ignoreCase = true) ||
@@ -103,118 +128,142 @@ fun LogViewerScreen(
 
     fun buildFilteredLogText(): String {
         val q = searchQuery.trim().takeIf { it.isNotEmpty() }
+        val cat = selectedCategory.takeIf { it != ALL_CATEGORIES }
         return AppLogger.exportText(
             filterLevel = selectedLevel,
-            filterCategory = null,
+            filterCategory = cat,
             query = q,
         )
     }
+
+    val barSheen = rememberGlassSheenBrush(colors)
 
     Box(modifier = Modifier.fillMaxSize()) {
         AmbientGlassBackground()
 
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top Bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.cardBackground.copy(alpha = 0.94f))
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .height(52.dp)
-                    .padding(horizontal = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onBack) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "返回",
-                        tint = colors.accent,
-                    )
-                }
+            // Liquid Glass Top Bar
+            GlassTopBar(
+                title = "运行日志（${filteredEntries.size}）",
+                subtitle = if (filteredEntries.size != entries.size) {
+                    "已筛选 ${filteredEntries.size} / ${entries.size} 条"
+                } else {
+                    "共 ${entries.size} 条脱敏诊断日志"
+                },
+                leading = {
+                    GlassCircle(
+                        size = 36.dp,
+                        clear = true,
+                        onClick = onBack,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回",
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                },
+                trailing = {
+                    IconButton(
+                        enabled = filteredEntries.isNotEmpty(),
+                        onClick = {
+                            if (filteredEntries.isEmpty()) return@IconButton
+                            val exported = buildFilteredLogText()
+                            if (exported.isEmpty()) return@IconButton
+                            val clipped = if (exported.length > MAX_CLIPBOARD_LOG_CHARS) {
+                                exported.takeLast(MAX_CLIPBOARD_LOG_CHARS)
+                            } else {
+                                exported
+                            }
+                            runCatching {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("OpenList Logs", clipped))
+                                val msg = if (exported.length > MAX_CLIPBOARD_LOG_CHARS) {
+                                    "日志较长，已复制末尾 ${MAX_CLIPBOARD_LOG_CHARS / 1000}K 字符（完整日志请使用导出）"
+                                } else {
+                                    "已复制 ${filteredEntries.size} 条日志"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }.onFailure {
+                                Toast.makeText(context, "复制失败，请使用导出文件分享", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "复制日志",
+                            tint = if (filteredEntries.isNotEmpty()) colors.accent else colors.tertiaryLabel,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
 
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "运行日志",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.label,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "显示 ${filteredEntries.size} / ${entries.size} 条",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.secondaryLabel,
-                    )
-                }
+                    IconButton(
+                        enabled = filteredEntries.isNotEmpty(),
+                        onClick = {
+                            if (filteredEntries.isEmpty()) return@IconButton
+                            scope.launch {
+                                exportAndShareLogs(context, buildFilteredLogText())
+                            }
+                        },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "导出并分享日志",
+                            tint = if (filteredEntries.isNotEmpty()) colors.accent else colors.tertiaryLabel,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
 
-                IconButton(
-                    onClick = {
-                        val exported = buildFilteredLogText()
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("OpenList Logs", exported))
-                        Toast.makeText(context, "已复制 ${filteredEntries.size} 条日志", Toast.LENGTH_SHORT).show()
-                    },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = "复制日志",
-                        tint = colors.accent,
-                    )
-                }
-
-                IconButton(
-                    onClick = {
-                        scope.launch {
-                            exportAndShareLogs(context, buildFilteredLogText())
-                        }
-                    },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Share,
-                        contentDescription = "导出并分享日志",
-                        tint = colors.accent,
-                    )
-                }
-
-                IconButton(
-                    onClick = {
-                        if (entries.isNotEmpty()) {
-                            showClearConfirm = true
-                        }
-                    },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Delete,
-                        contentDescription = "清空日志",
-                        tint = if (entries.isNotEmpty()) colors.danger else colors.tertiaryLabel,
-                    )
-                }
-            }
-            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+                    IconButton(
+                        enabled = entries.isNotEmpty(),
+                        onClick = {
+                            if (entries.isNotEmpty()) {
+                                showClearConfirm = true
+                            }
+                        },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Delete,
+                            contentDescription = "清空日志",
+                            tint = if (entries.isNotEmpty()) colors.danger else colors.tertiaryLabel,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                },
+            )
 
             val readableMaxWidth = if (layoutInfo.isTabletOrWide) 1040.dp else Dp.Unspecified
             val filterHorizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 14.dp
             val listHorizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 12.dp
 
-            // Search bar & Level filter chips
+            // Translucent Liquid Glass Search Bar + Level & Category Filter Bar
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(colors.cardBackground.copy(alpha = 0.88f)),
+                    .background(colors.glassBarSurface)
+                    .background(barSheen),
             ) {
                 ReadableContentContainer(maxWidth = readableMaxWidth) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = filterHorizontalPad, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp),
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.elevatedSurface)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .liquidGlass(
+                                    shape = CircleShape,
+                                    clear = true,
+                                    elevated = false,
+                                    elevation = 0.dp,
+                                )
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
@@ -223,11 +272,11 @@ fun LogViewerScreen(
                                 tint = colors.secondaryLabel,
                                 modifier = Modifier.size(16.dp),
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
                             Box(modifier = Modifier.weight(1f)) {
                                 if (searchQuery.isEmpty()) {
                                     Text(
-                                        text = "按模块或关键词过滤日志…",
+                                        text = "按模块或关键词搜索日志…",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = colors.tertiaryLabel,
                                     )
@@ -253,15 +302,16 @@ fun LogViewerScreen(
                             }
                         }
 
+                        // Combined Level + Category Liquid Glass capsule filter bar (matching iOS LogViewerView.swift)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             LogFilterChip(
-                                label = "ALL (${entries.size})",
+                                label = "全部级别 (${entries.size})",
                                 selected = selectedLevel == null,
                                 tint = colors.accent,
                                 onClick = { selectedLevel = null },
@@ -277,11 +327,42 @@ fun LogViewerScreen(
                                     },
                                 )
                             }
+
+                            if (categories.size > 1) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(horizontal = 3.dp)
+                                        .width(1.dp)
+                                        .height(16.dp)
+                                        .background(colors.separator),
+                                )
+                                categories.forEach { category ->
+                                    LogFilterChip(
+                                        label = category,
+                                        selected = selectedCategory == category,
+                                        tint = colors.teal,
+                                        onClick = { selectedCategory = category },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.6.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                colors.separator.copy(alpha = 0.25f),
+                                colors.glassBorder.copy(alpha = if (colors.isDark) 0.28f else 0.65f),
+                                colors.separator.copy(alpha = 0.25f),
+                            ),
+                        ),
+                    ),
+            )
 
             // Monospace Log List
             if (filteredEntries.isEmpty()) {
@@ -290,12 +371,25 @@ fun LogViewerScreen(
                         .weight(1f)
                         .fillMaxWidth()
                         .windowInsetsPadding(WindowInsets.navigationBars),
-                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = if (entries.isEmpty()) "暂无运行日志" else "没有匹配的日志记录",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.secondaryLabel,
+                    EmptyStateGlassCard(
+                        icon = Icons.Rounded.BugReport,
+                        title = if (entries.isEmpty()) "暂无运行日志" else "没有匹配的日志记录",
+                        description = if (entries.isEmpty()) {
+                            "复现操作（如浏览目录、加载封面、播放视频或解密文件）后即可在此查看详细诊断信息。"
+                        } else {
+                            "尝试调整日志级别、模块筛选或清空搜索关键词。"
+                        },
+                        actionTitle = if (entries.isNotEmpty() && (selectedLevel != null || selectedCategory != ALL_CATEGORIES || searchQuery.isNotBlank())) {
+                            "重置筛选条件"
+                        } else {
+                            null
+                        },
+                        onAction = {
+                            selectedLevel = null
+                            selectedCategory = ALL_CATEGORIES
+                            searchQuery = ""
+                        },
                     )
                 }
             } else {
@@ -308,8 +402,8 @@ fun LogViewerScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .windowInsetsPadding(WindowInsets.navigationBars),
-                            contentPadding = PaddingValues(horizontal = listHorizontalPad, vertical = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            contentPadding = PaddingValues(horizontal = listHorizontalPad, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             items(filteredEntries, key = { it.id }) { entry ->
                                 LogEntryCard(entry = entry)
@@ -331,6 +425,7 @@ fun LogViewerScreen(
                     onClick = {
                         showClearConfirm = false
                         AppLogger.clear()
+                        selectedCategory = ALL_CATEGORIES
                         Toast.makeText(context, "已清空日志", Toast.LENGTH_SHORT).show()
                     },
                 ) {
@@ -354,19 +449,21 @@ private fun LogFilterChip(
     onClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
-    Text(
-        text = label,
-        style = MaterialTheme.typography.labelSmall.copy(
-            fontFamily = FontFamily.Monospace,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-        ),
-        color = if (selected) Color.White else tint,
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) tint else colors.elevatedSurface)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-    )
+    GlassPill(
+        tint = if (selected) tint else null,
+        clear = !selected,
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 5.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            ),
+            color = if (selected) tint else colors.label,
+        )
+    }
 }
 
 @Composable
@@ -374,62 +471,65 @@ private fun LogEntryCard(entry: LogEntry) {
     val colors = LocalOpenListColors.current
     val levelColor = logLevelColor(entry.level, colors)
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.cardBackground)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+    GlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 14.dp,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = entry.level.name,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
+                    ),
+                    color = levelColor,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(levelColor.copy(alpha = 0.16f))
+                        .padding(horizontal = 7.dp, vertical = 1.dp),
+                )
+                Text(
+                    text = entry.category,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp,
+                    ),
+                    color = colors.accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    text = AppLogger.formatTimestamp(entry.timestampMs),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                    ),
+                    color = colors.tertiaryLabel,
+                )
+            }
             Text(
-                text = entry.level.name,
-                style = MaterialTheme.typography.labelSmall.copy(
+                text = entry.message,
+                style = MaterialTheme.typography.bodySmall.copy(
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 10.sp,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
                 ),
-                color = Color.White,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(levelColor)
-                    .padding(horizontal = 5.dp, vertical = 1.dp),
-            )
-            Text(
-                text = entry.category,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 11.sp,
-                ),
-                color = colors.accent,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            Text(
-                text = AppLogger.formatTimestamp(entry.timestampMs),
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                ),
-                color = colors.tertiaryLabel,
+                color = colors.label,
             )
         }
-        Text(
-            text = entry.message,
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
-            ),
-            color = colors.label,
-        )
     }
 }
 
@@ -438,12 +538,16 @@ private fun logLevelColor(
     colors: com.openlist.android.ui.theme.OpenListColors,
 ): Color = when (level) {
     LogLevel.DEBUG -> colors.secondaryLabel
-    LogLevel.INFO -> colors.accent
+    LogLevel.INFO -> colors.teal
     LogLevel.WARN -> colors.warning
     LogLevel.ERROR -> colors.danger
 }
 
 private suspend fun exportAndShareLogs(context: Context, text: String) {
+    if (text.isBlank()) {
+        Toast.makeText(context, "暂无可导出的日志", Toast.LENGTH_SHORT).show()
+        return
+    }
     val fileResult = withContext(Dispatchers.IO) {
         runCatching {
             val exportDir = File(context.cacheDir, "openlist_logs").apply { mkdirs() }

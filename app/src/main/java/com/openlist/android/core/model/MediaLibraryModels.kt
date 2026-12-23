@@ -1,10 +1,45 @@
 package com.openlist.android.core.model
 
 import com.openlist.android.core.util.PathUtils
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+
+/**
+ * Decodes JSON strings, booleans, numbers, arrays, objects, or nulls into a String
+ * so schema variations across OpenList/AList forks (e.g. `proxied` or `episodes`)
+ * never abort response decoding.
+ */
+object LenientStringSerializer : KSerializer<String> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("LenientString", PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: String) {
+        encoder.encodeString(value)
+    }
+
+    override fun deserialize(decoder: Decoder): String {
+        if (decoder !is JsonDecoder) {
+            return decoder.decodeString()
+        }
+        return when (val element = decoder.decodeJsonElement()) {
+            is JsonNull -> ""
+            is JsonPrimitive -> element.content
+            else -> element.toString()
+        }
+    }
+}
 
 @Serializable
 data class MediaLibraryStatus(
@@ -44,7 +79,9 @@ data class MediaLibraryItem(
     @SerialName("video_type") val videoType: String = "",
     @SerialName("is_folder") val isFolder: Boolean = false,
     @SerialName("folder_path") val folderPath: String = "/",
-    @SerialName("episodes") val episodesRaw: String = "",
+    @SerialName("episodes")
+    @Serializable(with = LenientStringSerializer::class)
+    val episodesRaw: String = "",
 ) {
     val displayTitle: String
         get() = scrapedName.ifEmpty { fileName }
@@ -66,9 +103,12 @@ data class MediaLibraryItem(
     }
 
     companion object {
+        @OptIn(ExperimentalSerializationApi::class)
         private val episodeJson = Json {
             ignoreUnknownKeys = true
             coerceInputValues = true
+            isLenient = true
+            explicitNulls = false
         }
     }
 }
@@ -87,7 +127,8 @@ data class MediaStreamUrlResponse(
     val url: String = "",
     val path: String = "",
     val name: String = "",
-    val proxied: Boolean = false,
+    @Serializable(with = LenientStringSerializer::class)
+    val proxied: String = "",
 )
 
 @Serializable

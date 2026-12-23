@@ -78,7 +78,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/android-v* ]]; then
             VERSION="${GITHUB_REF_NAME#android-v}"
           else
-            VERSION="1.9.3"
+            VERSION="1.9.4"
           fi
           VERSION_CODE="${GITHUB_RUN_NUMBER:-1}"
           echo "ANDROID_VERSION_NAME=${VERSION}" >> "${GITHUB_ENV}"

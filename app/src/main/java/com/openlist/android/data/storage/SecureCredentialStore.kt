@@ -2,21 +2,30 @@ package com.openlist.android.data.storage
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.openlist.android.core.util.AppLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.KeyStoreException
+import java.security.UnrecoverableKeyException
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.AEADBadTagException
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
+import javax.crypto.IllegalBlockSizeException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -85,6 +94,10 @@ class InMemoryCredentialStore(
 
 private val Context.secureCredsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = CredentialStore.DATASTORE_NAME,
+    corruptionHandler = ReplaceFileCorruptionHandler { e ->
+        AppLogger.w("SecureStore", "Corrupted credential DataStore recovered with empty store: ${e.message}")
+        emptyPreferences()
+    },
 )
 
 /**
@@ -92,7 +105,8 @@ private val Context.secureCredsDataStore: DataStore<Preferences> by preferencesD
  *
  * Each entry is encoded as Base64(`[12B IV || ciphertext || 16B GCM tag]`).
  * An in-memory cache ensures UI/scroll paths never block on Keystore IPC; transient Keystore
- * errors are deliberately not cached so subsequent reads recover cleanly.
+ * errors are deliberately not cached so subsequent reads recover cleanly, while permanently
+ * invalidated keys or backup-restored unreadable ciphertexts self-heal without crashing.
  */
 class AndroidSecureCredentialStore(
     context: Context,
@@ -109,24 +123,42 @@ class AndroidSecureCredentialStore(
     override suspend fun preload() = withContext(Dispatchers.IO) {
         val prefs = try {
             dataStore.data.first()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             AppLogger.w("SecureStore", "Failed to read secure credential store: ${e.message}")
             return@withContext
         }
         val entries = prefs.asMap()
+        val corruptedKeys = ArrayList<String>()
+        var keyInvalidated = false
+
         for ((prefKey, rawVal) in entries) {
             val encoded = rawVal as? String ?: continue
             val keyName = prefKey.name
             when (val result = decryptWithOutcome(encoded)) {
                 is DecryptOutcome.Success -> cache[keyName] = OptionalValue.Present(result.plaintext)
                 is DecryptOutcome.Corrupted -> {
-                    AppLogger.w("SecureStore", "Corrupted credential entry skipped for key=$keyName")
+                    cache[keyName] = OptionalValue.Absent
+                    corruptedKeys.add(keyName)
+                    AppLogger.w("SecureStore", "Corrupted/unreadable credential entry pruned for key=$keyName")
+                }
+                is DecryptOutcome.KeyInvalidated -> {
+                    cache[keyName] = OptionalValue.Absent
+                    keyInvalidated = true
+                    AppLogger.w("SecureStore", "Master key invalidated while preloading key=$keyName: ${result.reason}")
                 }
                 is DecryptOutcome.TransientError -> {
                     // Intentionally do NOT cache transient Keystore errors.
                     AppLogger.w("SecureStore", "Transient Keystore error preloading key=$keyName: ${result.reason}")
                 }
             }
+        }
+
+        if (keyInvalidated) {
+            resetAfterKeyInvalidation()
+        } else if (corruptedKeys.isNotEmpty()) {
+            pruneKeysSafely(corruptedKeys)
         }
     }
 
@@ -146,6 +178,8 @@ class AndroidSecureCredentialStore(
         return withContext(Dispatchers.IO) {
             val encoded = try {
                 dataStore.data.first()[stringPreferencesKey(key)]
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLogger.w("SecureStore", "Failed to read key=$key: ${e.message}")
                 return@withContext null
@@ -162,7 +196,15 @@ class AndroidSecureCredentialStore(
                     outcome.plaintext
                 }
                 is DecryptOutcome.Corrupted -> {
-                    AppLogger.w("SecureStore", "Corrupted ciphertext for key=$key")
+                    cache[key] = OptionalValue.Absent
+                    pruneKeysSafely(listOf(key))
+                    AppLogger.w("SecureStore", "Corrupted ciphertext pruned for key=$key")
+                    null
+                }
+                is DecryptOutcome.KeyInvalidated -> {
+                    cache[key] = OptionalValue.Absent
+                    resetAfterKeyInvalidation()
+                    AppLogger.w("SecureStore", "Master key invalidated reading key=$key: ${outcome.reason}")
                     null
                 }
                 is DecryptOutcome.TransientError -> {
@@ -175,49 +217,125 @@ class AndroidSecureCredentialStore(
     }
 
     override suspend fun set(key: String, value: String) = withContext(Dispatchers.IO) {
-        val encoded = encrypt(value)
-        val prefKey = stringPreferencesKey(key)
-        dataStore.edit { prefs ->
-            prefs[prefKey] = encoded
-        }
         cache[key] = OptionalValue.Present(value)
+        val encoded = try {
+            encryptWithRecovery(value)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("SecureStore", "Failed to encrypt credential key=$key: ${e.message}")
+            return@withContext
+        }
+        val prefKey = stringPreferencesKey(key)
+        try {
+            dataStore.edit { prefs ->
+                prefs[prefKey] = encoded
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("SecureStore", "Failed to persist credential key=$key: ${e.message}")
+        }
     }
 
     override suspend fun remove(key: String) = withContext(Dispatchers.IO) {
-        val prefKey = stringPreferencesKey(key)
-        dataStore.edit { prefs ->
-            prefs.remove(prefKey)
-        }
         cache[key] = OptionalValue.Absent
+        val prefKey = stringPreferencesKey(key)
+        try {
+            dataStore.edit { prefs ->
+                prefs.remove(prefKey)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("SecureStore", "Failed to remove credential key=$key: ${e.message}")
+        }
     }
 
     override suspend fun removeAll(keys: Collection<String>) = withContext(Dispatchers.IO) {
         if (keys.isEmpty()) return@withContext
-        dataStore.edit { prefs ->
-            for (key in keys) {
-                prefs.remove(stringPreferencesKey(key))
-            }
-        }
         for (key in keys) {
             cache[key] = OptionalValue.Absent
+        }
+        try {
+            dataStore.edit { prefs ->
+                for (key in keys) {
+                    prefs.remove(stringPreferencesKey(key))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("SecureStore", "Failed to remove credential batch: ${e.message}")
         }
     }
 
     override suspend fun clear() = withContext(Dispatchers.IO) {
-        dataStore.edit { prefs ->
-            prefs.clear()
-        }
         cache.clear()
+        try {
+            dataStore.edit { prefs ->
+                prefs.clear()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("SecureStore", "Failed to clear credential store: ${e.message}")
+        }
     }
 
     private sealed interface DecryptOutcome {
         data class Success(val plaintext: String) : DecryptOutcome
         data object Corrupted : DecryptOutcome
+        data class KeyInvalidated(val reason: String) : DecryptOutcome
         data class TransientError(val reason: String) : DecryptOutcome
     }
 
-    private fun encrypt(plaintext: String): String {
-        val secretKey = getOrCreateSecretKey()
+    private suspend fun resetAfterKeyInvalidation() {
+        try {
+            getOrCreateSecretKey(forceRegenerate = true)
+        } catch (e: Exception) {
+            AppLogger.e("SecureStore", "Failed to regenerate master key: ${e.message}")
+        }
+        try {
+            dataStore.edit { prefs ->
+                prefs.clear()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("SecureStore", "Failed to clear invalidated credential store: ${e.message}")
+        }
+        cache.clear()
+    }
+
+    private suspend fun pruneKeysSafely(keys: Collection<String>) {
+        if (keys.isEmpty()) return
+        try {
+            dataStore.edit { prefs ->
+                for (key in keys) {
+                    prefs.remove(stringPreferencesKey(key))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("SecureStore", "Failed to prune corrupted keys: ${e.message}")
+        }
+    }
+
+    private suspend fun encryptWithRecovery(plaintext: String): String {
+        return try {
+            encrypt(plaintext, forceRegenerateKey = false)
+        } catch (e: Exception) {
+            if (!isPermanentKeyFailure(e)) throw e
+            AppLogger.w("SecureStore", "Regenerating invalidated master key during encrypt: ${e.message}")
+            resetAfterKeyInvalidation()
+            encrypt(plaintext, forceRegenerateKey = true)
+        }
+    }
+
+    private fun encrypt(plaintext: String, forceRegenerateKey: Boolean): String {
+        val secretKey = getOrCreateSecretKey(forceRegenerate = forceRegenerateKey)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey)
         val iv = cipher.iv
@@ -245,23 +363,50 @@ class AndroidSecureCredentialStore(
         val ciphertextWithTag = raw.copyOfRange(IV_SIZE_BYTES, raw.size)
 
         return try {
-            val secretKey = getOrCreateSecretKey()
+            val secretKey = getOrCreateSecretKey(forceRegenerate = false)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
             val plaintextBytes = cipher.doFinal(ciphertextWithTag)
             DecryptOutcome.Success(String(plaintextBytes, Charsets.UTF_8))
         } catch (_: AEADBadTagException) {
             DecryptOutcome.Corrupted
+        } catch (_: BadPaddingException) {
+            DecryptOutcome.Corrupted
+        } catch (_: IllegalBlockSizeException) {
+            DecryptOutcome.Corrupted
         } catch (e: Exception) {
-            DecryptOutcome.TransientError(e.message ?: e::class.java.simpleName)
+            if (isPermanentKeyFailure(e)) {
+                DecryptOutcome.KeyInvalidated(e.message ?: e::class.java.simpleName)
+            } else {
+                DecryptOutcome.TransientError(e.message ?: e::class.java.simpleName)
+            }
         }
     }
 
-    private fun getOrCreateSecretKey(): SecretKey {
+    private fun isPermanentKeyFailure(error: Throwable): Boolean =
+        error is KeyPermanentlyInvalidatedException ||
+            error is UnrecoverableKeyException ||
+            error is InvalidKeyException
+
+    private fun getOrCreateSecretKey(forceRegenerate: Boolean = false): SecretKey {
         synchronized(keyLock) {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val existing = keyStore.getKey(CredentialStore.KEY_ALIAS, null) as? SecretKey
-            if (existing != null) return existing
+            if (forceRegenerate) {
+                runCatching { keyStore.deleteEntry(CredentialStore.KEY_ALIAS) }
+            } else {
+                val existing = try {
+                    keyStore.getKey(CredentialStore.KEY_ALIAS, null) as? SecretKey
+                } catch (e: UnrecoverableKeyException) {
+                    AppLogger.w("SecureStore", "Unrecoverable master key; deleting alias: ${e.message}")
+                    runCatching { keyStore.deleteEntry(CredentialStore.KEY_ALIAS) }
+                    null
+                } catch (e: KeyStoreException) {
+                    AppLogger.w("SecureStore", "KeyStoreException reading master key; deleting alias: ${e.message}")
+                    runCatching { keyStore.deleteEntry(CredentialStore.KEY_ALIAS) }
+                    null
+                }
+                if (existing != null) return existing
+            }
 
             val keyGenerator = KeyGenerator.getInstance(
                 KeyProperties.KEY_ALGORITHM_AES,

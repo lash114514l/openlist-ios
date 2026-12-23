@@ -314,7 +314,7 @@ class CiphertextBlockStore(
 
         var wroteHeader = false
         var wroteAnyBlock = false
-        var updatedBitmask = meta.bitmask
+        val writtenIndices = ArrayList<Long>(validated.size)
 
         try {
             RandomAccessFile(targetCt, "rw").use { raf ->
@@ -326,7 +326,7 @@ class CiphertextBlockStore(
                 for (item in validated) {
                     raf.seek(item.offset)
                     raf.write(item.data)
-                    updatedBitmask = updatedBitmask.set(item.blockIndex)
+                    writtenIndices.add(item.blockIndex)
                     wroteAnyBlock = true
                 }
             }
@@ -338,6 +338,11 @@ class CiphertextBlockStore(
         }
 
         if (wroteHeader || wroteAnyBlock || needsResetCt || existing == null) {
+            val updatedBitmask = if (writtenIndices.isNotEmpty()) {
+                meta.bitmask.setAll(writtenIndices)
+            } else {
+                meta.bitmask
+            }
             meta = meta.copy(
                 bitmask = updatedBitmask,
                 lastAccessedMs = now,
@@ -537,8 +542,10 @@ class CiphertextBlockStore(
                         lastAccessedMs = System.currentTimeMillis(),
                     )
                 )
-            } else if (ephMeta.exists()) {
-                ephMeta.delete()
+            } else {
+                if (ephMeta.exists()) ephMeta.delete()
+                metaCache.remove(fileKey)
+                lastPersistedAccessMs.remove(fileKey)
             }
             if (pinnedMeta.exists()) pinnedMeta.delete()
         } else {
@@ -768,7 +775,9 @@ class CiphertextBlockStore(
             val rawText = mf.readText(Charsets.UTF_8)
             var decoded = json.decodeFromString<CachedCiphertextMeta>(rawText)
             if (decoded.header32Bytes.size != RcloneCryptCore.FILE_HEADER_SIZE ||
-                decoded.encryptedSize < RcloneCryptCore.FILE_HEADER_SIZE
+                decoded.encryptedSize < RcloneCryptCore.FILE_HEADER_SIZE ||
+                decoded.plaintextSize < 0L ||
+                decoded.totalBlocks != computeTotalBlocks(decoded.encryptedSize)
             ) {
                 mf.delete()
                 return null

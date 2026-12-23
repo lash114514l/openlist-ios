@@ -2,6 +2,7 @@ package com.openlist.android.core.ucdp
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
@@ -10,6 +11,7 @@ import com.openlist.android.core.util.AppLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -93,10 +95,17 @@ class ResourceGuardrailMonitor(
     private val lastDiskProbeMs = AtomicLong(0L)
     private val diskProbeInFlight = AtomicBoolean(false)
     private val testOverrideActive = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var thermalListener: Any? = null
 
     init {
         if (context != null || diskProbeDir != null) {
             refreshNow()
+        }
+        if (context != null) {
+            registerSystemCallbacks(context.applicationContext ?: context)
         }
     }
 
@@ -106,7 +115,7 @@ class ResourceGuardrailMonitor(
      * older than 15 seconds.
      */
     fun currentPolicy(): ResourcePolicySnapshot {
-        if (!testOverrideActive.get()) {
+        if (!testOverrideActive.get() && !closed.get()) {
             maybeScheduleAsyncDiskProbe(force = false)
         }
         return _policy.value
@@ -117,6 +126,7 @@ class ResourceGuardrailMonitor(
      * `StatFs` probe off the main thread.
      */
     fun refreshNow() {
+        if (closed.get()) return
         testOverrideActive.set(false)
         val appContext = context?.applicationContext ?: context
 
@@ -150,7 +160,8 @@ class ResourceGuardrailMonitor(
 
                     val bgRestricted =
                         cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
-                    val congested = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    val congested = !isOffline &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
                         caps != null &&
                         !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
                     isConstrained = bgRestricted || congested
@@ -185,6 +196,77 @@ class ResourceGuardrailMonitor(
         cachedAvailableBytes.set(snapshot.availableOpportunisticBytes)
         lastDiskProbeMs.set(System.currentTimeMillis())
         _policy.value = snapshot
+    }
+
+    /**
+     * Unregisters active network/thermal observers and cancels background disk probes.
+     */
+    fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val appContext = context?.applicationContext ?: context
+        if (appContext != null) {
+            networkCallback?.let { cb ->
+                runCatching {
+                    val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    cm?.unregisterNetworkCallback(cb)
+                }
+            }
+            networkCallback = null
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                (thermalListener as? PowerManager.OnThermalStatusChangedListener)?.let { listener ->
+                    runCatching {
+                        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                        pm?.removeThermalStatusListener(listener)
+                    }
+                }
+            }
+            thermalListener = null
+        }
+        scope.cancel()
+    }
+
+    private fun registerSystemCallbacks(appContext: Context) {
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        if (!testOverrideActive.get()) refreshNow()
+                    }
+
+                    override fun onLost(network: Network) {
+                        if (!testOverrideActive.get()) refreshNow()
+                    }
+
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities,
+                    ) {
+                        if (!testOverrideActive.get()) refreshNow()
+                    }
+                }
+                cm.registerDefaultNetworkCallback(cb)
+                networkCallback = cb
+            }
+        }.onFailure { ex ->
+            AppLogger.d("Guardrail", "Default network callback registration skipped: ${ex.message}")
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm != null) {
+                    val listener = PowerManager.OnThermalStatusChangedListener {
+                        if (!testOverrideActive.get()) refreshNow()
+                    }
+                    pm.addThermalStatusListener(listener)
+                    thermalListener = listener
+                }
+            }.onFailure { ex ->
+                AppLogger.d("Guardrail", "Thermal listener registration skipped: ${ex.message}")
+            }
+        }
     }
 
     private fun resolveProbeDir(): File? {

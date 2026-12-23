@@ -165,12 +165,17 @@ fun ProvideWindowLayoutInfo(
     val configuration = LocalConfiguration.current
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val widthInt = maxWidth.value.roundToInt().coerceAtLeast(1)
-        val info = WindowLayoutInfo(
-            widthDp = maxWidth,
-            heightDp = maxHeight,
-            smallestWidthDp = configuration.smallestScreenWidthDp,
-            widthTier = AdaptiveLayoutMath.classifyWidth(widthInt),
-        )
+        val heightInt = maxHeight.value.roundToInt().coerceAtLeast(1)
+        val smallestWidth = configuration.smallestScreenWidthDp.takeIf { it > 0 }
+            ?: minOf(widthInt, heightInt)
+        val info = androidx.compose.runtime.remember(maxWidth, maxHeight, smallestWidth) {
+            WindowLayoutInfo(
+                widthDp = maxWidth,
+                heightDp = maxHeight,
+                smallestWidthDp = smallestWidth,
+                widthTier = AdaptiveLayoutMath.classifyWidth(widthInt),
+            )
+        }
         CompositionLocalProvider(LocalWindowLayoutInfo provides info) {
             content()
         }

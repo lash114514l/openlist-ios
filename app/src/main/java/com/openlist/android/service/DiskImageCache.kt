@@ -40,6 +40,12 @@ class DiskImageCache(
 
         val file = diskFileForKey(key)
         if (!file.exists() || !file.isFile) return null
+        val fileLen = file.length()
+        if (fileLen <= 0L || fileLen > MAX_SINGLE_DISK_ENTRY_BYTES) {
+            AppLogger.w("DiskImageCache", "Skipping invalid cached image size=$fileLen")
+            runCatching { synchronized(diskLock) { if (file.exists()) file.delete() } }
+            return null
+        }
 
         val bytes = try {
             file.readBytes()
@@ -77,17 +83,30 @@ class DiskImageCache(
         }
     }
 
+    fun clearMemory() {
+        synchronized(memoryLock) {
+            memoryCache.clear()
+            currentMemoryBytes = 0L
+        }
+    }
+
     suspend fun put(key: String, bytes: ByteArray) {
         if (bytes.isEmpty()) return
         putMemoryOnly(key, bytes)
+        if (bytes.size.toLong() > MAX_SINGLE_DISK_ENTRY_BYTES) return
 
+        var writtenTarget: File? = null
         withContext(Dispatchers.IO) {
             ensureCacheDir()
             val target = diskFileForKey(key)
             val tmp = File(cacheDir, ".${target.name}.${UUID.randomUUID()}.tmp")
             try {
                 tmp.writeBytes(bytes)
-                moveAtomically(tmp, target)
+                synchronized(diskLock) {
+                    ensureCacheDir()
+                    moveAtomically(tmp, target)
+                }
+                writtenTarget = target
             } catch (ex: Exception) {
                 AppLogger.w("DiskImageCache", "Failed writing disk image cache: ${ex.message}")
                 runCatching { if (tmp.exists()) tmp.delete() }
@@ -95,7 +114,7 @@ class DiskImageCache(
         }
 
         if (shouldTriggerTrim()) {
-            trimIfNeeded()
+            trimIfNeededInternal(protectedFile = writtenTarget)
         }
     }
 
@@ -106,14 +125,13 @@ class DiskImageCache(
             }
         }
         val file = diskFileForKey(key)
-        runCatching { if (file.exists()) file.delete() }
+        synchronized(diskLock) {
+            runCatching { if (file.exists()) file.delete() }
+        }
     }
 
     suspend fun clearAll() {
-        synchronized(memoryLock) {
-            memoryCache.clear()
-            currentMemoryBytes = 0L
-        }
+        clearMemory()
         withContext(Dispatchers.IO) {
             synchronized(diskLock) {
                 cacheDir.listFiles()?.forEach { child ->
@@ -141,7 +159,11 @@ class DiskImageCache(
         }
     }
 
-    suspend fun trimIfNeeded() = withContext(Dispatchers.IO) {
+    suspend fun trimIfNeeded() {
+        trimIfNeededInternal(protectedFile = null)
+    }
+
+    private suspend fun trimIfNeededInternal(protectedFile: File?) = withContext(Dispatchers.IO) {
         synchronized(diskLock) {
             val files = cacheDir.listFiles()
                 ?.filter { it.isFile && !it.name.startsWith(".") }
@@ -158,6 +180,7 @@ class DiskImageCache(
             if (total <= maxDiskBytes) return@synchronized
 
             val target = trimTargetBytes.coerceIn(0L, maxDiskBytes)
+            val protectedPath = protectedFile?.let { runCatching { it.canonicalPath }.getOrNull() }
             entries.sortWith(
                 compareBy<Triple<File, Long, Long>> { it.second }
                     .thenBy { it.first.name },
@@ -165,6 +188,9 @@ class DiskImageCache(
 
             for ((file, _, size) in entries) {
                 if (total <= target) break
+                if (protectedPath != null && runCatching { file.canonicalPath }.getOrNull() == protectedPath) {
+                    continue
+                }
                 if (runCatching { file.delete() }.getOrDefault(false)) {
                     total = maxOf(0L, total - size)
                 }
@@ -196,6 +222,7 @@ class DiskImageCache(
 
     companion object {
         const val MAX_MEMORY_BYTES: Long = 48L * 1024L * 1024L
+        private const val MAX_SINGLE_DISK_ENTRY_BYTES: Long = 16L * 1024L * 1024L
         private const val TOUCH_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
         private const val TRIM_WRITE_INTERVAL: Int = 20
         private const val TRIM_TIME_INTERVAL_MS: Long = 30_000L

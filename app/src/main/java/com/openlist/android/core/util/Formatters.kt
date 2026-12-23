@@ -59,7 +59,7 @@ object Formatters {
     }
 
     fun formatEta(seconds: Double): String {
-        if (!seconds.isFinite() || seconds < 0.0) return "--"
+        if (!seconds.isFinite() || seconds < 0.0 || seconds >= 365.0 * 86_400.0) return "--"
         val total = ceil(seconds).toLong()
         return when {
             total < 60L -> "${total}s"
@@ -110,10 +110,15 @@ object Formatters {
     fun parseOpenListDateMs(raw: String): Long {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return 0L
+        val isoCandidate = if (trimmed.length >= 19 && trimmed[10] == ' ') {
+            trimmed.replaceRange(10, 11, "T")
+        } else {
+            trimmed
+        }
 
         // Handles standard RFC3339 as well as Go nanosecond timestamps (e.g. .123456789+08:00 or Z).
         try {
-            val odt = OffsetDateTime.parse(trimmed, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+            val odt = OffsetDateTime.parse(isoCandidate, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
             if (odt.year <= 1) return 0L
             return odt.toInstant().toEpochMilli().coerceAtLeast(0L)
         } catch (_: Exception) {
@@ -121,9 +126,17 @@ object Formatters {
         }
 
         try {
-            val instant = Instant.parse(trimmed)
+            val instant = Instant.parse(isoCandidate)
             val epochMs = instant.toEpochMilli()
             return if (epochMs <= 0L) 0L else epochMs
+        } catch (_: Exception) {
+            // Try next format
+        }
+
+        try {
+            val ldt = LocalDateTime.parse(isoCandidate, DateTimeFormatter.ISO_LOCAL_DATE_TIME)
+            if (ldt.year <= 1) return 0L
+            return ldt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli().coerceAtLeast(0L)
         } catch (_: Exception) {
             // Try next format
         }

@@ -206,8 +206,10 @@ object PathUtils {
     fun join(base: String, name: String): String {
         val dir = normalizePath(base)
         val cleanName = name.trim('/')
-        if (cleanName.isEmpty()) return dir
-        return if (dir == "/") "/$cleanName" else "$dir/$cleanName"
+        if (cleanName.isEmpty() || cleanName == ".") return dir
+        if (cleanName == "..") return parentPath(dir)
+        val joined = if (dir == "/") "/$cleanName" else "$dir/$cleanName"
+        return if (cleanName.contains('/')) normalizePath(joined) else joined
     }
 
     fun parentPath(path: String): String {
@@ -292,12 +294,28 @@ object PathUtils {
         if (trimmed.isEmpty()) return null
         if (!trimmed.contains("://")) {
             val lower = trimmed.lowercase(Locale.ROOT)
-            val looksLocal = lower.startsWith("localhost") ||
-                lower.startsWith("127.") ||
-                lower.startsWith("192.168.") ||
-                lower.startsWith("10.") ||
-                rfc1918ClassBRegex.containsMatchIn(lower) ||
-                lower.contains(":")
+            val hostPort = lower.substringBefore('/')
+            val hostOnly = if (hostPort.startsWith("[")) {
+                hostPort.substringAfter('[').substringBefore(']')
+            } else {
+                hostPort.substringBefore(':')
+            }
+            val explicitPort = if (!hostPort.startsWith("[") && hostPort.contains(':')) {
+                hostPort.substringAfterLast(':').toIntOrNull()
+            } else if (hostPort.contains("]:")) {
+                hostPort.substringAfterLast("]:").toIntOrNull()
+            } else {
+                null
+            }
+            val isTailscale = Regex("^100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.").containsMatchIn(hostOnly)
+            val looksLocal = hostOnly == "localhost" ||
+                hostOnly.endsWith(".local") ||
+                hostOnly.startsWith("127.") ||
+                hostOnly.startsWith("192.168.") ||
+                hostOnly.startsWith("10.") ||
+                rfc1918ClassBRegex.containsMatchIn(hostOnly) ||
+                isTailscale ||
+                (explicitPort != null && explicitPort != 443)
             trimmed = (if (looksLocal) "http://" else "https://") + trimmed
         }
         trimmed = trimmed.trimEnd('/')
@@ -389,14 +407,15 @@ object PathUtils {
         val lower = host.lowercase(Locale.ROOT)
         return lower == "localhost" ||
             lower == "127.0.0.1" ||
+            lower.startsWith("127.") ||
             lower == "0.0.0.0" ||
             lower == "::1" ||
             lower == "[::1]"
     }
 
     fun isSameOrigin(urlA: String, urlB: String): Boolean {
-        val a = parseUriOrNull(urlA) ?: return false
-        val b = parseUriOrNull(urlB) ?: return false
+        val a = parseUriOrNull(urlA) ?: parseUriOrNull(percentEncodeFallbackUrl(urlA)) ?: return false
+        val b = parseUriOrNull(urlB) ?: parseUriOrNull(percentEncodeFallbackUrl(urlB)) ?: return false
         val sa = a.scheme?.lowercase(Locale.ROOT) ?: return false
         val sb = b.scheme?.lowercase(Locale.ROOT) ?: return false
         val ha = a.host?.lowercase(Locale.ROOT) ?: return false
@@ -438,7 +457,8 @@ object PathUtils {
         }
         val query = target.rawQuery?.let { "?$it" }.orEmpty()
         val fragment = target.rawFragment?.let { "#$it" }.orEmpty()
-        return buildOrigin(serverUri) + resolvedPath + query + fragment
+        val rewritten = buildOrigin(serverUri) + resolvedPath + query + fragment
+        return parseUriOrNull(rewritten)?.toASCIIString() ?: rewritten
     }
 
     private fun parseUriOrNull(raw: String): URI? = try {

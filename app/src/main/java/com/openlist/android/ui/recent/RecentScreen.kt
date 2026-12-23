@@ -1,6 +1,8 @@
 package com.openlist.android.ui.recent
 
 import android.net.Uri
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,26 +11,36 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -38,8 +50,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -50,12 +60,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.openlist.android.core.model.ExternalPlayerApp
 import com.openlist.android.core.model.FavoriteItem
 import com.openlist.android.core.model.OfflineFileRecord
 import com.openlist.android.core.model.OpenListFileKind
@@ -64,24 +80,30 @@ import com.openlist.android.core.model.ServerConfig
 import com.openlist.android.core.model.WatchHistoryItem
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.PathUtils
+import com.openlist.android.data.network.OpenListApiError
 import com.openlist.android.service.AppContainer
 import com.openlist.android.service.AudioTrackItem
+import com.openlist.android.service.ExternalPlayerLauncher
 import com.openlist.android.ui.browser.FileFormatIconBadge
 import com.openlist.android.ui.browser.FileThumbnailCard
 import com.openlist.android.ui.offline.OfflineSection
 import com.openlist.android.ui.theme.AdaptiveLayoutMath
 import com.openlist.android.ui.theme.AmbientGlassBackground
+import com.openlist.android.ui.theme.EmptyStateGlassCard
 import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassPill
+import com.openlist.android.ui.theme.GlassTopBar
+import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSegmentedControl
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RecentScreen(
     container: AppContainer,
@@ -94,15 +116,20 @@ fun RecentScreen(
 ) {
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     val servers by container.appState.servers.collectAsState()
+    val settings by container.appState.settings.collectAsState()
     val history by container.appState.history.collectAsState()
     val favorites by container.appState.favorites.collectAsState()
     val offlineRecords by container.offlineManager.records.collectAsState()
     val activeDownloads by container.offlineManager.activeTasks.collectAsState()
     val pausedDownloads by container.offlineManager.pausedTasks.collectAsState()
+
+    val navBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val effectiveBottomPadding = bottomContentPadding + navBottomInset + 12.dp
 
     // 0 = 历史, 1 = 收藏, 2 = 离线 (matches iOS RecentView)
     var selectedSegment by remember { mutableIntStateOf(0) }
@@ -116,19 +143,87 @@ fun RecentScreen(
         else -> offlineRecords.isNotEmpty() || activeDownloads.isNotEmpty() || pausedDownloads.isNotEmpty()
     }
 
+    suspend fun resolveDirectMediaUrl(
+        targetServer: ServerConfig,
+        path: String,
+        obj: OpenListObject,
+    ): String? {
+        val dir = PathUtils.parentPath(path)
+        val folderPassword = container.appState.folderPassword(targetServer.id, dir)
+        return withContext(Dispatchers.IO) {
+            var resolved: String? = null
+            try {
+                val api = container.appState.api(targetServer)
+                val info = try {
+                    api.getFile(path = path, password = folderPassword)
+                } catch (unauth: OpenListApiError.Unauthorized) {
+                    if (container.appState.reauthenticateIfNeeded(targetServer)) {
+                        container.appState.api(targetServer).getFile(path = path, password = folderPassword)
+                    } else {
+                        throw unauth
+                    }
+                }
+                if (info.rawUrl.isNotBlank()) {
+                    resolved = PathUtils.resolveMediaUrl(info.rawUrl, targetServer.baseUrlString)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Fall back to directFileUrl below
+            }
+            resolved ?: PathUtils.directFileUrl(
+                serverBase = targetServer.baseUrlString,
+                path = path,
+                sign = obj.sign,
+            ).takeIf { it.isNotBlank() }
+        }
+    }
+
     fun openFileItem(
         targetServer: ServerConfig,
         path: String,
         obj: OpenListObject,
         explicitLocalFile: File? = null,
     ) {
-        val localFile = explicitLocalFile ?: container.offlineManager.localFileFast(targetServer.id, path)
+        val localFile = (explicitLocalFile ?: container.offlineManager.localFileFast(targetServer.id, path))
+            ?.takeIf { it.exists() }
         when {
-            obj.isVideo -> onOpenVideo(targetServer, path, obj, listOf(path to obj), localFile)
+            obj.isVideo -> {
+                val cryptCtx = if (localFile == null) container.appState.cryptContext(targetServer, path) else null
+                val preferred = settings.preferredPlayer
+                if (localFile == null && cryptCtx == null && preferred != ExternalPlayerApp.SYSTEM) {
+                    scope.launch {
+                        val streamUrl = resolveDirectMediaUrl(targetServer, path, obj)
+                        if (streamUrl == null) {
+                            snackbarHostState.showSnackbar("无法获取该视频的直链地址")
+                            return@launch
+                        }
+                        container.appState.recordHistory(
+                            server = targetServer,
+                            path = path,
+                            name = obj.name,
+                            size = obj.size,
+                            isVideo = obj.isVideo,
+                            thumb = obj.thumb,
+                            sign = obj.sign,
+                        )
+                        val launched = ExternalPlayerLauncher.launch(
+                            context = context,
+                            app = preferred,
+                            url = streamUrl,
+                            title = obj.name,
+                        )
+                        launched.onFailure { err ->
+                            snackbarHostState.showSnackbar(err.message ?: "无法调起 ${preferred.displayName}")
+                        }
+                    }
+                } else {
+                    onOpenVideo(targetServer, path, obj, listOf(path to obj), localFile)
+                }
+            }
             obj.isImage -> onOpenImages(targetServer, listOf(path to obj), 0, localFile)
             obj.isAudio -> {
                 scope.launch {
-                    val api = container.appState.api(targetServer)
                     val track = withContext(Dispatchers.IO) {
                         if (localFile != null && localFile.exists()) {
                             AudioTrackItem(
@@ -161,7 +256,9 @@ fun RecentScreen(
                                     )
                                 }
                             } else {
-                                PathUtils.directFileUrl(targetServer.baseUrlString, path, obj.sign)?.let { url ->
+                                val resolvedUrl = resolveDirectMediaUrl(targetServer, path, obj)
+                                resolvedUrl?.let { url ->
+                                    val api = container.appState.api(targetServer)
                                     AudioTrackItem(
                                         id = "${targetServer.id}|$path",
                                         serverId = targetServer.id,
@@ -179,7 +276,7 @@ fun RecentScreen(
                     if (track != null) {
                         container.audioPlayerManager.playQueue(listOf(track), 0)
                     } else {
-                        snackbarHostState.showSnackbar("无法播放该音频文件")
+                        snackbarHostState.showSnackbar("无法解析该音频的播放地址")
                     }
                 }
             }
@@ -192,28 +289,29 @@ fun RecentScreen(
 
         Scaffold(
             containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = {
                 SnackbarHost(
                     hostState = snackbarHostState,
-                    modifier = Modifier.padding(bottom = bottomContentPadding),
+                    modifier = Modifier.padding(bottom = effectiveBottomPadding),
                 )
             },
             topBar = {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = colors.cardBackground.copy(alpha = 0.88f),
-                        titleContentColor = colors.label,
-                    ),
-                    title = {
-                        Text(
-                            text = "最近",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        )
-                    },
-                    actions = {
+                GlassTopBar(
+                    title = "最近与收藏",
+                    centerTitle = false,
+                    trailing = {
                         if (canClearCurrent) {
-                            TextButton(onClick = { showClearConfirm = true }) {
-                                Text("清空", color = colors.danger)
+                            GlassPill(
+                                tint = colors.danger,
+                                onClick = { showClearConfirm = true },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = "清空",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.danger,
+                                )
                             }
                         }
                     },
@@ -228,17 +326,21 @@ fun RecentScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 8.dp),
+                        .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
+                    val offlineBadgeCount = activeDownloads.size + pausedDownloads.size
+                    val offlineLabel = if (offlineBadgeCount > 0) "离线 ($offlineBadgeCount)" else "离线"
                     IosSegmentedControl(
-                        items = listOf("历史", "收藏", "离线"),
+                        items = listOf("历史", "收藏", offlineLabel),
                         selectedIndex = selectedSegment,
                         onSelect = { selectedSegment = it },
                         modifier = if (layoutInfo.isTabletOrWide) {
-                            Modifier.widthIn(max = 420.dp)
-                        } else {
                             Modifier
+                                .widthIn(max = 440.dp)
+                                .fillMaxWidth()
+                        } else {
+                            Modifier.fillMaxWidth()
                         },
                     )
                 }
@@ -248,11 +350,15 @@ fun RecentScreen(
                         container = container,
                         history = history,
                         serverById = serverById,
-                        fallbackServer = activeServer,
-                        bottomContentPadding = bottomContentPadding,
-                        onOpen = { item ->
-                            val targetServer = serverById[item.serverId] ?: activeServer
-                            openFileItem(targetServer, item.path, item.toObject())
+                        bottomContentPadding = effectiveBottomPadding,
+                        onOpen = { item, matchedServer, localOfflineFile ->
+                            val targetServer = matchedServer ?: activeServer
+                            openFileItem(
+                                targetServer = targetServer,
+                                path = item.path,
+                                obj = item.toObject(),
+                                explicitLocalFile = localOfflineFile,
+                            )
                         },
                         onDelete = { item ->
                             scope.launch { container.appState.removeHistoryItem(item.id) }
@@ -262,14 +368,20 @@ fun RecentScreen(
                         container = container,
                         favorites = favorites,
                         serverById = serverById,
-                        fallbackServer = activeServer,
-                        bottomContentPadding = bottomContentPadding,
-                        onOpen = { fav ->
-                            val targetServer = serverById[fav.serverId] ?: activeServer
+                        bottomContentPadding = effectiveBottomPadding,
+                        onOpen = { fav, matchedServer, localOfflineFile ->
                             if (fav.isFolder) {
-                                onNavigateToFolder(targetServer, fav.path)
+                                if (matchedServer != null) {
+                                    onNavigateToFolder(matchedServer, fav.path)
+                                }
                             } else {
-                                openFileItem(targetServer, fav.path, fav.toObject())
+                                val targetServer = matchedServer ?: activeServer
+                                openFileItem(
+                                    targetServer = targetServer,
+                                    path = fav.path,
+                                    obj = fav.toObject(),
+                                    explicitLocalFile = localOfflineFile,
+                                )
                             }
                         },
                         onDelete = { fav ->
@@ -284,17 +396,29 @@ fun RecentScreen(
                         },
                         onOpenLocalRecord = { rec: OfflineFileRecord, localFile: File ->
                             val targetServer = serverById[rec.serverId] ?: activeServer
+                            val leaf = PathUtils.lastPathComponent(rec.path)
+                            val raw = if (leaf.isNotEmpty() && leaf != rec.name) leaf else null
+                            val ext = PathUtils.fileExtension(rec.name)
+                            val kind = when {
+                                rec.isVideo -> OpenListFileKind.VIDEO.raw
+                                rec.isImage -> OpenListFileKind.IMAGE.raw
+                                ext in PathUtils.audioExtensions -> OpenListFileKind.AUDIO.raw
+                                else -> OpenListFileKind.UNKNOWN.raw
+                            }
                             val obj = OpenListObject(
                                 name = rec.name,
                                 size = rec.sizeBytes,
                                 isDir = false,
-                                type = when {
-                                    rec.isVideo -> OpenListFileKind.VIDEO.raw
-                                    rec.isImage -> OpenListFileKind.IMAGE.raw
-                                    else -> OpenListFileKind.UNKNOWN.raw
-                                },
+                                modified = Formatters.formatIsoTimestamp(rec.downloadedAtMs),
+                                type = kind,
+                                rawName = raw,
                             )
-                            openFileItem(targetServer, rec.path, obj, explicitLocalFile = localFile)
+                            openFileItem(
+                                targetServer = targetServer,
+                                path = rec.path,
+                                obj = obj,
+                                explicitLocalFile = localFile,
+                            )
                         },
                     )
                 }
@@ -303,15 +427,16 @@ fun RecentScreen(
     }
 
     if (showClearConfirm) {
-        val (title, body) = when (selectedSegment) {
-            0 -> "清空观看历史" to "确定要清空全部播放和浏览历史吗？"
-            1 -> "清空收藏" to "确定要移除所有收藏项目吗？"
-            else -> "清空全部离线缓存" to "确定要取消所有下载并删除全部本地离线文件吗？"
+        val (title, body, confirmLabel) = when (selectedSegment) {
+            0 -> Triple("清空观看历史", "确定要清空全部播放和浏览历史吗？", "清空记录")
+            1 -> Triple("清空收藏", "确定要移除所有收藏项目吗？", "清空收藏")
+            else -> Triple("清空全部离线缓存", "确定要取消所有下载并删除全部本地离线文件吗？", "清空离线文件")
         }
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
-            title = { Text(title) },
-            text = { Text(body) },
+            containerColor = colors.elevatedSurface,
+            title = { Text(title, fontWeight = FontWeight.SemiBold, color = colors.label) },
+            text = { Text(body, color = colors.secondaryLabel) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -325,12 +450,12 @@ fun RecentScreen(
                         }
                     },
                 ) {
-                    Text("清空", color = colors.danger, fontWeight = FontWeight.SemiBold)
+                    Text(confirmLabel, color = colors.danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showClearConfirm = false }) {
-                    Text("取消")
+                    Text("取消", color = colors.secondaryLabel)
                 }
             },
         )
@@ -342,42 +467,30 @@ private fun HistorySegmentList(
     container: AppContainer,
     history: List<WatchHistoryItem>,
     serverById: Map<String, ServerConfig>,
-    fallbackServer: ServerConfig,
     bottomContentPadding: Dp,
-    onOpen: (WatchHistoryItem) -> Unit,
+    onOpen: (WatchHistoryItem, ServerConfig?, File?) -> Unit,
     onDelete: (WatchHistoryItem) -> Unit,
 ) {
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
+
     if (history.isEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(24.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    imageVector = Icons.Rounded.History,
-                    contentDescription = null,
-                    tint = colors.tertiaryLabel,
-                    modifier = Modifier.size(44.dp),
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = "暂无观看历史",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = colors.secondaryLabel,
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "播放视频或浏览图片后，进度将自动保存在这里",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.tertiaryLabel,
-                )
-            }
-        }
+        EmptyStateGlassCard(
+            icon = Icons.Rounded.History,
+            title = "暂无最近记录",
+            description = "观看过的视频和查看过的图片会出现在这里，视频会自动记录续播进度。",
+            modifier = Modifier.padding(bottom = bottomContentPadding),
+        )
         return
+    }
+
+    val continueWatching = remember(history, serverById) {
+        history.filter { item ->
+            item.shouldOfferResume && (
+                serverById[item.serverId] != null ||
+                    container.offlineManager.localFileFast(item.serverId, item.path)?.exists() == true
+                )
+        }.take(10)
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -396,35 +509,93 @@ private fun HistorySegmentList(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                if (continueWatching.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "continue_watching_section") {
+                        ContinueWatchingCarousel(
+                            container = container,
+                            items = continueWatching,
+                            serverById = serverById,
+                            horizontalPadding = 0.dp,
+                            onOpen = onOpen,
+                        )
+                    }
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "all_history_header") {
+                        SectionLabelRow(title = "全部记录 (${history.size})")
+                    }
+                }
+
                 items(items = history, key = { it.id }) { item ->
-                    HistoryItemCard(
-                        container = container,
-                        item = item,
-                        targetServer = serverById[item.serverId] ?: fallbackServer,
-                        onOpen = { onOpen(item) },
-                        onDelete = { onDelete(item) },
-                    )
+                    val matchedServer = serverById[item.serverId]
+                    val localFile = container.offlineManager.localFileFast(item.serverId, item.path)
+                        ?.takeIf { it.exists() }
+                    GlassCard(
+                        cornerRadius = 16.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        HistoryRowContent(
+                            container = container,
+                            item = item,
+                            matchedServer = matchedServer,
+                            localOfflineFile = localFile,
+                            onOpen = { onOpen(item, matchedServer, localFile) },
+                            onDelete = { onDelete(item) },
+                        )
+                    }
                 }
             }
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = 14.dp,
-                    end = 14.dp,
                     top = 4.dp,
                     bottom = bottomContentPadding,
                 ),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                items(items = history, key = { it.id }) { item ->
-                    HistoryItemCard(
-                        container = container,
-                        item = item,
-                        targetServer = serverById[item.serverId] ?: fallbackServer,
-                        onOpen = { onOpen(item) },
-                        onDelete = { onDelete(item) },
-                    )
+                if (continueWatching.isNotEmpty()) {
+                    item(key = "continue_watching_section") {
+                        ContinueWatchingCarousel(
+                            container = container,
+                            items = continueWatching,
+                            serverById = serverById,
+                            horizontalPadding = 16.dp,
+                            onOpen = onOpen,
+                        )
+                    }
+                }
+
+                item(key = "history_grouped_card") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                    ) {
+                        SectionLabelRow(
+                            title = if (continueWatching.isNotEmpty()) "全部记录 (${history.size})" else "最近记录 (${history.size})",
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        GlassCard(
+                            cornerRadius = 18.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            history.forEachIndexed { index, item ->
+                                val matchedServer = serverById[item.serverId]
+                                val localFile = container.offlineManager.localFileFast(item.serverId, item.path)
+                                    ?.takeIf { it.exists() }
+                                HistoryRowContent(
+                                    container = container,
+                                    item = item,
+                                    matchedServer = matchedServer,
+                                    localOfflineFile = localFile,
+                                    onOpen = { onOpen(item, matchedServer, localFile) },
+                                    onDelete = { onDelete(item) },
+                                )
+                                if (index < history.lastIndex) {
+                                    IosHairlineDivider(startIndent = 104.dp)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -432,87 +603,372 @@ private fun HistorySegmentList(
 }
 
 @Composable
-private fun HistoryItemCard(
+private fun ContinueWatchingCarousel(
+    container: AppContainer,
+    items: List<WatchHistoryItem>,
+    serverById: Map<String, ServerConfig>,
+    horizontalPadding: Dp,
+    onOpen: (WatchHistoryItem, ServerConfig?, File?) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(modifier = Modifier.padding(horizontal = horizontalPadding)) {
+            SectionLabelRow(title = "继续观看")
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = horizontalPadding),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(items = items, key = { "cw_${it.id}" }) { item ->
+                val matchedServer = serverById[item.serverId]
+                val localFile = container.offlineManager.localFileFast(item.serverId, item.path)
+                    ?.takeIf { it.exists() }
+                ContinueWatchingCard(
+                    container = container,
+                    item = item,
+                    matchedServer = matchedServer,
+                    localOfflineFile = localFile,
+                    onClick = { onOpen(item, matchedServer, localFile) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContinueWatchingCard(
     container: AppContainer,
     item: WatchHistoryItem,
-    targetServer: ServerConfig,
+    matchedServer: ServerConfig?,
+    localOfflineFile: File?,
+    onClick: () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val obj = remember(item) { item.toObject() }
+    val timestampLabel = remember(item.positionSeconds, item.durationSeconds) {
+        if (item.durationSeconds > 1.0) {
+            "${Formatters.formatDuration(item.positionSeconds)} / ${Formatters.formatDuration(item.durationSeconds)}"
+        } else {
+            Formatters.formatDuration(item.positionSeconds)
+        }
+    }
+
+    GlassCard(
+        cornerRadius = 18.dp,
+        modifier = Modifier
+            .width(228.dp)
+            .clickable(onClick = onClick),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)),
+        ) {
+            if (matchedServer != null) {
+                FileThumbnailCard(
+                    container = container,
+                    server = matchedServer,
+                    path = item.path,
+                    obj = obj,
+                    cornerRadius = 0.dp,
+                    showBadges = false,
+                    progressRatio = 0.0,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.cardBackground),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    FileFormatIconBadge(obj = obj, size = 44.dp)
+                }
+            }
+
+            // Frosted bottom gradient scrim
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f)),
+                        ),
+                    ),
+            )
+
+            // Centered translucent Liquid Glass play orb
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.55f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "继续播放",
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+
+            // Offline ready badge if cached locally
+            if (localOfflineFile != null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.52f))
+                        .border(0.5.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudDone,
+                        contentDescription = null,
+                        tint = colors.success,
+                        modifier = Modifier.size(11.dp),
+                    )
+                    Text(
+                        text = "已离线",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = Color.White,
+                    )
+                }
+            }
+
+            // Frosted resume timestamp capsule & sleek progress bar
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "继续播放",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = Color.White.copy(alpha = 0.92f),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.52f))
+                            .border(0.5.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = timestampLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            color = Color.White,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                LinearProgressIndicator(
+                    progress = { item.progressRatio.toFloat().coerceIn(0.02f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.5.dp)
+                        .clip(CircleShape),
+                    color = colors.accent,
+                    trackColor = Color.White.copy(alpha = 0.28f),
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = item.name,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                ),
+                color = colors.label,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "${item.serverName} · ${Formatters.formatRelativeDate(item.lastOpenedAtMs)}",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                color = colors.secondaryLabel,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HistoryRowContent(
+    container: AppContainer,
+    item: WatchHistoryItem,
+    matchedServer: ServerConfig?,
+    localOfflineFile: File?,
     onOpen: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
     val obj = remember(item) { item.toObject() }
+    val canOpen = matchedServer != null || localOfflineFile != null
+    val isFinished = item.isVideo && item.progressRatio >= 0.90
 
-    GlassCard(
-        cornerRadius = 14.dp,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onOpen),
+            .then(if (canOpen) Modifier.clickable(onClick = onOpen) else Modifier)
+            .alpha(if (canOpen) 1f else 0.52f)
+            .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        RecentThumbnailCell(
+            container = container,
+            matchedServer = matchedServer,
+            path = item.path,
+            obj = obj,
+            progressRatio = item.progressRatio,
+            width = 80.dp,
+            height = 48.dp,
+        )
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            FileThumbnailCard(
-                container = container,
-                server = targetServer,
-                path = item.path,
-                obj = obj,
-                cornerRadius = 10.dp,
-                showBadges = true,
-                progressRatio = item.progressRatio,
-                modifier = Modifier.size(width = 84.dp, height = 50.dp),
+            Text(
+                text = item.name,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = colors.label,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
 
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text(
-                    text = item.name,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    color = colors.label,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val resumeText = when {
-                    item.isVideo && item.progressRatio >= 0.90 -> "已看完"
-                    item.shouldOfferResume && item.durationSeconds > 1.0 ->
-                        "上次看到 ${Formatters.formatDuration(item.positionSeconds)} / ${Formatters.formatDuration(item.durationSeconds)}"
-                    item.shouldOfferResume ->
-                        "上次看到 ${Formatters.formatDuration(item.positionSeconds)}"
-                    else -> "${item.serverName} · ${Formatters.formatRelativeDate(item.lastOpenedAtMs)}"
+                if (localOfflineFile != null) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudDone,
+                        contentDescription = null,
+                        tint = colors.success,
+                        modifier = Modifier.size(12.dp),
+                    )
                 }
                 Text(
-                    text = resumeText,
+                    text = item.serverName,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (item.shouldOfferResume) colors.accent else colors.secondaryLabel,
+                    color = colors.secondaryLabel,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-                if (item.isVideo && item.progressRatio > 0.01) {
-                    LinearProgressIndicator(
-                        progress = { item.progressRatio.toFloat().coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(CircleShape),
-                        color = if (item.progressRatio >= 0.90) colors.success else colors.accent,
-                        trackColor = colors.separator,
+                if (matchedServer == null) {
+                    Text(
+                        text = if (localOfflineFile != null) "· 仅离线可用" else "· 服务器已删除",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (localOfflineFile != null) colors.success else colors.warning,
+                        maxLines = 1,
+                    )
+                } else {
+                    Text(
+                        text = "· ${Formatters.formatRelativeDate(item.lastOpenedAtMs)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.tertiaryLabel,
+                        maxLines = 1,
                     )
                 }
             }
 
-            IconButton(onClick = onDelete) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "删除历史",
-                    tint = colors.secondaryLabel,
-                    modifier = Modifier.size(20.dp),
-                )
+            if (item.isVideo && (item.positionSeconds >= 5.0 || item.progressRatio > 0.01)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LinearProgressIndicator(
+                        progress = { item.progressRatio.toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(3.dp)
+                            .clip(CircleShape),
+                        color = if (isFinished) colors.success else colors.accent,
+                        trackColor = colors.separator,
+                    )
+                    if (isFinished) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = colors.success,
+                                modifier = Modifier.size(11.dp),
+                            )
+                            Text(
+                                text = "已看完",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                color = colors.success,
+                                maxLines = 1,
+                            )
+                        }
+                    } else {
+                        val timeText = if (item.durationSeconds > 1.0) {
+                            "${Formatters.formatDuration(item.positionSeconds)} / ${Formatters.formatDuration(item.durationSeconds)}"
+                        } else {
+                            Formatters.formatDuration(item.positionSeconds)
+                        }
+                        Text(
+                            text = timeText,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            ),
+                            color = colors.accent,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
+        }
+
+        IconButton(
+            onClick = onDelete,
+            modifier = Modifier.size(34.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = "删除历史",
+                tint = colors.tertiaryLabel,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }
@@ -522,41 +978,19 @@ private fun FavoritesSegmentList(
     container: AppContainer,
     favorites: List<FavoriteItem>,
     serverById: Map<String, ServerConfig>,
-    fallbackServer: ServerConfig,
     bottomContentPadding: Dp,
-    onOpen: (FavoriteItem) -> Unit,
+    onOpen: (FavoriteItem, ServerConfig?, File?) -> Unit,
     onDelete: (FavoriteItem) -> Unit,
 ) {
-    val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
+
     if (favorites.isEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(24.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    imageVector = Icons.Rounded.StarOutline,
-                    contentDescription = null,
-                    tint = colors.tertiaryLabel,
-                    modifier = Modifier.size(44.dp),
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = "暂无收藏内容",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = colors.secondaryLabel,
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "长按文件或使用目录菜单即可将常用目录与媒体加入收藏",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.tertiaryLabel,
-                )
-            }
-        }
+        EmptyStateGlassCard(
+            icon = Icons.Rounded.StarOutline,
+            title = "暂无收藏",
+            description = "长按文件或在目录菜单、播放器、画廊中点击星标即可收藏视频、图片或常用目录。",
+            modifier = Modifier.padding(bottom = bottomContentPadding),
+        )
         return
     }
 
@@ -577,34 +1011,67 @@ private fun FavoritesSegmentList(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 items(items = favorites, key = { it.id }) { fav ->
-                    FavoriteItemCard(
-                        container = container,
-                        fav = fav,
-                        targetServer = serverById[fav.serverId] ?: fallbackServer,
-                        onOpen = { onOpen(fav) },
-                        onDelete = { onDelete(fav) },
-                    )
+                    val matchedServer = serverById[fav.serverId]
+                    val localFile = if (!fav.isFolder) {
+                        container.offlineManager.localFileFast(fav.serverId, fav.path)?.takeIf { it.exists() }
+                    } else {
+                        null
+                    }
+                    GlassCard(
+                        cornerRadius = 16.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        FavoriteRowContent(
+                            container = container,
+                            fav = fav,
+                            matchedServer = matchedServer,
+                            localOfflineFile = localFile,
+                            onOpen = { onOpen(fav, matchedServer, localFile) },
+                            onDelete = { onDelete(fav) },
+                        )
+                    }
                 }
             }
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = 14.dp,
-                    end = 14.dp,
+                    start = 16.dp,
+                    end = 16.dp,
                     top = 4.dp,
                     bottom = bottomContentPadding,
                 ),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(items = favorites, key = { it.id }) { fav ->
-                    FavoriteItemCard(
-                        container = container,
-                        fav = fav,
-                        targetServer = serverById[fav.serverId] ?: fallbackServer,
-                        onOpen = { onOpen(fav) },
-                        onDelete = { onDelete(fav) },
-                    )
+                item(key = "favorites_grouped_card") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SectionLabelRow(title = "已收藏 (${favorites.size})")
+                        Spacer(modifier = Modifier.height(6.dp))
+                        GlassCard(
+                            cornerRadius = 18.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            favorites.forEachIndexed { index, fav ->
+                                val matchedServer = serverById[fav.serverId]
+                                val localFile = if (!fav.isFolder) {
+                                    container.offlineManager.localFileFast(fav.serverId, fav.path)
+                                        ?.takeIf { it.exists() }
+                                } else {
+                                    null
+                                }
+                                FavoriteRowContent(
+                                    container = container,
+                                    fav = fav,
+                                    matchedServer = matchedServer,
+                                    localOfflineFile = localFile,
+                                    onOpen = { onOpen(fav, matchedServer, localFile) },
+                                    onDelete = { onDelete(fav) },
+                                )
+                                if (index < favorites.lastIndex) {
+                                    IosHairlineDivider(startIndent = 100.dp)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -612,96 +1079,188 @@ private fun FavoritesSegmentList(
 }
 
 @Composable
-private fun FavoriteItemCard(
+private fun FavoriteRowContent(
     container: AppContainer,
     fav: FavoriteItem,
-    targetServer: ServerConfig,
+    matchedServer: ServerConfig?,
+    localOfflineFile: File?,
     onOpen: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
     val obj = remember(fav) { fav.toObject() }
+    val canOpen = if (fav.isFolder) matchedServer != null else (matchedServer != null || localOfflineFile != null)
 
-    GlassCard(
-        cornerRadius = 14.dp,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onOpen),
+            .then(if (canOpen) Modifier.clickable(onClick = onOpen) else Modifier)
+            .alpha(if (canOpen) 1f else 0.52f)
+            .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (fav.isFolder) {
-                FileFormatIconBadge(obj = obj, size = 40.dp)
-            } else {
-                FileThumbnailCard(
-                    container = container,
-                    server = targetServer,
-                    path = fav.path,
-                    obj = obj,
-                    cornerRadius = 10.dp,
-                    showBadges = true,
-                    modifier = Modifier.size(width = 76.dp, height = 46.dp),
-                )
-            }
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+        if (fav.isFolder) {
+            Box(
+                modifier = Modifier.size(width = 76.dp, height = 46.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Star,
-                        contentDescription = null,
-                        tint = colors.warning,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = fav.name,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                        color = colors.label,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                FileFormatIconBadge(obj = obj, size = 42.dp)
+            }
+        } else {
+            RecentThumbnailCell(
+                container = container,
+                matchedServer = matchedServer,
+                path = fav.path,
+                obj = obj,
+                progressRatio = 0.0,
+                width = 76.dp,
+                height = 46.dp,
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Star,
+                    contentDescription = null,
+                    tint = colors.warning,
+                    modifier = Modifier.size(13.dp),
+                )
                 Text(
-                    text = fav.path,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.secondaryLabel,
+                    text = fav.name,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = colors.label,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            Text(
+                text = fav.path,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                ),
+                color = colors.secondaryLabel,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Text(
-                    text = "${fav.serverName} · ${Formatters.formatRelativeDate(fav.addedAtMs)}",
+                    text = fav.serverName,
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.tertiaryLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-            }
-
-            IconButton(onClick = onDelete) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "移除收藏",
-                    tint = colors.secondaryLabel,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-
-            if (fav.isFolder) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = colors.tertiaryLabel,
-                    modifier = Modifier.size(18.dp),
-                )
+                if (matchedServer == null) {
+                    Text(
+                        text = if (localOfflineFile != null) "· 仅离线可用" else "· 服务器已删除",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (localOfflineFile != null) colors.success else colors.warning,
+                        maxLines = 1,
+                    )
+                } else if (!fav.isFolder && fav.size > 0L) {
+                    Text(
+                        text = "· ${Formatters.formatBytes(fav.size)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.tertiaryLabel,
+                        maxLines = 1,
+                    )
+                } else {
+                    Text(
+                        text = "· ${Formatters.formatRelativeDate(fav.addedAtMs)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.tertiaryLabel,
+                        maxLines = 1,
+                    )
+                }
             }
         }
+
+        IconButton(
+            onClick = onDelete,
+            modifier = Modifier.size(34.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = "移除收藏",
+                tint = colors.tertiaryLabel,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+
+        if (fav.isFolder && matchedServer != null) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = colors.tertiaryLabel,
+                modifier = Modifier
+                    .padding(end = 4.dp)
+                    .size(18.dp),
+            )
+        }
     }
+}
+
+@Composable
+private fun RecentThumbnailCell(
+    container: AppContainer,
+    matchedServer: ServerConfig?,
+    path: String,
+    obj: OpenListObject,
+    progressRatio: Double,
+    width: Dp,
+    height: Dp,
+) {
+    val colors = LocalOpenListColors.current
+    val shape = RoundedCornerShape(10.dp)
+    if (matchedServer != null) {
+        FileThumbnailCard(
+            container = container,
+            server = matchedServer,
+            path = path,
+            obj = obj,
+            cornerRadius = 10.dp,
+            showBadges = false,
+            progressRatio = progressRatio,
+            modifier = Modifier.size(width = width, height = height),
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(width = width, height = height)
+                .clip(shape)
+                .background(colors.cardBackground)
+                .border(0.5.dp, colors.separator, shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            FileFormatIconBadge(obj = obj, size = 30.dp)
+        }
+    }
+}
+
+@Composable
+private fun SectionLabelRow(title: String) {
+    val colors = LocalOpenListColors.current
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelMedium.copy(
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.2.sp,
+        ),
+        color = colors.secondaryLabel,
+        modifier = Modifier.padding(horizontal = 4.dp),
+    )
 }

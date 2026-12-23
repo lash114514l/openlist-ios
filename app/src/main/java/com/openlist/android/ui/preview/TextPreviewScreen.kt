@@ -1,6 +1,12 @@
 package com.openlist.android.ui.preview
 
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,10 +14,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,18 +27,19 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FormatListNumbered
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -51,12 +60,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -80,9 +91,12 @@ import com.openlist.android.core.util.AppLogger
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.TextEncodingDetector
 import com.openlist.android.service.AppContainer
+import com.openlist.android.ui.theme.AmbientGlassBackground
+import com.openlist.android.ui.theme.FloatingGlassCapsule
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -96,6 +110,7 @@ private const val TEXT_LARGE_FILE_THRESHOLD: Long = 2L * 1024L * 1024L // 2 MiB
 private const val TEXT_HEAD_PREVIEW_BYTES: Long = 512L * 1024L // 512 KiB
 private const val TEXT_CRYPT_MAX_FULL_BYTES: Long = 20L * 1024L * 1024L // 20 MiB
 private const val TEXT_PLAIN_MAX_FULL_BYTES: Long = 50L * 1024L * 1024L // 50 MiB
+private const val MAX_PRETTY_JSON_CHARS: Int = 4 * 1024 * 1024 // 4M chars cap for JSON AST pretty-print
 
 @OptIn(ExperimentalSerializationApi::class)
 private val prettyJsonFormatter = Json {
@@ -129,6 +144,7 @@ internal fun TextPreviewScreen(
     var encodingName by remember { mutableStateOf("UTF-8") }
     var isBinary by remember { mutableStateOf(false) }
     var isTruncated by remember { mutableStateOf(false) }
+    var hitHardCap by remember { mutableStateOf(false) }
     var loadedByteCount by remember { mutableLongStateOf(0L) }
     var totalFileSize by remember { mutableLongStateOf(obj.size) }
     var requestFullLoad by remember { mutableStateOf(false) }
@@ -143,6 +159,12 @@ internal fun TextPreviewScreen(
 
     val fontSizeSp = settings.textPreviewFontSize.toFloat().coerceIn(10f, 26f)
     val wrapLines = settings.textPreviewWrapLines
+
+    // Close in-file search bar before dismissing screen on system Back
+    BackHandler(enabled = showSearchBar) {
+        showSearchBar = false
+        searchQuery = ""
+    }
 
     LaunchedEffect(server.id, path, localFile, directUrlOverride, requestFullLoad, reloadNonce) {
         isLoading = true
@@ -161,17 +183,22 @@ internal fun TextPreviewScreen(
                 )
             }
             val decoded = withContext(Dispatchers.Default) {
-                TextEncodingDetector.decode(loaded.bytes, isTruncated = loaded.truncated)
+                val res = TextEncodingDetector.decode(loaded.bytes, isTruncated = loaded.truncated)
+                val normalizedText = res.text.replace("\r\n", "\n").replace('\r', '\n')
+                res.copy(text = normalizedText)
             }
             rawText = decoded.text
             encodingName = decoded.encodingName
             isBinary = decoded.isBinary
             isTruncated = loaded.truncated
+            hitHardCap = loaded.hitHardCap
             loadedByteCount = loaded.bytes.size.toLong()
             if (loaded.knownTotalSize > 0L) {
                 totalFileSize = loaded.knownTotalSize
             }
             isLoading = false
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             AppLogger.e("TextPreview", "Load failed for ${obj.name}: ${ex.message}")
             errorMessage = ex.message ?: "文本加载失败"
@@ -179,29 +206,55 @@ internal fun TextPreviewScreen(
         }
     }
 
-    val displayText = remember(rawText, isJsonFile, prettyJson, isTruncated) {
-        if (isJsonFile && prettyJson && !isTruncated && rawText.isNotBlank()) {
-            runCatching {
-                val parsed = prettyJsonFormatter.parseToJsonElement(rawText)
-                prettyJsonFormatter.encodeToString(kotlinx.serialization.json.JsonElement.serializer(), parsed)
-            }.getOrDefault(rawText)
-        } else {
-            rawText
+    // Off-main-thread JSON formatting & line splitting so multi-MB files never block UI
+    val formattedTextState by produceState(
+        initialValue = rawText to emptyList<String>(),
+        key1 = rawText,
+        key2 = isJsonFile,
+        key3 = prettyJson,
+        key4 = isTruncated,
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val formatted = if (isJsonFile && prettyJson && !isTruncated &&
+                rawText.isNotBlank() && rawText.length <= MAX_PRETTY_JSON_CHARS
+            ) {
+                runCatching {
+                    val parsed = prettyJsonFormatter.parseToJsonElement(rawText)
+                    prettyJsonFormatter.encodeToString(
+                        kotlinx.serialization.json.JsonElement.serializer(),
+                        parsed,
+                    )
+                }.getOrDefault(rawText)
+            } else {
+                rawText
+            }
+            val splitLines = if (formatted.isEmpty()) emptyList() else formatted.split('\n')
+            formatted to splitLines
         }
     }
 
-    val lines = remember(displayText) {
-        if (displayText.isEmpty()) emptyList() else displayText.split("\n")
-    }
+    val displayText = formattedTextState.first
+    val lines = formattedTextState.second
 
-    val matchingLineIndices = remember(lines, searchQuery) {
+    // Off-main-thread search index matching
+    val matchingLineIndices by produceState(
+        initialValue = emptyList<Int>(),
+        key1 = lines,
+        key2 = searchQuery,
+    ) {
         val q = searchQuery.trim()
         if (q.isEmpty()) {
-            emptyList()
-        } else {
-            lines.mapIndexedNotNull { index, line ->
-                if (line.contains(q, ignoreCase = true)) index else null
+            value = emptyList()
+            return@produceState
+        }
+        value = withContext(Dispatchers.Default) {
+            val hits = ArrayList<Int>()
+            for (index in lines.indices) {
+                if (lines[index].contains(q, ignoreCase = true)) {
+                    hits.add(index)
+                }
             }
+            hits
         }
     }
 
@@ -210,435 +263,469 @@ internal fun TextPreviewScreen(
     }
 
     val listState = rememberLazyListState()
+    val rimBrush = Brush.linearGradient(
+        colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
+    )
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.groupedBackground),
-    ) {
-        PreviewTopBar(
-            title = obj.name,
-            subtitle = if (!isLoading && errorMessage == null) {
-                buildString {
-                    append(encodingName)
-                    if (lines.isNotEmpty()) append(" · ${lines.size} 行")
-                    if (totalFileSize > 0L) append(" · ${Formatters.formatBytes(totalFileSize)}")
-                }
-            } else {
-                null
-            },
-            isEncrypted = cryptContext != null,
-            onDismiss = onDismiss,
-        ) {
-            if (!isLoading && errorMessage == null && !isBinary) {
-                if (isMarkdownFile) {
-                    TextButton(
-                        onClick = { renderMarkdown = !renderMarkdown },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) {
-                        Text(
-                            text = if (renderMarkdown) "源码" else "渲染",
-                            color = colors.accent,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+    Box(modifier = Modifier.fillMaxSize()) {
+        AmbientGlassBackground()
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            PreviewTopBar(
+                title = obj.name,
+                subtitle = if (!isLoading && errorMessage == null) {
+                    buildString {
+                        append(encodingName)
+                        if (lines.isNotEmpty()) append(" · ${lines.size} 行")
+                        val shownBytes = if (totalFileSize > 0L) totalFileSize else loadedByteCount
+                        if (shownBytes > 0L) append(" · ${Formatters.formatBytes(shownBytes)}")
                     }
-                } else if (isJsonFile && !isTruncated) {
-                    TextButton(
-                        onClick = { prettyJson = !prettyJson },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) {
-                        Text(
-                            text = if (prettyJson) "原文" else "格式化",
-                            color = colors.accent,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-
-                IconButton(onClick = { showSearchBar = !showSearchBar }) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = "查找",
-                        tint = if (showSearchBar) colors.accent else colors.secondaryLabel,
-                    )
-                }
-
-                IconButton(
-                    onClick = {
-                        copyTextToClipboard(context, obj.name, displayText, "已复制全部文本")
-                    },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = "复制全文",
-                        tint = colors.accent,
-                    )
-                }
-
-                IconButton(
-                    onClick = {
-                        if (displayText.length <= 200_000) {
-                            sharePlainText(context, obj.name, displayText)
-                        } else {
-                            scope.launch {
-                                val file = container.previewFileCache.saveBytes(
-                                    key = previewCacheKey(server, path, obj, directUrlOverride) + "|share",
-                                    extension = obj.extension.ifEmpty { "txt" },
-                                    bytes = displayText.toByteArray(Charsets.UTF_8),
-                                )
-                                shareLocalFile(context, container, file, obj.name)
-                            }
-                        }
-                    },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Share,
-                        contentDescription = "分享",
-                        tint = colors.accent,
-                    )
-                }
-            }
-        }
-
-        // Truncated 512 KB orange guard banner
-        AnimatedVisibility(visible = !isLoading && isTruncated && errorMessage == null) {
-            val cryptTooLarge = cryptContext != null && totalFileSize > TEXT_CRYPT_MAX_FULL_BYTES
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.warning.copy(alpha = if (colors.isDark) 0.22f else 0.14f))
-                    .clickable(enabled = !cryptTooLarge) { requestFullLoad = true }
-                    .padding(horizontal = 14.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                } else {
+                    null
+                },
+                isEncrypted = cryptContext != null,
+                onDismiss = onDismiss,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Warning,
-                    contentDescription = null,
-                    tint = colors.warning,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = if (cryptTooLarge) {
-                        "已截断前 512 KB · 加密盘文本超过 20 MB 上限"
-                    } else {
-                        "已截断前 512 KB · 点此加载全部"
-                    },
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                    color = colors.warning,
-                    modifier = Modifier.weight(1f),
-                )
-                if (!cryptTooLarge) {
-                    Text(
-                        text = "加载全文",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color.White,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(colors.warning)
-                            .clickable { requestFullLoad = true }
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
-                }
-            }
-        }
-
-        // In-file search bar
-        AnimatedVisibility(visible = showSearchBar && !isLoading && !isBinary) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.cardBackground)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.elevatedSurface)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = null,
-                        tint = colors.secondaryLabel,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (searchQuery.isEmpty()) {
+                if (!isLoading && errorMessage == null && !isBinary) {
+                    if (isMarkdownFile) {
+                        TextButton(
+                            onClick = { renderMarkdown = !renderMarkdown },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                        ) {
                             Text(
-                                text = "在文本中查找（忽略大小写）",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.tertiaryLabel,
+                                text = if (renderMarkdown) "源码" else "渲染",
+                                color = colors.accent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
-                        BasicTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.label),
-                            cursorBrush = SolidColor(colors.accent),
-                            modifier = Modifier.fillMaxWidth(),
+                    } else if (isJsonFile && !isTruncated && rawText.length <= MAX_PRETTY_JSON_CHARS) {
+                        TextButton(
+                            onClick = { prettyJson = !prettyJson },
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                        ) {
+                            Text(
+                                text = if (prettyJson) "原文" else "格式化",
+                                color = colors.accent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+
+                    IconButton(onClick = {
+                        showSearchBar = !showSearchBar
+                        if (!showSearchBar) searchQuery = ""
+                    }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "查找",
+                            tint = if (showSearchBar) colors.accent else colors.secondaryLabel,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            if (displayText.length > 500_000) {
+                                Toast.makeText(context, "文本过大，请使用分享功能导出", Toast.LENGTH_SHORT).show()
+                            } else {
+                                copyTextToClipboard(context, obj.name, displayText, "已复制全部文本")
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "复制全文",
+                            tint = colors.accent,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            if (displayText.length <= 200_000) {
+                                sharePlainText(context, obj.name, displayText)
+                            } else {
+                                scope.launch {
+                                    try {
+                                        val file = container.previewFileCache.saveBytes(
+                                            key = previewCacheKey(server, path, obj, directUrlOverride) + "|share",
+                                            extension = obj.extension.ifEmpty { "txt" },
+                                            bytes = displayText.toByteArray(Charsets.UTF_8),
+                                        )
+                                        shareLocalFile(context, container, file, obj.name)
+                                    } catch (ex: Exception) {
+                                        AppLogger.w("TextPreview", "Share large text failed: ${ex.message}")
+                                        Toast.makeText(context, "准备分享文件失败：${ex.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "分享",
+                            tint = colors.accent,
                         )
                     }
                 }
-
-                if (searchQuery.isNotBlank()) {
-                    val countText = if (matchingLineIndices.isEmpty()) {
-                        "0/0"
-                    } else {
-                        "${activeMatchCursor + 1}/${matchingLineIndices.size}"
-                    }
-                    Text(
-                        text = countText,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = colors.secondaryLabel,
-                    )
-                    IconButton(
-                        onClick = {
-                            if (matchingLineIndices.isNotEmpty()) {
-                                activeMatchCursor =
-                                    (activeMatchCursor - 1 + matchingLineIndices.size) % matchingLineIndices.size
-                                val target = matchingLineIndices[activeMatchCursor]
-                                scope.launch { listState.animateScrollToItem(target) }
-                            }
-                        },
-                        modifier = Modifier.size(30.dp),
-                    ) {
-                        Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "上一个", tint = colors.label)
-                    }
-                    IconButton(
-                        onClick = {
-                            if (matchingLineIndices.isNotEmpty()) {
-                                activeMatchCursor = (activeMatchCursor + 1) % matchingLineIndices.size
-                                val target = matchingLineIndices[activeMatchCursor]
-                                scope.launch { listState.animateScrollToItem(target) }
-                            }
-                        },
-                        modifier = Modifier.size(30.dp),
-                    ) {
-                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "下一个", tint = colors.label)
-                    }
-                }
             }
-        }
 
-        // Metadata pills & quick controls bar
-        if (!isLoading && errorMessage == null && !isBinary) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.cardBackground.copy(alpha = 0.72f))
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                MetaPill(label = encodingName, color = colors.accent)
-                MetaPill(label = "${lines.size} 行", color = colors.secondaryLabel)
-                MetaPill(
-                    label = Formatters.formatBytes(if (totalFileSize > 0L) totalFileSize else loadedByteCount),
-                    color = colors.secondaryLabel,
-                )
-                if (searchQuery.isNotBlank()) {
-                    MetaPill(
-                        label = "匹配 ${matchingLineIndices.size} 行",
-                        color = if (matchingLineIndices.isNotEmpty()) colors.success else colors.warning,
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(4.dp))
-
-                // Font size A- / A+
+            // Truncation guard banner
+            AnimatedVisibility(visible = !isLoading && isTruncated && errorMessage == null) {
+                val maxCapLabel = if (cryptContext != null) "20 MB" else "50 MB"
+                val canLoadMore = !requestFullLoad && !hitHardCap &&
+                    (cryptContext == null || totalFileSize <= TEXT_CRYPT_MAX_FULL_BYTES)
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(colors.elevatedSurface)
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        .fillMaxWidth()
+                        .background(colors.warning.copy(alpha = if (colors.isDark) 0.22f else 0.14f))
+                        .clickable(enabled = canLoadMore) { requestFullLoad = true }
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = "A-",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (fontSizeSp > 10f) colors.accent else colors.tertiaryLabel,
-                        modifier = Modifier
-                            .clickable(enabled = fontSizeSp > 10f) {
-                                val next = (fontSizeSp - 1f).coerceIn(10f, 26f).toDouble()
-                                container.appState.updateSettings { it.copy(textPreviewFontSize = next) }
-                            }
-                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    Icon(
+                        imageVector = Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = colors.warning,
+                        modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = "${fontSizeSp.toInt()}sp",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = colors.secondaryLabel,
-                        modifier = Modifier.padding(horizontal = 3.dp),
-                    )
-                    Text(
-                        text = "A+",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (fontSizeSp < 26f) colors.accent else colors.tertiaryLabel,
-                        modifier = Modifier
-                            .clickable(enabled = fontSizeSp < 26f) {
-                                val next = (fontSizeSp + 1f).coerceIn(10f, 26f).toDouble()
-                                container.appState.updateSettings { it.copy(textPreviewFontSize = next) }
-                            }
-                            .padding(horizontal = 6.dp, vertical = 3.dp),
-                    )
-                }
-
-                if (!renderMarkdown) {
-                    TogglePill(
-                        icon = Icons.Rounded.FormatListNumbered,
-                        label = "行号",
-                        active = showLineNumbers,
-                        onClick = { showLineNumbers = !showLineNumbers },
-                    )
-                    TogglePill(
-                        icon = Icons.Rounded.WrapText,
-                        label = "换行",
-                        active = wrapLines,
-                        onClick = {
-                            container.appState.updateSettings { it.copy(textPreviewWrapLines = !wrapLines) }
+                        text = when {
+                            hitHardCap -> "已截取前 $maxCapLabel（超出预览内存上限）"
+                            !canLoadMore -> "已截断前 512 KB · 超过 $maxCapLabel 预览上限"
+                            else -> "已截断前 512 KB · 点此加载全部"
                         },
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = colors.warning,
+                        modifier = Modifier.weight(1f),
                     )
+                    if (canLoadMore) {
+                        Text(
+                            text = "加载全文",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.warning)
+                                .clickable { requestFullLoad = true }
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
-        }
 
-        // Main content area
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(colors.cardBackground)
-                .windowInsetsPadding(WindowInsets.navigationBars),
-        ) {
-            when {
-                isLoading -> {
-                    PreviewLoadingView(
-                        message = if (requestFullLoad) "正在加载全文…" else "正在读取文本内容…",
-                    )
-                }
-
-                errorMessage != null -> {
-                    PreviewErrorView(
-                        title = "文本加载失败",
-                        message = errorMessage ?: "未知错误",
-                        onRetry = { reloadNonce += 1 },
-                    )
-                }
-
-                isBinary -> {
-                    PreviewErrorView(
-                        title = "检测到二进制内容",
-                        message = "该文件包含不可显示的二进制字节（非 UTF-8 / GB18030 纯文本），建议下载后用系统应用打开。",
-                        onRetry = null,
-                        secondaryActionLabel = "关闭",
-                        onSecondaryAction = onDismiss,
-                    )
-                }
-
-                renderMarkdown -> {
-                    MarkdownContentView(
-                        markdown = displayText,
-                        fontSize = fontSizeSp.sp,
-                        searchQuery = searchQuery.trim(),
-                        maxReadableWidth = if (layoutInfo.isTabletOrWide) 960.dp else Dp.Unspecified,
-                        horizontalPadding = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 18.dp,
-                    )
-                }
-
-                else -> {
-                    val horizontalScrollState = rememberScrollState()
-                    val activeLineIndex = matchingLineIndices.getOrNull(activeMatchCursor)
-                    val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 10.dp
-                    val codeModifier = if (wrapLines) {
-                        Modifier.fillMaxSize()
-                    } else {
-                        Modifier
-                            .fillMaxSize()
-                            .horizontalScroll(horizontalScrollState)
+            // Liquid Glass in-file search bar
+            AnimatedVisibility(visible = showSearchBar && !isLoading && !isBinary) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.glassSurface)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(CircleShape)
+                            .background(colors.elevatedSurface)
+                            .border(width = 0.5.dp, brush = rimBrush, shape = CircleShape)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = colors.secondaryLabel,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = "在文本中查找（忽略大小写）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.tertiaryLabel,
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.label),
+                                cursorBrush = SolidColor(colors.accent),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (searchQuery.isNotEmpty()) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清除",
+                                tint = colors.secondaryLabel,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable { searchQuery = "" },
+                            )
+                        }
                     }
 
-                    val codeListContent: @Composable () -> Unit = {
-                        SelectionContainer(modifier = Modifier.fillMaxSize()) {
-                            LazyColumn(
-                                state = listState,
-                                modifier = codeModifier,
-                                contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 10.dp),
-                            ) {
-                                itemsIndexed(lines) { index, line ->
-                                    val isLineMatched = searchQuery.isNotBlank() &&
-                                        line.contains(searchQuery.trim(), ignoreCase = true)
-                                    val isActiveHit = activeLineIndex == index
-                                    val rowBg = when {
-                                        isActiveHit -> colors.warning.copy(alpha = if (colors.isDark) 0.28f else 0.22f)
-                                        isLineMatched -> colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.10f)
-                                        else -> Color.Transparent
-                                    }
+                    if (searchQuery.isNotBlank()) {
+                        val countText = if (matchingLineIndices.isEmpty()) {
+                            "0/0"
+                        } else {
+                            "${activeMatchCursor + 1}/${matchingLineIndices.size}"
+                        }
+                        Text(
+                            text = countText,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.secondaryLabel,
+                        )
+                        IconButton(
+                            onClick = {
+                                if (matchingLineIndices.isNotEmpty()) {
+                                    activeMatchCursor =
+                                        (activeMatchCursor - 1 + matchingLineIndices.size) % matchingLineIndices.size
+                                    val target = matchingLineIndices[activeMatchCursor]
+                                    scope.launch { listState.animateScrollToItem(target) }
+                                }
+                            },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "上一个", tint = colors.label)
+                        }
+                        IconButton(
+                            onClick = {
+                                if (matchingLineIndices.isNotEmpty()) {
+                                    activeMatchCursor = (activeMatchCursor + 1) % matchingLineIndices.size
+                                    val target = matchingLineIndices[activeMatchCursor]
+                                    scope.launch { listState.animateScrollToItem(target) }
+                                }
+                            },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "下一个", tint = colors.label)
+                        }
+                    }
+                }
+            }
 
-                                    Row(
-                                        modifier = Modifier
-                                            .then(if (wrapLines) Modifier.fillMaxWidth() else Modifier)
-                                            .background(rowBg)
-                                            .padding(vertical = 1.5.dp),
-                                        verticalAlignment = Alignment.Top,
-                                    ) {
-                                        if (showLineNumbers) {
-                                            Text(
-                                                text = "${index + 1}",
-                                                style = MaterialTheme.typography.bodySmall.copy(
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = (fontSizeSp - 1.5f).coerceAtLeast(9f).sp,
-                                                    lineHeight = (fontSizeSp * 1.45f).sp,
-                                                ),
-                                                color = colors.tertiaryLabel,
-                                                textAlign = TextAlign.End,
-                                                modifier = Modifier
-                                                    .width(42.dp)
-                                                    .padding(end = 10.dp),
-                                            )
+            // Main content area with floating Liquid Glass reader toolbar overlay
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(colors.cardBackground.copy(alpha = if (colors.isDark) 0.90f else 0.94f)),
+            ) {
+                when {
+                    isLoading -> {
+                        PreviewLoadingView(
+                            message = if (requestFullLoad) "正在加载全文…" else "正在读取文本内容…",
+                        )
+                    }
+
+                    errorMessage != null -> {
+                        PreviewErrorView(
+                            title = "文本加载失败",
+                            message = errorMessage ?: "未知错误",
+                            onRetry = { reloadNonce += 1 },
+                        )
+                    }
+
+                    isBinary -> {
+                        PreviewErrorView(
+                            title = "检测到二进制内容",
+                            message = "该文件包含不可显示的二进制字节（非 UTF-8 / GB18030 纯文本），建议下载后用系统应用打开。",
+                            onRetry = null,
+                            secondaryActionLabel = "关闭",
+                            onSecondaryAction = onDismiss,
+                        )
+                    }
+
+                    renderMarkdown -> {
+                        MarkdownContentView(
+                            markdown = displayText,
+                            fontSize = fontSizeSp.sp,
+                            searchQuery = searchQuery.trim(),
+                            maxReadableWidth = if (layoutInfo.isTabletOrWide) 960.dp else Dp.Unspecified,
+                            horizontalPadding = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 18.dp,
+                            bottomClearance = 92.dp,
+                        )
+                    }
+
+                    else -> {
+                        val horizontalScrollState = rememberScrollState()
+                        val activeLineIndex = matchingLineIndices.getOrNull(activeMatchCursor)
+                        val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 10.dp
+                        val codeModifier = if (wrapLines) {
+                            Modifier.fillMaxSize()
+                        } else {
+                            Modifier
+                                .fillMaxSize()
+                                .horizontalScroll(horizontalScrollState)
+                        }
+
+                        val codeListContent: @Composable () -> Unit = {
+                            SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                                LazyColumn(
+                                    state = listState,
+                                    modifier = codeModifier,
+                                    contentPadding = PaddingValues(
+                                        start = horizontalPad,
+                                        end = horizontalPad,
+                                        top = 12.dp,
+                                        bottom = 96.dp,
+                                    ),
+                                ) {
+                                    itemsIndexed(lines) { index, line ->
+                                        val trimmedQ = searchQuery.trim()
+                                        val isLineMatched = trimmedQ.isNotEmpty() &&
+                                            line.contains(trimmedQ, ignoreCase = true)
+                                        val isActiveHit = activeLineIndex == index
+                                        val rowBg = when {
+                                            isActiveHit -> colors.warning.copy(alpha = if (colors.isDark) 0.28f else 0.22f)
+                                            isLineMatched -> colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.10f)
+                                            else -> Color.Transparent
                                         }
 
-                                        Text(
-                                            text = highlightSearchMatches(
-                                                text = line,
-                                                query = searchQuery.trim(),
-                                                highlightBg = colors.warning.copy(alpha = 0.42f),
-                                                highlightFg = colors.label,
-                                            ),
-                                            style = MaterialTheme.typography.bodyMedium.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = fontSizeSp.sp,
-                                                lineHeight = (fontSizeSp * 1.45f).sp,
-                                            ),
-                                            color = colors.label,
-                                            softWrap = wrapLines,
-                                            maxLines = if (wrapLines) Int.MAX_VALUE else 1,
-                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .then(if (wrapLines) Modifier.fillMaxWidth() else Modifier)
+                                                .background(rowBg)
+                                                .padding(vertical = 1.5.dp),
+                                            verticalAlignment = Alignment.Top,
+                                        ) {
+                                            if (showLineNumbers) {
+                                                Text(
+                                                    text = "${index + 1}",
+                                                    style = MaterialTheme.typography.bodySmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = (fontSizeSp - 1.5f).coerceAtLeast(9f).sp,
+                                                        lineHeight = (fontSizeSp * 1.45f).sp,
+                                                    ),
+                                                    color = colors.tertiaryLabel,
+                                                    textAlign = TextAlign.End,
+                                                    modifier = Modifier
+                                                        .width(42.dp)
+                                                        .padding(end = 10.dp),
+                                                )
+                                            }
+
+                                            Text(
+                                                text = highlightSearchMatches(
+                                                    text = line,
+                                                    query = trimmedQ,
+                                                    highlightBg = colors.warning.copy(alpha = 0.42f),
+                                                    highlightFg = colors.label,
+                                                ),
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = fontSizeSp.sp,
+                                                    lineHeight = (fontSizeSp * 1.45f).sp,
+                                                ),
+                                                color = colors.label,
+                                                softWrap = wrapLines,
+                                                maxLines = if (wrapLines) Int.MAX_VALUE else 1,
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    if (wrapLines && layoutInfo.isTabletOrWide) {
-                        ReadableContentContainer(
-                            maxWidth = 960.dp,
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
+                        if (wrapLines && layoutInfo.isTabletOrWide) {
+                            ReadableContentContainer(
+                                maxWidth = 960.dp,
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                codeListContent()
+                            }
+                        } else {
                             codeListContent()
                         }
-                    } else {
-                        codeListContent()
+                    }
+                }
+
+                // Floating Liquid Glass bottom reader toolbar
+                AnimatedVisibility(
+                    visible = !isLoading && errorMessage == null && !isBinary,
+                    enter = slideInVertically { it } + fadeIn(),
+                    exit = slideOutVertically { it } + fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .windowInsetsPadding(WindowInsets.navigationBars)
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                ) {
+                    FloatingGlassCapsule(
+                        modifier = Modifier
+                            .widthIn(max = 680.dp)
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        MetaPill(label = encodingName, color = colors.accent)
+
+                        // Font size stepper A- / sp / A+
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.elevatedSurface)
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "A-",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (fontSizeSp > 10f) colors.accent else colors.tertiaryLabel,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(enabled = fontSizeSp > 10f) {
+                                        val next = (fontSizeSp - 1f).coerceIn(10f, 26f).toDouble()
+                                        container.appState.updateSettings { it.copy(textPreviewFontSize = next) }
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                            Text(
+                                text = "${fontSizeSp.toInt()}sp",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = colors.secondaryLabel,
+                                modifier = Modifier.padding(horizontal = 3.dp),
+                            )
+                            Text(
+                                text = "A+",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (fontSizeSp < 26f) colors.accent else colors.tertiaryLabel,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(enabled = fontSizeSp < 26f) {
+                                        val next = (fontSizeSp + 1f).coerceIn(10f, 26f).toDouble()
+                                        container.appState.updateSettings { it.copy(textPreviewFontSize = next) }
+                                    }
+                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+
+                        if (!renderMarkdown) {
+                            TogglePill(
+                                icon = Icons.Rounded.FormatListNumbered,
+                                label = "行号",
+                                active = showLineNumbers,
+                                onClick = { showLineNumbers = !showLineNumbers },
+                            )
+                            TogglePill(
+                                icon = Icons.Rounded.WrapText,
+                                label = "换行",
+                                active = wrapLines,
+                                onClick = {
+                                    container.appState.updateSettings { it.copy(textPreviewWrapLines = !wrapLines) }
+                                },
+                            )
+                        }
+
+                        if (searchQuery.isNotBlank()) {
+                            MetaPill(
+                                label = "匹配 ${matchingLineIndices.size} 行",
+                                color = if (matchingLineIndices.isNotEmpty()) colors.success else colors.warning,
+                            )
+                        }
                     }
                 }
             }
@@ -649,6 +736,7 @@ internal fun TextPreviewScreen(
 private data class LoadedTextPayload(
     val bytes: ByteArray,
     val truncated: Boolean,
+    val hitHardCap: Boolean,
     val knownTotalSize: Long,
 )
 
@@ -664,8 +752,9 @@ private suspend fun loadTextBytes(
 ): LoadedTextPayload {
     if (localFile != null && localFile.exists() && localFile.isFile) {
         val len = localFile.length()
-        val shouldTruncate = !loadFull && len > TEXT_LARGE_FILE_THRESHOLD
-        val maxRead = if (shouldTruncate) TEXT_HEAD_PREVIEW_BYTES else minOf(len, TEXT_PLAIN_MAX_FULL_BYTES)
+        val shouldTruncateHead = !loadFull && len > TEXT_LARGE_FILE_THRESHOLD
+        val hitCap = loadFull && len > TEXT_PLAIN_MAX_FULL_BYTES
+        val maxRead = if (shouldTruncateHead) TEXT_HEAD_PREVIEW_BYTES else minOf(len, TEXT_PLAIN_MAX_FULL_BYTES)
         val bytes = FileInputStream(localFile).use { input ->
             val buf = ByteArray(maxRead.toInt().coerceAtLeast(0))
             var offset = 0
@@ -676,7 +765,12 @@ private suspend fun loadTextBytes(
             }
             if (offset == buf.size) buf else buf.copyOf(offset)
         }
-        return LoadedTextPayload(bytes = bytes, truncated = shouldTruncate || len > maxRead, knownTotalSize = len)
+        return LoadedTextPayload(
+            bytes = bytes,
+            truncated = shouldTruncateHead || hitCap || len > bytes.size.toLong(),
+            hitHardCap = hitCap,
+            knownTotalSize = len,
+        )
     }
 
     if (directUrlOverride == null && cryptContext != null) {
@@ -689,12 +783,34 @@ private suspend fun loadTextBytes(
         try {
             val meta = session.ensureMetadata()
             val plainSize = meta.plaintextSize
-            return if (!loadFull && plainSize > TEXT_LARGE_FILE_THRESHOLD) {
-                val head = session.fetchDecryptedHeadBytes(TEXT_HEAD_PREVIEW_BYTES)
-                LoadedTextPayload(bytes = head, truncated = plainSize > head.size.toLong(), knownTotalSize = plainSize)
-            } else {
-                val full = session.fetchDecryptedData(maxBytes = TEXT_CRYPT_MAX_FULL_BYTES)
-                LoadedTextPayload(bytes = full, truncated = false, knownTotalSize = plainSize)
+            return when {
+                !loadFull && (plainSize > TEXT_LARGE_FILE_THRESHOLD || plainSize <= 0L) -> {
+                    val head = session.fetchDecryptedHeadBytes(TEXT_HEAD_PREVIEW_BYTES)
+                    LoadedTextPayload(
+                        bytes = head,
+                        truncated = plainSize > head.size.toLong(),
+                        hitHardCap = false,
+                        knownTotalSize = plainSize,
+                    )
+                }
+                plainSize > TEXT_CRYPT_MAX_FULL_BYTES -> {
+                    val capped = session.fetchDecryptedHeadBytes(TEXT_CRYPT_MAX_FULL_BYTES)
+                    LoadedTextPayload(
+                        bytes = capped,
+                        truncated = true,
+                        hitHardCap = true,
+                        knownTotalSize = plainSize,
+                    )
+                }
+                else -> {
+                    val full = session.fetchDecryptedData(maxBytes = TEXT_CRYPT_MAX_FULL_BYTES)
+                    LoadedTextPayload(
+                        bytes = full,
+                        truncated = plainSize > full.size.toLong(),
+                        hitHardCap = plainSize > TEXT_CRYPT_MAX_FULL_BYTES,
+                        knownTotalSize = plainSize,
+                    )
+                }
             }
         } finally {
             session.invalidate()
@@ -706,10 +822,30 @@ private suspend fun loadTextBytes(
     val knownSize = remote.size
     return if (!loadFull && (knownSize > TEXT_LARGE_FILE_THRESHOLD || knownSize <= 0L)) {
         val (head, truncated) = api.fetchRangeBytes(remote.url, TEXT_HEAD_PREVIEW_BYTES)
-        LoadedTextPayload(bytes = head, truncated = truncated, knownTotalSize = knownSize)
+        LoadedTextPayload(
+            bytes = head,
+            truncated = truncated || (knownSize > head.size.toLong()),
+            hitHardCap = false,
+            knownTotalSize = maxOf(knownSize, head.size.toLong()),
+        )
+    } else if (knownSize > TEXT_PLAIN_MAX_FULL_BYTES) {
+        val (capped, truncated) = api.fetchRangeBytes(remote.url, TEXT_PLAIN_MAX_FULL_BYTES)
+        LoadedTextPayload(
+            bytes = capped,
+            truncated = truncated || knownSize > capped.size.toLong(),
+            hitHardCap = true,
+            knownTotalSize = knownSize,
+        )
     } else {
         val full = api.downloadData(remote.url, maxBytes = TEXT_PLAIN_MAX_FULL_BYTES)
-        LoadedTextPayload(bytes = full, truncated = false, knownTotalSize = maxOf(knownSize, full.size.toLong()))
+        val total = maxOf(knownSize, full.size.toLong())
+        val wasCapped = total > full.size.toLong()
+        LoadedTextPayload(
+            bytes = full,
+            truncated = wasCapped,
+            hitHardCap = wasCapped,
+            knownTotalSize = total,
+        )
     }
 }
 
@@ -719,13 +855,11 @@ private fun highlightSearchMatches(
     highlightBg: Color,
     highlightFg: Color,
 ): AnnotatedString {
-    if (query.isEmpty()) return AnnotatedString(text)
-    val lowerText = text.lowercase(Locale.ROOT)
-    val lowerQuery = query.lowercase(Locale.ROOT)
+    if (query.isEmpty() || text.isEmpty()) return AnnotatedString(text)
     return buildAnnotatedString {
         var cursor = 0
         while (cursor < text.length) {
-            val idx = lowerText.indexOf(lowerQuery, startIndex = cursor)
+            val idx = text.indexOf(query, startIndex = cursor, ignoreCase = true)
             if (idx < 0) {
                 append(text.substring(cursor))
                 break
@@ -733,6 +867,7 @@ private fun highlightSearchMatches(
             if (idx > cursor) {
                 append(text.substring(cursor, idx))
             }
+            val end = (idx + query.length).coerceAtMost(text.length)
             withStyle(
                 SpanStyle(
                     background = highlightBg,
@@ -740,9 +875,9 @@ private fun highlightSearchMatches(
                     fontWeight = FontWeight.SemiBold,
                 ),
             ) {
-                append(text.substring(idx, idx + query.length))
+                append(text.substring(idx, end))
             }
-            cursor = idx + query.length
+            cursor = end.coerceAtLeast(idx + 1)
         }
     }
 }
@@ -756,8 +891,11 @@ private sealed class MarkdownBlock {
     data class Paragraph(val text: String) : MarkdownBlock()
 }
 
+private val mdHeadingRegex = Regex("^#{1,6}\\s+.*")
+private val mdOrderedListRegex = Regex("^\\d+\\.\\s+.*")
+
 private fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
-    val lines = markdown.replace("\r\n", "\n").split("\n")
+    val lines = markdown.replace("\r\n", "\n").replace('\r', '\n').split('\n')
     val blocks = ArrayList<MarkdownBlock>()
     var i = 0
     while (i < lines.size) {
@@ -781,7 +919,7 @@ private fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
                 blocks.add(MarkdownBlock.CodeBlock(lang, sb.toString()))
             }
 
-            trimmed.matches(Regex("^#{1,6}\\s+.*")) -> {
+            mdHeadingRegex.matches(trimmed) -> {
                 val hashes = trimmed.takeWhile { it == '#' }.length.coerceIn(1, 6)
                 val text = trimmed.drop(hashes).trim()
                 blocks.add(MarkdownBlock.Heading(hashes, text))
@@ -807,7 +945,7 @@ private fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
                 i++
             }
 
-            Regex("^\\d+\\.\\s+.*").matches(trimmed) -> {
+            mdOrderedListRegex.matches(trimmed) -> {
                 val dot = trimmed.indexOf('.')
                 val marker = trimmed.substring(0, dot + 1)
                 val content = trimmed.substring(dot + 1).trim()
@@ -825,8 +963,9 @@ private fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
                         cur.startsWith(">") ||
                         cur.startsWith("- ") ||
                         cur.startsWith("* ") ||
+                        cur.startsWith("+ ") ||
                         cur == "---" || cur == "***" || cur == "___" ||
-                        Regex("^\\d+\\.\\s+.*").matches(cur)
+                        mdOrderedListRegex.matches(cur)
                     ) {
                         break
                     }
@@ -898,18 +1037,19 @@ private fun formatInlineMarkdown(
         }
     }
 
-    if (searchQuery.isEmpty()) return base
+    if (searchQuery.isEmpty() || base.text.isEmpty()) return base
     val plain = base.text
-    val lower = plain.lowercase(Locale.ROOT)
-    val qLower = searchQuery.lowercase(Locale.ROOT)
     return buildAnnotatedString {
         append(base)
         var cursor = 0
-        while (cursor < lower.length) {
-            val idx = lower.indexOf(qLower, cursor)
+        while (cursor < plain.length) {
+            val idx = plain.indexOf(searchQuery, startIndex = cursor, ignoreCase = true)
             if (idx < 0) break
-            addStyle(SpanStyle(background = highlightBg), idx, idx + qLower.length)
-            cursor = idx + qLower.length
+            val end = (idx + searchQuery.length).coerceAtMost(plain.length)
+            if (end > idx) {
+                addStyle(SpanStyle(background = highlightBg), idx, end)
+            }
+            cursor = end.coerceAtLeast(idx + 1)
         }
     }
 }
@@ -921,9 +1061,14 @@ private fun MarkdownContentView(
     searchQuery: String,
     maxReadableWidth: Dp = Dp.Unspecified,
     horizontalPadding: Dp = 18.dp,
+    bottomClearance: Dp = 92.dp,
 ) {
     val colors = LocalOpenListColors.current
-    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+    val blocks by produceState(initialValue = emptyList<MarkdownBlock>(), key1 = markdown) {
+        value = withContext(Dispatchers.Default) {
+            parseMarkdownBlocks(markdown)
+        }
+    }
     val codeBg = colors.elevatedSurface
     val highlightBg = colors.warning.copy(alpha = 0.42f)
 
@@ -931,7 +1076,12 @@ private fun MarkdownContentView(
         SelectionContainer(modifier = Modifier.fillMaxSize()) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 16.dp),
+                contentPadding = PaddingValues(
+                    start = horizontalPadding,
+                    end = horizontalPadding,
+                    top = 16.dp,
+                    bottom = bottomClearance,
+                ),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 itemsIndexed(blocks) { _, block ->
@@ -964,9 +1114,9 @@ private fun MarkdownContentView(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(12.dp))
                                     .background(colors.elevatedSurface)
-                                    .border(0.5.dp, colors.separator, RoundedCornerShape(10.dp))
+                                    .border(0.5.dp, colors.separator, RoundedCornerShape(12.dp))
                                     .padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
@@ -994,14 +1144,15 @@ private fun MarkdownContentView(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(colors.accent.copy(alpha = if (colors.isDark) 0.10f else 0.06f))
+                                    .height(IntrinsicSize.Min)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.accent.copy(alpha = if (colors.isDark) 0.12f else 0.06f))
                                     .padding(vertical = 8.dp, horizontal = 10.dp),
                             ) {
                                 Box(
                                     modifier = Modifier
                                         .width(3.dp)
-                                        .height(20.dp)
+                                        .fillMaxHeight()
                                         .clip(RoundedCornerShape(2.dp))
                                         .background(colors.accent),
                                 )
@@ -1087,14 +1238,14 @@ private fun MetaPill(
     val colors = LocalOpenListColors.current
     Text(
         text = label,
-        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
         color = color,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(colors.elevatedSurface)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .clip(CircleShape)
+            .background(color.copy(alpha = if (colors.isDark) 0.18f else 0.12f))
+            .padding(horizontal = 9.dp, vertical = 4.dp),
     )
 }
 
@@ -1108,10 +1259,16 @@ private fun TogglePill(
     val colors = LocalOpenListColors.current
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (active) colors.accent.copy(alpha = 0.16f) else colors.elevatedSurface)
+            .clip(CircleShape)
+            .background(
+                if (active) {
+                    colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.16f)
+                } else {
+                    colors.elevatedSurface
+                },
+            )
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 9.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {

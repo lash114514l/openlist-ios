@@ -2,8 +2,10 @@ package com.openlist.android.data.storage
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.openlist.android.core.model.AppSettings
@@ -12,6 +14,7 @@ import com.openlist.android.core.model.FavoriteItem
 import com.openlist.android.core.model.ServerConfig
 import com.openlist.android.core.model.WatchHistoryItem
 import com.openlist.android.core.util.AppLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -19,6 +22,7 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 
 data class PersistedAppData(
     val servers: List<ServerConfig> = emptyList(),
@@ -85,6 +89,10 @@ class InMemoryPreferencesStore(
 
 private val Context.openListPrefsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = PreferencesStore.DATASTORE_NAME,
+    corruptionHandler = ReplaceFileCorruptionHandler { e ->
+        AppLogger.w("PrefsStore", "Corrupted preferences DataStore recovered with defaults: ${e.message}")
+        emptyPreferences()
+    },
 )
 
 class AndroidPreferencesStore(
@@ -95,35 +103,33 @@ class AndroidPreferencesStore(
     override suspend fun loadAll(): PersistedAppData = withContext(Dispatchers.IO) {
         val prefs = try {
             dataStore.data.first()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             AppLogger.w("PrefsStore", "Failed to read DataStore preferences: ${e.message}")
             return@withContext PersistedAppData()
         }
 
         PersistedAppData(
-            servers = decodeOrDefault(
+            servers = decodeListOrRecover(
                 raw = prefs[KEY_SERVERS],
-                serializer = ListSerializer(ServerConfig.serializer()),
-                default = emptyList(),
+                itemSerializer = ServerConfig.serializer(),
                 label = "servers",
             ),
             activeServerId = prefs[KEY_ACTIVE_SERVER_ID]?.takeIf { it.isNotBlank() },
-            history = decodeOrDefault(
+            history = decodeListOrRecover(
                 raw = prefs[KEY_HISTORY],
-                serializer = ListSerializer(WatchHistoryItem.serializer()),
-                default = emptyList(),
+                itemSerializer = WatchHistoryItem.serializer(),
                 label = "history",
             ),
-            favorites = decodeOrDefault(
+            favorites = decodeListOrRecover(
                 raw = prefs[KEY_FAVORITES],
-                serializer = ListSerializer(FavoriteItem.serializer()),
-                default = emptyList(),
+                itemSerializer = FavoriteItem.serializer(),
                 label = "favorites",
             ),
-            cryptProfiles = decodeOrDefault(
+            cryptProfiles = decodeListOrRecover(
                 raw = prefs[KEY_CRYPT_PROFILES],
-                serializer = ListSerializer(CryptProfile.serializer()),
-                default = emptyList(),
+                itemSerializer = CryptProfile.serializer(),
                 label = "cryptProfiles",
             ),
             settings = decodeOrDefault(
@@ -131,7 +137,7 @@ class AndroidPreferencesStore(
                 serializer = AppSettings.serializer(),
                 default = AppSettings(),
                 label = "settings",
-            ),
+            ).sanitized(),
         )
     }
 
@@ -141,12 +147,18 @@ class AndroidPreferencesStore(
 
     override suspend fun saveActiveServerId(activeServerId: String?) {
         withContext(Dispatchers.IO) {
-            dataStore.edit { prefs ->
-                if (activeServerId.isNullOrBlank()) {
-                    prefs.remove(KEY_ACTIVE_SERVER_ID)
-                } else {
-                    prefs[KEY_ACTIVE_SERVER_ID] = activeServerId
+            try {
+                dataStore.edit { prefs ->
+                    if (activeServerId.isNullOrBlank()) {
+                        prefs.remove(KEY_ACTIVE_SERVER_ID)
+                    } else {
+                        prefs[KEY_ACTIVE_SERVER_ID] = activeServerId
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.w("PrefsStore", "Failed to save activeServerId: ${e.message}")
             }
         }
     }
@@ -164,22 +176,28 @@ class AndroidPreferencesStore(
     }
 
     override suspend fun saveSettings(settings: AppSettings) {
-        writeJson(KEY_SETTINGS, AppSettings.serializer(), settings)
+        writeJson(KEY_SETTINGS, AppSettings.serializer(), settings.sanitized())
     }
 
     override suspend fun saveAll(data: PersistedAppData) {
         withContext(Dispatchers.IO) {
-            dataStore.edit { prefs ->
-                prefs[KEY_SERVERS] = json.encodeToString(ListSerializer(ServerConfig.serializer()), data.servers)
-                if (data.activeServerId.isNullOrBlank()) {
-                    prefs.remove(KEY_ACTIVE_SERVER_ID)
-                } else {
-                    prefs[KEY_ACTIVE_SERVER_ID] = data.activeServerId
+            try {
+                dataStore.edit { prefs ->
+                    prefs[KEY_SERVERS] = json.encodeToString(ListSerializer(ServerConfig.serializer()), data.servers)
+                    if (data.activeServerId.isNullOrBlank()) {
+                        prefs.remove(KEY_ACTIVE_SERVER_ID)
+                    } else {
+                        prefs[KEY_ACTIVE_SERVER_ID] = data.activeServerId
+                    }
+                    prefs[KEY_HISTORY] = json.encodeToString(ListSerializer(WatchHistoryItem.serializer()), data.history)
+                    prefs[KEY_FAVORITES] = json.encodeToString(ListSerializer(FavoriteItem.serializer()), data.favorites)
+                    prefs[KEY_CRYPT_PROFILES] = json.encodeToString(ListSerializer(CryptProfile.serializer()), data.cryptProfiles)
+                    prefs[KEY_SETTINGS] = json.encodeToString(AppSettings.serializer(), data.settings.sanitized())
                 }
-                prefs[KEY_HISTORY] = json.encodeToString(ListSerializer(WatchHistoryItem.serializer()), data.history)
-                prefs[KEY_FAVORITES] = json.encodeToString(ListSerializer(FavoriteItem.serializer()), data.favorites)
-                prefs[KEY_CRYPT_PROFILES] = json.encodeToString(ListSerializer(CryptProfile.serializer()), data.cryptProfiles)
-                prefs[KEY_SETTINGS] = json.encodeToString(AppSettings.serializer(), data.settings)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.w("PrefsStore", "Failed to save preferences bundle: ${e.message}")
             }
         }
     }
@@ -189,10 +207,47 @@ class AndroidPreferencesStore(
         serializer: KSerializer<T>,
         value: T,
     ) = withContext(Dispatchers.IO) {
-        val encoded = json.encodeToString(serializer, value)
-        dataStore.edit { prefs ->
-            prefs[key] = encoded
+        try {
+            val encoded = json.encodeToString(serializer, value)
+            dataStore.edit { prefs ->
+                prefs[key] = encoded
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("PrefsStore", "Failed to persist ${key.name}: ${e.message}")
         }
+    }
+
+    private fun <T> decodeListOrRecover(
+        raw: String?,
+        itemSerializer: KSerializer<T>,
+        label: String,
+    ): List<T> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val fastPath = runCatching {
+            json.decodeFromString(ListSerializer(itemSerializer), raw)
+        }
+        if (fastPath.isSuccess) {
+            return fastPath.getOrDefault(emptyList())
+        }
+        AppLogger.w("PrefsStore", "Whole-list decode failed for $label; attempting element-wise recovery: ${fastPath.exceptionOrNull()?.message}")
+        val array = runCatching { json.parseToJsonElement(raw) as? JsonArray }.getOrNull()
+            ?: return emptyList()
+        val recovered = ArrayList<T>(array.size)
+        var dropped = 0
+        for (element in array) {
+            val item = runCatching { json.decodeFromJsonElement(itemSerializer, element) }.getOrNull()
+            if (item != null) {
+                recovered.add(item)
+            } else {
+                dropped++
+            }
+        }
+        if (dropped > 0) {
+            AppLogger.w("PrefsStore", "Recovered ${recovered.size} $label entries ($dropped corrupted entries dropped)")
+        }
+        return recovered
     }
 
     private fun <T> decodeOrDefault(

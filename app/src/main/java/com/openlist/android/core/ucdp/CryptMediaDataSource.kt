@@ -9,6 +9,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
@@ -36,6 +37,9 @@ class CryptMediaDataSource(
     @Throws(IOException::class)
     override fun open(dataSpec: DataSpec): Long {
         assertNotMainThread()
+        if (opened) {
+            close()
+        }
         transferInitializing(dataSpec)
 
         val uri = dataSpec.uri
@@ -49,6 +53,8 @@ class CryptMediaDataSource(
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             throw IOException("Interrupted while opening CryptMediaDataSource", e)
+        } catch (e: CancellationException) {
+            throw IOException("Cancelled while opening CryptMediaDataSource", e)
         } catch (e: IOException) {
             throw e
         } catch (e: Exception) {
@@ -57,6 +63,9 @@ class CryptMediaDataSource(
 
         val startPos = dataSpec.position
         if (startPos < 0L || startPos > meta.plaintextSize) {
+            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        }
+        if (dataSpec.length != C.LENGTH_UNSET.toLong() && dataSpec.length < 0L) {
             throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
         }
 
@@ -112,6 +121,8 @@ class CryptMediaDataSource(
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 throw IOException("Interrupted while reading decrypted range", e)
+            } catch (e: CancellationException) {
+                throw IOException("Cancelled while reading decrypted range", e)
             } catch (e: IOException) {
                 throw e
             } catch (e: Exception) {

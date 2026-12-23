@@ -42,13 +42,13 @@ class PreviewFileCache(
         ensureCacheDir()
     }
 
-    fun existingFile(key: String, extension: String): File? {
+    fun existingFile(key: String, extension: String): File? = synchronized(ioLock) {
         val file = targetFile(key, extension)
         if (!file.exists() || !file.isFile || file.length() <= 0L) {
-            return null
+            return@synchronized null
         }
         runCatching { file.setLastModified(System.currentTimeMillis()) }
-        return file
+        file
     }
 
     fun targetFile(key: String, extension: String): File {
@@ -70,6 +70,7 @@ class PreviewFileCache(
                     out.flush()
                 }
                 synchronized(ioLock) {
+                    ensureCacheDir()
                     moveAtomically(part, target)
                     moved = true
                     trimLocked(protectedFile = target)
@@ -100,11 +101,15 @@ class PreviewFileCache(
         val part = File(cacheDir, ".${target.name}.${UUID.randomUUID()}.part")
         var moved = false
 
-        val requestBuilder = Request.Builder().url(url).get()
-        for ((k, v) in headers) {
-            requestBuilder.header(k, v)
+        val request = try {
+            val requestBuilder = Request.Builder().url(url).get()
+            for ((k, v) in headers) {
+                requestBuilder.header(k, v)
+            }
+            requestBuilder.build()
+        } catch (ex: IllegalArgumentException) {
+            throw OpenListApiError.InvalidUrl(ex.message ?: "无效的预览文件地址")
         }
-        val request = requestBuilder.build()
 
         try {
             coroutineScope {
@@ -160,6 +165,11 @@ class PreviewFileCache(
                                 output.flush()
                             }
                         }
+                        if (total > 0L && written < total) {
+                            throw OpenListApiError.NetworkError(
+                                "预览文件下载不完整 ($written / $total 字节)",
+                            )
+                        }
                         onProgress(written, if (total > 0L) total else written)
                         completedNormally.set(true)
                     }
@@ -175,6 +185,7 @@ class PreviewFileCache(
             }
 
             synchronized(ioLock) {
+                ensureCacheDir()
                 moveAtomically(part, target)
                 moved = true
                 trimLocked(protectedFile = target)

@@ -13,6 +13,7 @@ import com.openlist.android.core.util.AppLogger
 import com.openlist.android.core.util.PathUtils
 import com.openlist.android.data.network.OpenListApi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,7 +34,7 @@ import kotlin.math.abs
 class AppState(
     val credentialStore: CredentialStore,
     val preferencesStore: PreferencesStore,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + defaultExceptionHandler),
 ) {
     private val _servers = MutableStateFlow<List<ServerConfig>>(emptyList())
     val servers: StateFlow<List<ServerConfig>> = _servers.asStateFlow()
@@ -62,7 +63,8 @@ class AppState(
     // Session-only folder password cache keyed by "$serverId|$normalizedPath".
     private val folderPasswords = ConcurrentHashMap<String, String>()
 
-    // O(1) lookup indices kept synchronized with _history and _favorites.
+    // Synchronization locks for read-modify-write state mutations.
+    private val stateLock = Any()
     private val historyLock = Any()
     private val historyById = ConcurrentHashMap<String, WatchHistoryItem>()
     private val favoriteIds = ConcurrentHashMap.newKeySet<String>()
@@ -74,31 +76,80 @@ class AppState(
     private val reauthMutexes = ConcurrentHashMap<String, Mutex>()
 
     suspend fun load() {
-        credentialStore.preload()
-        val data = preferencesStore.loadAll()
-
-        _servers.value = data.servers
-        _activeServer.value = data.servers.firstOrNull { it.id == data.activeServerId }
-            ?: data.servers.firstOrNull()
-        _settings.value = data.settings
-
-        val cappedHistory = data.history.take(MAX_HISTORY_ITEMS)
-        synchronized(historyLock) {
-            historyById.clear()
-            for (item in cappedHistory) {
-                historyById[item.id] = item
+        try {
+            try {
+                credentialStore.preload()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.w("AppState", "Credential preload failed; continuing with empty cache: ${e.message}")
             }
-            _history.value = cappedHistory
-            historyDirty.set(false)
-        }
 
-        favoriteIds.clear()
-        for (fav in data.favorites) {
-            favoriteIds.add(fav.id)
+            val data = try {
+                preferencesStore.loadAll()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.w("AppState", "Preferences load failed; falling back to defaults: ${e.message}")
+                PersistedAppData()
+            }
+
+            val deduplicatedHistory = LinkedHashMap<String, WatchHistoryItem>()
+            for (rawItem in data.history) {
+                val normalizedPath = PathUtils.normalizePath(rawItem.path)
+                val canonicalId = WatchHistoryItem.makeId(rawItem.serverId, normalizedPath)
+                if (canonicalId !in deduplicatedHistory && deduplicatedHistory.size < MAX_HISTORY_ITEMS) {
+                    deduplicatedHistory[canonicalId] = if (rawItem.id == canonicalId && rawItem.path == normalizedPath) {
+                        rawItem
+                    } else {
+                        rawItem.copy(id = canonicalId, path = normalizedPath)
+                    }
+                }
+            }
+            val cappedHistory = deduplicatedHistory.values.toList()
+
+            val deduplicatedFavorites = LinkedHashMap<String, FavoriteItem>()
+            for (rawFav in data.favorites) {
+                val normalizedPath = PathUtils.normalizePath(rawFav.path)
+                val canonicalId = FavoriteItem.makeId(rawFav.serverId, rawFav.isFolder, normalizedPath)
+                if (canonicalId !in deduplicatedFavorites) {
+                    deduplicatedFavorites[canonicalId] = if (rawFav.id == canonicalId && rawFav.path == normalizedPath) {
+                        rawFav
+                    } else {
+                        rawFav.copy(id = canonicalId, path = normalizedPath)
+                    }
+                }
+            }
+            val uniqueFavorites = deduplicatedFavorites.values.toList()
+
+            synchronized(stateLock) {
+                _servers.value = data.servers
+                _activeServer.value = data.servers.firstOrNull { it.id == data.activeServerId }
+                    ?: data.servers.firstOrNull()
+                _settings.value = data.settings.sanitized()
+                favoriteIds.clear()
+                for (fav in uniqueFavorites) {
+                    favoriteIds.add(fav.id)
+                }
+                _favorites.value = uniqueFavorites
+                _cryptProfiles.value = data.cryptProfiles
+            }
+
+            synchronized(historyLock) {
+                historyById.clear()
+                for (item in cappedHistory) {
+                    historyById[item.id] = item
+                }
+                _history.value = cappedHistory
+                historyDirty.set(false)
+            }
+            _isLoaded.value = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e("AppState", "Unexpected error hydrating AppState: ${e.message}")
+            _isLoaded.value = true
         }
-        _favorites.value = data.favorites
-        _cryptProfiles.value = data.cryptProfiles
-        _isLoaded.value = true
     }
 
     // -------------------------------------------------------------------------
@@ -168,8 +219,14 @@ class AppState(
         if (server.authMode != AuthMode.PASSWORD || server.username.isBlank()) {
             return false
         }
+        val tokenBeforeLock = tokenFor(server.id)
         val mutex = reauthMutexes.computeIfAbsent(server.id) { Mutex() }
         return mutex.withLock {
+            // Another concurrent caller may have already refreshed the token while we waited.
+            val latestToken = tokenFor(server.id)
+            if (latestToken.isNotEmpty() && latestToken != tokenBeforeLock) {
+                return@withLock true
+            }
             val storedPassword = credentialStore.get(CredentialStore.passwordKey(server.id))
             if (storedPassword.isNullOrEmpty()) {
                 return@withLock false
@@ -207,40 +264,66 @@ class AppState(
         password: String? = null,
         selectAsActive: Boolean = true,
     ) {
-        if (token != null) {
-            if (token.isBlank()) {
-                credentialStore.remove(CredentialStore.tokenKey(server.id))
-            } else {
-                credentialStore.set(CredentialStore.tokenKey(server.id), token.trim())
+        when (server.authMode) {
+            AuthMode.GUEST -> {
+                credentialStore.removeAll(
+                    listOf(
+                        CredentialStore.tokenKey(server.id),
+                        CredentialStore.passwordKey(server.id),
+                    ),
+                )
             }
-        }
-        if (password != null) {
-            if (password.isEmpty()) {
+            AuthMode.TOKEN -> {
+                if (token != null) {
+                    if (token.isBlank()) {
+                        credentialStore.remove(CredentialStore.tokenKey(server.id))
+                    } else {
+                        credentialStore.set(CredentialStore.tokenKey(server.id), token.trim())
+                    }
+                }
+                // Clear any stale password from a prior PASSWORD auth mode.
                 credentialStore.remove(CredentialStore.passwordKey(server.id))
-            } else {
-                credentialStore.set(CredentialStore.passwordKey(server.id), password)
+            }
+            AuthMode.PASSWORD -> {
+                if (token != null) {
+                    if (token.isBlank()) {
+                        credentialStore.remove(CredentialStore.tokenKey(server.id))
+                    } else {
+                        credentialStore.set(CredentialStore.tokenKey(server.id), token.trim())
+                    }
+                }
+                if (password != null) {
+                    if (password.isEmpty()) {
+                        credentialStore.remove(CredentialStore.passwordKey(server.id))
+                    } else {
+                        credentialStore.set(CredentialStore.passwordKey(server.id), password)
+                    }
+                }
             }
         }
 
-        val updatedList = _servers.value.toMutableList()
-        val existingIdx = updatedList.indexOfFirst { it.id == server.id }
-        if (existingIdx >= 0) {
-            updatedList[existingIdx] = server
-        } else {
-            updatedList.add(server)
-        }
-        _servers.value = updatedList
+        val (updatedList, nextActive, switched) = synchronized(stateLock) {
+            val list = _servers.value.toMutableList()
+            val existingIdx = list.indexOfFirst { it.id == server.id }
+            if (existingIdx >= 0) {
+                list[existingIdx] = server
+            } else {
+                list.add(server)
+            }
+            _servers.value = list
 
-        val previousActiveId = _activeServer.value?.id
-        val nextActive = when {
-            selectAsActive -> server
-            previousActiveId == null -> server
-            previousActiveId == server.id -> server
-            else -> _activeServer.value
+            val previousActiveId = _activeServer.value?.id
+            val resolvedActive = when {
+                selectAsActive -> server
+                previousActiveId == null -> server
+                previousActiveId == server.id -> server
+                else -> _activeServer.value
+            }
+            _activeServer.value = resolvedActive
+            Triple(list.toList(), resolvedActive, previousActiveId != resolvedActive?.id)
         }
-        _activeServer.value = nextActive
 
-        if (previousActiveId != nextActive?.id) {
+        if (switched) {
             _navResetNonce.update { it + 1 }
         }
 
@@ -249,42 +332,99 @@ class AppState(
     }
 
     suspend fun deleteServer(serverId: String) {
-        val updatedServers = _servers.value.filterNot { it.id == serverId }
-        _servers.value = updatedServers
-
         clearFolderPasswords(serverId)
+        reauthMutexes.remove(serverId)
+
         val keysToRemove = mutableListOf(
             CredentialStore.tokenKey(serverId),
             CredentialStore.passwordKey(serverId),
         )
 
-        val removedProfiles = _cryptProfiles.value.filter { it.serverId == serverId }
-        for (profile in removedProfiles) {
-            keysToRemove.add(CredentialStore.cryptPasswordKey(profile.id))
-            keysToRemove.add(CredentialStore.cryptSaltKey(profile.id))
+        var updatedServers: List<ServerConfig>
+        var nextActiveId: String?
+        var wasActive: Boolean
+        var removedProfilesCount: Int
+        var remainingProfiles: List<CryptProfile>
+        var favoritesChanged: Boolean
+        var remainingFavorites: List<FavoriteItem>
+
+        synchronized(stateLock) {
+            updatedServers = _servers.value.filterNot { it.id == serverId }
+            _servers.value = updatedServers
+
+            val removedProfiles = _cryptProfiles.value.filter { it.serverId == serverId }
+            removedProfilesCount = removedProfiles.size
+            for (profile in removedProfiles) {
+                keysToRemove.add(CredentialStore.cryptPasswordKey(profile.id))
+                keysToRemove.add(CredentialStore.cryptSaltKey(profile.id))
+            }
+            remainingProfiles = _cryptProfiles.value.filterNot { it.serverId == serverId }
+            if (removedProfilesCount > 0) {
+                _cryptProfiles.value = remainingProfiles
+            }
+
+            val currentFavs = _favorites.value
+            remainingFavorites = currentFavs.filterNot { it.serverId == serverId }
+            favoritesChanged = remainingFavorites.size != currentFavs.size
+            if (favoritesChanged) {
+                favoriteIds.clear()
+                for (fav in remainingFavorites) {
+                    favoriteIds.add(fav.id)
+                }
+                _favorites.value = remainingFavorites
+            }
+
+            wasActive = _activeServer.value?.id == serverId
+            if (wasActive) {
+                _activeServer.value = updatedServers.firstOrNull()
+            }
+            nextActiveId = _activeServer.value?.id
         }
+
+        var historyChanged = false
+        val remainingHistory = synchronized(historyLock) {
+            val currentHistory = _history.value
+            val filtered = currentHistory.filterNot { it.serverId == serverId }
+            historyChanged = filtered.size != currentHistory.size
+            if (historyChanged) {
+                historyPersistJob?.cancel()
+                historyPersistJob = null
+                historyById.clear()
+                for (item in filtered) {
+                    historyById[item.id] = item
+                }
+                _history.value = filtered
+                historyDirty.set(false)
+            }
+            filtered
+        }
+
         credentialStore.removeAll(keysToRemove)
 
-        val remainingProfiles = _cryptProfiles.value.filterNot { it.serverId == serverId }
-        if (removedProfiles.isNotEmpty()) {
-            _cryptProfiles.value = remainingProfiles
+        if (wasActive) {
+            _navResetNonce.update { it + 1 }
+        }
+        if (removedProfilesCount > 0) {
             preferencesStore.saveCryptProfiles(remainingProfiles)
         }
-
-        val wasActive = _activeServer.value?.id == serverId
-        if (wasActive) {
-            _activeServer.value = updatedServers.firstOrNull()
-            _navResetNonce.update { it + 1 }
+        if (favoritesChanged) {
+            preferencesStore.saveFavorites(remainingFavorites)
+        }
+        if (historyChanged) {
+            preferencesStore.saveHistory(remainingHistory)
         }
 
         preferencesStore.saveServers(updatedServers)
-        preferencesStore.saveActiveServerId(_activeServer.value?.id)
+        preferencesStore.saveActiveServerId(nextActiveId)
     }
 
     suspend fun selectServer(serverId: String) {
-        val target = _servers.value.firstOrNull { it.id == serverId } ?: return
-        if (_activeServer.value?.id == target.id) return
-        _activeServer.value = target
+        val target = synchronized(stateLock) {
+            val found = _servers.value.firstOrNull { it.id == serverId } ?: return
+            if (_activeServer.value?.id == found.id) return
+            _activeServer.value = found
+            found
+        }
         _navResetNonce.update { it + 1 }
         preferencesStore.saveActiveServerId(target.id)
     }
@@ -298,10 +438,12 @@ class AppState(
     // -------------------------------------------------------------------------
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = _settings.updateAndGet(transform)
-        settingsPersistJob?.cancel()
-        settingsPersistJob = scope.launch {
-            preferencesStore.saveSettings(updated)
+        val updated = _settings.updateAndGet { current -> transform(current).sanitized() }
+        synchronized(stateLock) {
+            settingsPersistJob?.cancel()
+            settingsPersistJob = scope.launch(defaultExceptionHandler) {
+                preferencesStore.saveSettings(updated)
+            }
         }
     }
 
@@ -325,20 +467,46 @@ class AppState(
         positionSeconds: Double = 0.0,
         durationSeconds: Double = 0.0,
         forceImmediatePersist: Boolean = false,
+        resetPosition: Boolean = false,
     ) {
         val normalizedPath = PathUtils.normalizePath(path)
         val id = WatchHistoryItem.makeId(server.id, normalizedPath)
         val safePos = if (positionSeconds.isFinite() && positionSeconds >= 0.0) positionSeconds else 0.0
         val safeDur = if (durationSeconds.isFinite() && durationSeconds >= 0.0) durationSeconds else 0.0
 
-        val updatedSnapshot: List<WatchHistoryItem>
         synchronized(historyLock) {
+            val current = _history.value
             val existing = historyById[id]
-            if (existing != null && !forceImmediatePersist && isVideo) {
-                val deltaPos = abs(safePos - existing.positionSeconds)
-                val deltaDur = abs(safeDur - existing.durationSeconds)
-                val effectiveDur = maxOf(safeDur, existing.durationSeconds, 0.0)
-                val posThreshold = maxOf(2.0, effectiveDur * 0.015)
+
+            // Preserve previously recorded playback progress when opening without a known playback
+            // timeline (both position and duration are 0, e.g., external-player launch or initial open)
+            // unless resetPosition or forceImmediatePersist is requested (e.g., "Play from start").
+            val effectivePos = if (
+                !resetPosition &&
+                !forceImmediatePersist &&
+                safePos <= 0.0 &&
+                safeDur <= 0.0 &&
+                existing != null &&
+                existing.positionSeconds > 0.0
+            ) {
+                existing.positionSeconds
+            } else {
+                safePos
+            }
+            val effectiveDur = if (safeDur <= 0.0 && existing != null && existing.durationSeconds > 0.0) {
+                existing.durationSeconds
+            } else {
+                safeDur
+            }
+
+            // Only suppress high-frequency playback ticks when this entry is already at the head
+            // of history; re-opening an older item must still promote it to index 0.
+            val isAlreadyHead = current.firstOrNull()?.id == id
+            if (existing != null && isAlreadyHead && !forceImmediatePersist && isVideo) {
+                val deltaPos = abs(effectivePos - existing.positionSeconds)
+                val deltaDur = abs(effectiveDur - existing.durationSeconds)
+                val refDur = maxOf(effectiveDur, existing.durationSeconds, 0.0)
+                val posThreshold = maxOf(2.0, refDur * 0.015)
                 if (deltaPos < posThreshold && deltaDur < 1.0) {
                     return
                 }
@@ -350,16 +518,15 @@ class AppState(
                 serverName = server.displayName,
                 path = normalizedPath,
                 name = name,
-                size = size,
+                size = if (size > 0L) size else (existing?.size ?: 0L),
                 isVideo = isVideo,
                 thumb = thumb.ifEmpty { existing?.thumb.orEmpty() },
                 sign = sign.ifEmpty { existing?.sign.orEmpty() },
-                positionSeconds = safePos,
-                durationSeconds = safeDur,
+                positionSeconds = effectivePos,
+                durationSeconds = effectiveDur,
                 lastOpenedAtMs = System.currentTimeMillis(),
             )
 
-            val current = _history.value
             val next = ArrayList<WatchHistoryItem>(minOf(current.size + 1, MAX_HISTORY_ITEMS))
             next.add(entry)
             for (item in current) {
@@ -375,15 +542,17 @@ class AppState(
 
             _history.value = next
             historyDirty.set(true)
-            updatedSnapshot = next
 
             historyPersistJob?.cancel()
-            historyPersistJob = scope.launch {
+            historyPersistJob = scope.launch(defaultExceptionHandler) {
                 if (!forceImmediatePersist) {
                     delay(HISTORY_DEBOUNCE_MS)
                 }
-                if (historyDirty.compareAndSet(true, false)) {
-                    preferencesStore.saveHistory(updatedSnapshot)
+                val toSave = synchronized(historyLock) {
+                    if (historyDirty.compareAndSet(true, false)) _history.value else null
+                }
+                if (toSave != null) {
+                    preferencesStore.saveHistory(toSave)
                 }
             }
         }
@@ -461,33 +630,46 @@ class AppState(
     }
 
     suspend fun toggleFavorite(item: FavoriteItem): Boolean {
-        val exists = favoriteIds.contains(item.id)
-        val updated: List<FavoriteItem>
-        val nowFavorite: Boolean
-        if (exists) {
-            favoriteIds.remove(item.id)
-            updated = _favorites.value.filterNot { it.id == item.id }
-            nowFavorite = false
+        val normalizedPath = PathUtils.normalizePath(item.path)
+        val canonicalId = FavoriteItem.makeId(item.serverId, item.isFolder, normalizedPath)
+        val normalizedItem = if (item.id == canonicalId && item.path == normalizedPath) {
+            item
         } else {
-            favoriteIds.add(item.id)
-            updated = listOf(item) + _favorites.value.filterNot { it.id == item.id }
-            nowFavorite = true
+            item.copy(id = canonicalId, path = normalizedPath)
         }
-        _favorites.value = updated
+        val (updated, nowFavorite) = synchronized(stateLock) {
+            val exists = favoriteIds.contains(canonicalId)
+            if (exists) {
+                favoriteIds.remove(canonicalId)
+                val next = _favorites.value.filterNot { it.id == canonicalId }
+                _favorites.value = next
+                next to false
+            } else {
+                favoriteIds.add(canonicalId)
+                val next = listOf(normalizedItem) + _favorites.value.filterNot { it.id == canonicalId }
+                _favorites.value = next
+                next to true
+            }
+        }
         preferencesStore.saveFavorites(updated)
         return nowFavorite
     }
 
     suspend fun removeFavorite(id: String) {
-        favoriteIds.remove(id)
-        val updated = _favorites.value.filterNot { it.id == id }
-        _favorites.value = updated
+        val updated = synchronized(stateLock) {
+            favoriteIds.remove(id)
+            val next = _favorites.value.filterNot { it.id == id }
+            _favorites.value = next
+            next
+        }
         preferencesStore.saveFavorites(updated)
     }
 
     suspend fun clearFavorites() {
-        favoriteIds.clear()
-        _favorites.value = emptyList()
+        synchronized(stateLock) {
+            favoriteIds.clear()
+            _favorites.value = emptyList()
+        }
         preferencesStore.saveFavorites(emptyList())
     }
 
@@ -515,20 +697,27 @@ class AppState(
             }
         }
 
-        val updated = _cryptProfiles.value.toMutableList()
-        val idx = updated.indexOfFirst { it.id == profile.id }
-        if (idx >= 0) {
-            updated[idx] = profile
-        } else {
-            updated.add(profile)
+        val updated = synchronized(stateLock) {
+            val list = _cryptProfiles.value.toMutableList()
+            val idx = list.indexOfFirst { it.id == profile.id }
+            if (idx >= 0) {
+                list[idx] = profile
+            } else {
+                list.add(profile)
+            }
+            val snapshot = list.toList()
+            _cryptProfiles.value = snapshot
+            snapshot
         }
-        _cryptProfiles.value = updated
         preferencesStore.saveCryptProfiles(updated)
     }
 
     suspend fun deleteCryptProfile(profileId: String) {
-        val updated = _cryptProfiles.value.filterNot { it.id == profileId }
-        _cryptProfiles.value = updated
+        val updated = synchronized(stateLock) {
+            val next = _cryptProfiles.value.filterNot { it.id == profileId }
+            _cryptProfiles.value = next
+            next
+        }
         credentialStore.removeAll(
             listOf(
                 CredentialStore.cryptPasswordKey(profileId),
@@ -539,14 +728,17 @@ class AppState(
     }
 
     suspend fun toggleCryptProfile(profileId: String, enabled: Boolean? = null) {
-        val updated = _cryptProfiles.value.map { profile ->
-            if (profile.id == profileId) {
-                profile.copy(isEnabled = enabled ?: !profile.isEnabled)
-            } else {
-                profile
+        val updated = synchronized(stateLock) {
+            val next = _cryptProfiles.value.map { profile ->
+                if (profile.id == profileId) {
+                    profile.copy(isEnabled = enabled ?: !profile.isEnabled)
+                } else {
+                    profile
+                }
             }
+            _cryptProfiles.value = next
+            next
         }
-        _cryptProfiles.value = updated
         preferencesStore.saveCryptProfiles(updated)
     }
 
@@ -595,9 +787,10 @@ class AppState(
         }
 
         val matched = bestProfile ?: return null
+        val adminToken = if (server.authMode == AuthMode.GUEST) "" else tokenFor(server.id)
         return CryptDirectContext(
             server = server,
-            adminToken = tokenFor(server.id),
+            adminToken = adminToken,
             profile = matched,
             password = bestPassword,
             salt = cryptSalt(matched.id),
@@ -620,9 +813,15 @@ class AppState(
         const val MAX_HISTORY_ITEMS: Int = 100
         const val HISTORY_DEBOUNCE_MS: Long = 1_200L
 
+        private val defaultExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+            if (throwable !is CancellationException) {
+                AppLogger.e("AppState", "Uncaught coroutine exception: ${throwable.message ?: throwable::class.java.simpleName}")
+            }
+        }
+
         fun create(
             context: Context,
-            scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + defaultExceptionHandler),
         ): AppState = AppState(
             credentialStore = AndroidSecureCredentialStore(context),
             preferencesStore = AndroidPreferencesStore(context),

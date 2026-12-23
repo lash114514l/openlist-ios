@@ -29,6 +29,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.Locale
@@ -48,11 +49,14 @@ class ThumbnailLoader(
     private val diskCache: DiskImageCache,
     private val proxyServer: CryptLocalProxyServer,
     private val guardrailMonitor: ResourceGuardrailMonitor,
+    private val folderPasswordProvider: ((serverId: String, path: String) -> String)? = null,
 ) {
     private val loaderScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Deferred<ByteArray?>>()
     private val videoFrameSemaphore = Semaphore(MAX_CONCURRENT_VIDEO_FRAMES)
     private val cryptPeekSemaphore = Semaphore(MAX_CONCURRENT_CRYPT_PEEKS)
+    private val lowPeekSemaphore = Semaphore(1)
+    private val mediumPeekSemaphore = Semaphore(2)
 
     fun cacheKey(serverId: String, path: String, item: OpenListObject): String {
         val normalizedPath = PathUtils.normalizePath(path)
@@ -93,7 +97,7 @@ class ThumbnailLoader(
                     settings = settings,
                 )
             }
-            inFlight[key] = fresh
+            inFlight.put(key, fresh)?.cancel()
             createdHolder[0] = fresh
             fresh
         } else {
@@ -174,6 +178,7 @@ class ThumbnailLoader(
         // 2. Sibling video cover image pairing
         if (!siblingCoverPath.isNullOrBlank() && settings.pairSiblingVideoCovers) {
             val siblingBytes = loadSiblingCover(
+                server = server,
                 serverBase = serverBase,
                 api = api,
                 siblingCoverPath = siblingCoverPath,
@@ -197,12 +202,14 @@ class ThumbnailLoader(
                     null
                 }
                 if (downloaded != null && downloaded.isNotEmpty()) {
-                    val prepared = if (downloaded.size > DIRECT_THUMB_PASSTHROUGH_BYTES) {
-                        downsampleToJpeg(downloaded, MAX_THUMB_DIMENSION, JPEG_QUALITY) ?: downloaded
-                    } else {
-                        downloaded
+                    val prepared = prepareThumbnailBytes(
+                        rawBytes = downloaded,
+                        allowSmallPassthrough = true,
+                    )
+                    if (prepared != null) {
+                        return prepared
                     }
-                    return prepared
+                    AppLogger.d("Thumb", "Server thumb returned non-image payload for ${item.name}, falling back")
                 }
             }
         }
@@ -222,6 +229,7 @@ class ThumbnailLoader(
             val ext = item.extension.lowercase(Locale.ROOT)
             if (ext in SUPPORTED_VIDEO_THUMB_EXTENSIONS) {
                 val mediaUrl = resolvePlaintextMediaUrl(
+                    serverId = server.id,
                     serverBase = serverBase,
                     api = api,
                     normalizedPath = normalizedPath,
@@ -244,6 +252,7 @@ class ThumbnailLoader(
         // 6. Plaintext image download and downsample to 360px JPEG
         if (item.isImage) {
             val mediaUrl = resolvePlaintextMediaUrl(
+                serverId = server.id,
                 serverBase = serverBase,
                 api = api,
                 normalizedPath = normalizedPath,
@@ -267,7 +276,21 @@ class ThumbnailLoader(
         return null
     }
 
+    private suspend fun <T> withGuardrailPeekPermit(block: suspend () -> T): T {
+        val recommended = guardrailMonitor.currentPolicy().recommendedPeekConcurrency
+        return when {
+            recommended <= 1 -> lowPeekSemaphore.withPermit {
+                cryptPeekSemaphore.withPermit { block() }
+            }
+            recommended == 2 -> mediumPeekSemaphore.withPermit {
+                cryptPeekSemaphore.withPermit { block() }
+            }
+            else -> cryptPeekSemaphore.withPermit { block() }
+        }
+    }
+
     private suspend fun loadSiblingCover(
+        server: ServerConfig,
         serverBase: String,
         api: OpenListApi,
         siblingCoverPath: String,
@@ -277,24 +300,24 @@ class ThumbnailLoader(
         val siblingName = PathUtils.lastPathComponent(normalizedSibling).ifBlank { "cover.jpg" }
 
         if (cryptContext != null) {
-            return cryptPeekSemaphore.withPermit {
+            return withGuardrailPeekPermit {
                 val session = proxyServer.createDirectSession(
                     context = cryptContext,
                     virtualOrRemotePath = normalizedSibling,
                     fileName = siblingName,
                     allowTailPrefetch = false,
-                ) ?: return@withPermit null
+                ) ?: return@withGuardrailPeekPermit null
                 try {
                     val head = session.fetchDecryptedHeadBytes(CRYPT_HEAD_PEEK_BYTES)
                     HeaderFirstThumbnailPeeker.extractQuickImageThumbnailBytes(
                         headBytes = head,
                         maxPixelSize = MAX_THUMB_DIMENSION,
                         quality = JPEG_QUALITY,
-                    )?.let { return@withPermit it }
+                    )?.let { return@withGuardrailPeekPermit it }
 
                     val fullBytes = session.fetchDecryptedData(MAX_SIBLING_IMAGE_BYTES)
                     if (fullBytes.isNotEmpty()) {
-                        downsampleToJpeg(fullBytes, MAX_THUMB_DIMENSION, JPEG_QUALITY) ?: fullBytes
+                        prepareThumbnailBytes(fullBytes, allowSmallPassthrough = false)
                     } else {
                         null
                     }
@@ -310,6 +333,7 @@ class ThumbnailLoader(
         }
 
         val url = resolvePlaintextMediaUrl(
+            serverId = server.id,
             serverBase = serverBase,
             api = api,
             normalizedPath = normalizedSibling,
@@ -325,7 +349,7 @@ class ThumbnailLoader(
             null
         }
         return downloaded?.takeIf { it.isNotEmpty() }?.let { bytes ->
-            downsampleToJpeg(bytes, MAX_THUMB_DIMENSION, JPEG_QUALITY) ?: bytes
+            prepareThumbnailBytes(bytes, allowSmallPassthrough = false)
         }
     }
 
@@ -338,31 +362,31 @@ class ThumbnailLoader(
         val policy = guardrailMonitor.currentPolicy()
 
         if (item.isImage || item.isAudio) {
-            return cryptPeekSemaphore.withPermit {
+            return withGuardrailPeekPermit {
                 val session = proxyServer.createDirectSession(
                     context = cryptContext,
                     virtualOrRemotePath = normalizedPath,
                     fileName = item.name,
                     allowTailPrefetch = false,
-                ) ?: return@withPermit null
+                ) ?: return@withGuardrailPeekPermit null
 
                 try {
                     val headBytes = session.fetchDecryptedHeadBytes(CRYPT_HEAD_PEEK_BYTES)
-                    if (headBytes.isEmpty()) return@withPermit null
+                    if (headBytes.isEmpty()) return@withGuardrailPeekPermit null
 
                     if (item.isImage) {
                         HeaderFirstThumbnailPeeker.extractQuickImageThumbnailBytes(
                             headBytes = headBytes,
                             maxPixelSize = MAX_THUMB_DIMENSION,
                             quality = JPEG_QUALITY,
-                        )?.let { return@withPermit it }
+                        )?.let { return@withGuardrailPeekPermit it }
 
                         val canFetchFull = policy.allowAggressiveGalleryPeeking &&
                             (item.size <= 0L || item.size <= MAX_CRYPT_FULL_IMAGE_BYTES)
                         if (canFetchFull) {
                             val fullBytes = session.fetchDecryptedData(MAX_CRYPT_FULL_IMAGE_BYTES)
                             if (fullBytes.isNotEmpty()) {
-                                return@withPermit downsampleToJpeg(
+                                return@withGuardrailPeekPermit downsampleToJpeg(
                                     fullBytes,
                                     MAX_THUMB_DIMENSION,
                                     JPEG_QUALITY,
@@ -374,8 +398,8 @@ class ThumbnailLoader(
                         val cover = HeaderFirstThumbnailPeeker.extractAudioCoverArt(
                             headBytes = headBytes,
                             fileExtension = item.extension,
-                        ) ?: return@withPermit null
-                        downsampleToJpeg(cover, MAX_THUMB_DIMENSION, JPEG_QUALITY) ?: cover
+                        ) ?: return@withGuardrailPeekPermit null
+                        prepareThumbnailBytes(cover, allowSmallPassthrough = true)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -397,11 +421,15 @@ class ThumbnailLoader(
                     fileName = item.name,
                     allowTailPrefetch = true,
                 ) ?: return null
-                return extractVideoFrame(
-                    url = registered.proxyUrl,
-                    headers = emptyMap(),
-                    fraction = settings.videoThumbFraction,
-                )
+                return try {
+                    extractVideoFrame(
+                        url = registered.proxyUrl,
+                        headers = emptyMap(),
+                        fraction = settings.videoThumbFraction,
+                    )
+                } finally {
+                    proxyServer.unregisterSession(registered.sessionId)
+                }
             }
         }
 
@@ -409,13 +437,15 @@ class ThumbnailLoader(
     }
 
     private suspend fun resolvePlaintextMediaUrl(
+        serverId: String,
         serverBase: String,
         api: OpenListApi,
         normalizedPath: String,
         sign: String,
     ): String? {
+        val folderPassword = folderPasswordProvider?.invoke(serverId, normalizedPath).orEmpty()
         val rawUrl = try {
-            api.getFile(normalizedPath).rawUrl
+            api.getFile(normalizedPath, password = folderPassword).rawUrl
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -442,60 +472,110 @@ class ThumbnailLoader(
 
         return videoFrameSemaphore.withPermit {
             currentCoroutineContext().ensureActive()
-            withContext(Dispatchers.IO) {
-                val retriever = MediaMetadataRetriever()
-                var frame: Bitmap? = null
-                var scaled: Bitmap? = null
-                try {
-                    retriever.setDataSource(url, headers)
-                    val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                        ?.toLongOrNull()
-                        ?.coerceAtLeast(0L)
-                        ?: 0L
-                    val clampedFraction = fraction.coerceIn(0.0, 0.95)
-                    val targetUs = if (durationMs > 0L) {
-                        (durationMs * clampedFraction * 1_000.0).toLong().coerceAtLeast(0L)
-                    } else {
-                        DEFAULT_VIDEO_FRAME_US
-                    }
+            withTimeoutOrNull(VIDEO_FRAME_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    val retriever = MediaMetadataRetriever()
+                    var frame: Bitmap? = null
+                    var scaled: Bitmap? = null
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        retriever.setDataSource(url, headers)
+                        currentCoroutineContext().ensureActive()
+                        val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                            ?.toLongOrNull()
+                            ?.coerceAtLeast(0L)
+                            ?: 0L
+                        val clampedFraction = fraction.coerceIn(0.0, 0.95)
+                        val targetUs = if (durationMs > 0L) {
+                            (durationMs * clampedFraction * 1_000.0).toLong().coerceAtLeast(0L)
+                        } else {
+                            DEFAULT_VIDEO_FRAME_US
+                        }
 
-                    frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        retriever.getScaledFrameAtTime(
-                            targetUs,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                            MAX_THUMB_DIMENSION,
-                            MAX_THUMB_DIMENSION,
-                        ) ?: retriever.getFrameAtTime(
-                            targetUs,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        )
-                    } else {
-                        retriever.getFrameAtTime(
-                            targetUs,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                        )
-                    } ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                            retriever.getScaledFrameAtTime(
+                                targetUs,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                MAX_THUMB_DIMENSION,
+                                MAX_THUMB_DIMENSION,
+                            ) ?: run {
+                                currentCoroutineContext().ensureActive()
+                                retriever.getFrameAtTime(
+                                    targetUs,
+                                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                                )
+                            }
+                        } else {
+                            retriever.getFrameAtTime(
+                                targetUs,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            )
+                        } ?: run {
+                            currentCoroutineContext().ensureActive()
+                            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        }
 
-                    val decoded = frame ?: return@withContext null
-                    val targetBitmap = scaleBitmapIfNeeded(decoded, MAX_THUMB_DIMENSION).also {
-                        if (it !== decoded) scaled = it
+                        val decoded = frame ?: return@withContext null
+                        val targetBitmap = scaleBitmapIfNeeded(decoded, MAX_THUMB_DIMENSION).also {
+                            if (it !== decoded) scaled = it
+                        }
+                        compressBitmapToJpeg(targetBitmap, JPEG_QUALITY)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        AppLogger.d("Thumb", "Video frame extraction failed for ${AppLogger.safeUrlString(url)}: ${t.message}")
+                        null
+                    } finally {
+                        if (scaled != null && scaled !== frame) {
+                            runCatching { scaled?.recycle() }
+                        }
+                        if (frame != null) {
+                            runCatching { frame?.recycle() }
+                        }
+                        runCatching { retriever.release() }
                     }
-                    compressBitmapToJpeg(targetBitmap, JPEG_QUALITY)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    AppLogger.d("Thumb", "Video frame extraction failed for ${AppLogger.safeUrlString(url)}: ${t.message}")
-                    null
-                } finally {
-                    if (scaled != null && scaled !== frame) {
-                        runCatching { scaled?.recycle() }
-                    }
-                    if (frame != null) {
-                        runCatching { frame?.recycle() }
-                    }
-                    runCatching { retriever.release() }
                 }
             }
+        }
+    }
+
+    private fun prepareThumbnailBytes(
+        rawBytes: ByteArray,
+        allowSmallPassthrough: Boolean,
+    ): ByteArray? {
+        if (rawBytes.isEmpty()) return null
+        if (allowSmallPassthrough && rawBytes.size <= DIRECT_THUMB_PASSTHROUGH_BYTES) {
+            return if (isDecodableImage(rawBytes)) rawBytes else null
+        }
+        return downsampleToJpeg(rawBytes, MAX_THUMB_DIMENSION, JPEG_QUALITY)
+    }
+
+    private fun isDecodableImage(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        if (Build.FINGERPRINT == null) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            val b3 = bytes[3].toInt() and 0xFF
+            val isJpeg = b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF
+            val isPng = b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47
+            val isGif = b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38
+            val isWebp = bytes.size >= 12 &&
+                b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+                bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte() &&
+                bytes[10] == 0x42.toByte() && bytes[11] == 0x50.toByte()
+            val isBmp = b0 == 0x42 && b1 == 0x4D
+            val isIsoBmff = bytes.size >= 12 &&
+                bytes[4] == 0x66.toByte() && bytes[5] == 0x74.toByte() &&
+                bytes[6] == 0x79.toByte() && bytes[7] == 0x70.toByte()
+            return isJpeg || isPng || isGif || isWebp || isBmp || isIsoBmff
+        }
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            bounds.outWidth > 0 && bounds.outHeight > 0
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -505,7 +585,9 @@ class ThumbnailLoader(
         quality: Int,
     ): ByteArray? {
         if (imageBytes.isEmpty()) return null
-        if (Build.FINGERPRINT == null) return imageBytes
+        if (Build.FINGERPRINT == null) {
+            return if (isDecodableImage(imageBytes)) imageBytes else null
+        }
 
         var decoded: Bitmap? = null
         var transformed: Bitmap? = null
@@ -631,6 +713,7 @@ class ThumbnailLoader(
 
         private const val DIRECT_THUMB_PASSTHROUGH_BYTES: Int = 512 * 1024
         private const val DEFAULT_VIDEO_FRAME_US: Long = 1_000_000L
+        private const val VIDEO_FRAME_TIMEOUT_MS: Long = 25_000L
         private const val MAX_CONCURRENT_VIDEO_FRAMES: Int = 4
         private const val MAX_CONCURRENT_CRYPT_PEEKS: Int = 4
 

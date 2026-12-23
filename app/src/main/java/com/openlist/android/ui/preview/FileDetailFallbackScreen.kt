@@ -1,7 +1,7 @@
 package com.openlist.android.ui.preview
 
 import android.widget.Toast
-import androidx.compose.foundation.background
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,19 +26,20 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TextFields
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -66,7 +67,10 @@ import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.PathUtils
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.AmbientGlassBackground
+import com.openlist.android.ui.theme.GlassButton
 import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassPill
 import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSettingsRow
@@ -91,6 +95,8 @@ internal fun FileDetailFallbackScreen(
     directUrlOverride: String?,
     cryptContext: CryptDirectContext?,
     onOpenAsText: () -> Unit,
+    onOpenVideo: (() -> Unit)? = null,
+    onOpenImages: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
@@ -98,29 +104,81 @@ internal fun FileDetailFallbackScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val ext = remember(obj.name) { obj.extension.lowercase(Locale.ROOT) }
+    val normalizedPath = remember(path) { PathUtils.normalizePath(path) }
+    val ext = remember(obj.name) { PathUtils.fileExtension(obj.name).lowercase(Locale.ROOT) }
+    val category = remember(obj) { resolvePreviewCategory(obj) }
     val isEbook = remember(ext) { ext in setOf("epub", "mobi", "azw", "azw3", "fb2", "djvu") }
 
     val offlineRecords by container.offlineManager.records.collectAsState()
     val activeOfflineTasks by container.offlineManager.activeTasks.collectAsState()
-    val isOfflineDownloaded = remember(offlineRecords, server.id, path) {
-        directUrlOverride == null && container.offlineManager.isDownloaded(server.id, path)
+    val offlineLocalFile = remember(offlineRecords, server.id, normalizedPath, directUrlOverride) {
+        if (directUrlOverride == null) {
+            container.offlineManager.localFile(server.id, normalizedPath)?.takeIf { it.exists() && it.isFile }
+        } else {
+            null
+        }
     }
-    val isOfflineDownloading = remember(activeOfflineTasks, server.id, path) {
-        directUrlOverride == null && container.offlineManager.isDownloading(server.id, path)
+    val resolvedLocalFile = remember(localFile, offlineLocalFile) {
+        localFile?.takeIf { it.exists() && it.isFile } ?: offlineLocalFile
+    }
+    val isOfflineDownloaded = remember(offlineRecords, server.id, normalizedPath, directUrlOverride) {
+        directUrlOverride == null && container.offlineManager.isDownloaded(server.id, normalizedPath)
+    }
+    val isOfflineDownloading = remember(activeOfflineTasks, server.id, normalizedPath, directUrlOverride) {
+        directUrlOverride == null && container.offlineManager.isDownloading(server.id, normalizedPath)
+    }
+
+    // Hydrate accurate size and modified timestamp from local file or remote /api/fs/get if missing
+    var hydratedSize by remember(normalizedPath, obj.size, resolvedLocalFile) {
+        mutableLongStateOf(
+            resolvedLocalFile?.length()?.takeIf { it > 0L } ?: obj.size,
+        )
+    }
+    var hydratedModifiedMs by remember(normalizedPath, obj.modifiedEpochMs, resolvedLocalFile) {
+        mutableLongStateOf(
+            when {
+                obj.modifiedEpochMs > 0L -> obj.modifiedEpochMs
+                resolvedLocalFile != null && resolvedLocalFile.lastModified() > 0L -> resolvedLocalFile.lastModified()
+                else -> 0L
+            },
+        )
+    }
+
+    LaunchedEffect(normalizedPath, obj.size, obj.modifiedEpochMs, resolvedLocalFile, directUrlOverride) {
+        if (resolvedLocalFile != null || directUrlOverride != null) return@LaunchedEffect
+        if (hydratedSize > 0L && hydratedModifiedMs > 0L) return@LaunchedEffect
+        runCatching {
+            val api = container.appState.api(server)
+            val folderPwd = container.appState.folderPassword(server.id, normalizedPath)
+            api.getFile(normalizedPath, password = folderPwd)
+        }.onSuccess { meta ->
+            if (hydratedSize <= 0L && meta.size > 0L) hydratedSize = meta.size
+            val parsedMs = Formatters.parseOpenListDateMs(meta.modified)
+            if (hydratedModifiedMs <= 0L && parsedMs > 0L) hydratedModifiedMs = parsedMs
+        }
     }
 
     var isDownloadingForAction by remember { mutableStateOf(false) }
     var actionLabel by remember { mutableStateOf("") }
     var downloadedBytes by remember { mutableLongStateOf(0L) }
-    var totalBytes by remember { mutableLongStateOf(obj.size) }
+    var totalBytes by remember(hydratedSize) { mutableLongStateOf(hydratedSize) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
 
-    suspend fun ensureCachedLocalFile(): File {
-        if (localFile != null && localFile.exists() && localFile.isFile) {
-            return localFile
+    DisposableEffect(Unit) {
+        onDispose {
+            activeJob?.cancel()
+            activeJob = null
         }
-        val cacheKey = previewCacheKey(server, path, obj, directUrlOverride)
+    }
+
+    BackHandler(enabled = isDownloadingForAction) {
+        activeJob?.cancel()
+        isDownloadingForAction = false
+    }
+
+    suspend fun ensureCachedLocalFile(): File {
+        resolvedLocalFile?.let { return it }
+        val cacheKey = previewCacheKey(server, normalizedPath, obj, directUrlOverride)
         val cached = withContext(Dispatchers.IO) {
             container.previewFileCache.existingFile(cacheKey, ext)
         }
@@ -129,7 +187,7 @@ internal fun FileDetailFallbackScreen(
         return if (directUrlOverride == null && cryptContext != null) {
             val session = container.cryptProxyServer.createDirectSession(
                 context = cryptContext,
-                virtualOrRemotePath = path,
+                virtualOrRemotePath = normalizedPath,
                 fileName = obj.name,
                 allowTailPrefetch = false,
             ) ?: throw IllegalStateException("无法初始化加密直连会话")
@@ -144,7 +202,7 @@ internal fun FileDetailFallbackScreen(
                 session.invalidate()
             }
         } else {
-            val remote = resolveRemoteFileTarget(container, server, path, obj, directUrlOverride)
+            val remote = resolveRemoteFileTarget(container, server, normalizedPath, obj, directUrlOverride)
             if (remote.size > 0L) totalBytes = remote.size
             container.previewFileCache.downloadToCache(
                 key = cacheKey,
@@ -164,7 +222,7 @@ internal fun FileDetailFallbackScreen(
         isDownloadingForAction = true
         actionLabel = label
         downloadedBytes = 0L
-        totalBytes = obj.size
+        totalBytes = hydratedSize
         activeJob = scope.launch {
             try {
                 val file = ensureCachedLocalFile()
@@ -182,7 +240,9 @@ internal fun FileDetailFallbackScreen(
 
     val (iconVector, iconTint) = when {
         isEbook -> Icons.Rounded.MenuBook to colors.purple
-        obj.category == FilePreviewCategory.OFFICE -> Icons.Rounded.Description to colors.warning
+        category == FilePreviewCategory.OFFICE -> Icons.Rounded.Description to colors.warning
+        category == FilePreviewCategory.VIDEO -> Icons.Rounded.PlayArrow to colors.purple
+        category == FilePreviewCategory.IMAGE -> Icons.Rounded.Image to colors.success
         else -> Icons.Rounded.InsertDriveFile to colors.accent
     }
 
@@ -219,255 +279,303 @@ internal fun FileDetailFallbackScreen(
                             .padding(horizontal = horizontalPad, vertical = verticalPad),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
-                // Hero Glass Card
-                GlassCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    cornerRadius = 20.dp,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(76.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(iconTint.copy(alpha = 0.16f)),
-                            contentAlignment = Alignment.Center,
+                        // Hero Liquid Glass Card matching iOS FileDetailFallbackSheet
+                        GlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 24.dp,
                         ) {
-                            Icon(
-                                imageVector = iconVector,
-                                contentDescription = null,
-                                tint = iconTint,
-                                modifier = Modifier.size(42.dp),
-                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                GlassCircle(
+                                    size = 84.dp,
+                                    tint = iconTint,
+                                    clear = false,
+                                ) {
+                                    Icon(
+                                        imageVector = iconVector,
+                                        contentDescription = null,
+                                        tint = iconTint,
+                                        modifier = Modifier.size(40.dp),
+                                    )
+                                }
+
+                                SelectionContainer {
+                                    Text(
+                                        text = obj.name,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = colors.label,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (ext.isNotEmpty()) {
+                                        GlassPill(
+                                            tint = iconTint,
+                                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp),
+                                        ) {
+                                            Text(
+                                                text = ext.uppercase(Locale.ROOT),
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = FontFamily.Monospace,
+                                                ),
+                                                color = iconTint,
+                                            )
+                                        }
+                                    }
+                                    if (hydratedSize > 0L) {
+                                        Text(
+                                            text = Formatters.formatBytes(hydratedSize),
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                            ),
+                                            color = colors.secondaryLabel,
+                                        )
+                                    }
+                                    if (hydratedModifiedMs > 0L) {
+                                        Text(
+                                            text = "· ${Formatters.formatDate(hydratedModifiedMs)}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.secondaryLabel,
+                                        )
+                                    }
+                                }
+
+                                if (isDownloadingForAction) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    val progress = if (totalBytes > 0L) {
+                                        (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                    } else {
+                                        null
+                                    }
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        if (progress != null) {
+                                            LinearProgressIndicator(
+                                                progress = { progress },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(4.dp)),
+                                                color = colors.accent,
+                                                trackColor = colors.elevatedSurface,
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(4.dp)),
+                                                color = colors.accent,
+                                                trackColor = colors.elevatedSurface,
+                                            )
+                                        }
+                                        Text(
+                                            text = "$actionLabel · ${Formatters.formatBytes(downloadedBytes)}" +
+                                                if (totalBytes > 0L) " / ${Formatters.formatBytes(totalBytes)}" else "",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = colors.secondaryLabel,
+                                        )
+                                    }
+                                }
+
+                                // Optional built-in media action when a decrypted video/image lands here
+                                if (onOpenVideo != null) {
+                                    GlassButton(
+                                        onClick = onOpenVideo,
+                                        prominent = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = "使用内置播放器播放",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = Color.White,
+                                        )
+                                    }
+                                } else if (onOpenImages != null) {
+                                    GlassButton(
+                                        onClick = onOpenImages,
+                                        prominent = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Image,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = "使用内置画廊查看",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = Color.White,
+                                        )
+                                    }
+                                }
+
+                                // Primary CTA: Open externally via FileProvider
+                                GlassButton(
+                                    onClick = {
+                                        runFileAction("准备打开文件") { file ->
+                                            openLocalFileExternally(context, container, file, obj.name)
+                                        }
+                                    },
+                                    prominent = onOpenVideo == null && onOpenImages == null,
+                                    enabled = !isDownloadingForAction,
+                                    isLoading = isDownloadingForAction,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    val isProminent = onOpenVideo == null && onOpenImages == null
+                                    val contentTint = if (isProminent) Color.White else colors.accent
+                                    if (isDownloadingForAction) {
+                                        Text(
+                                            text = "正在准备文件…",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = contentTint,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.OpenInNew,
+                                            contentDescription = null,
+                                            tint = contentTint,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = if (resolvedLocalFile != null) "用系统应用打开" else "下载并用系统应用打开",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = contentTint,
+                                        )
+                                    }
+                                }
+                            }
                         }
 
-                        SelectionContainer {
-                            Text(
-                                text = obj.name,
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                ),
-                                color = colors.label,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (ext.isNotEmpty()) {
-                                Text(
-                                    text = ext.uppercase(Locale.ROOT),
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = FontFamily.Monospace,
-                                    ),
-                                    color = iconTint,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(iconTint.copy(alpha = 0.14f))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                                )
-                            }
-                            if (obj.size > 0L) {
-                                Text(
-                                    text = Formatters.formatBytes(obj.size),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.secondaryLabel,
-                                )
-                            }
-                            if (obj.modifiedEpochMs > 0L) {
-                                Text(
-                                    text = "· ${Formatters.formatDate(obj.modifiedEpochMs)}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.secondaryLabel,
-                                )
-                            }
-                        }
-
-                        if (isDownloadingForAction) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            val progress = if (totalBytes > 0L) {
-                                (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                        // Secondary actions in Translucent Liquid Glass Grouped Section
+                        IosGroupedSection(
+                            title = "更多操作",
+                            footer = if (isEbook) {
+                                "提示：电子书可点击「分享文件」导入外部阅读器应用。"
                             } else {
                                 null
-                            }
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                if (progress != null) {
-                                    LinearProgressIndicator(
-                                        progress = { progress },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(4.dp)),
-                                        color = colors.accent,
-                                        trackColor = colors.elevatedSurface,
-                                    )
-                                } else {
-                                    LinearProgressIndicator(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(4.dp)),
-                                        color = colors.accent,
-                                        trackColor = colors.elevatedSurface,
-                                    )
-                                }
-                                Text(
-                                    text = "$actionLabel · ${Formatters.formatBytes(downloadedBytes)}" +
-                                        if (totalBytes > 0L) " / ${Formatters.formatBytes(totalBytes)}" else "",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.secondaryLabel,
-                                )
-                            }
-                        }
-
-                        // Primary CTA button
-                        Button(
-                            onClick = {
-                                runFileAction("准备打开文件") { file ->
-                                    openLocalFileExternally(context, container, file, obj.name)
-                                }
                             },
-                            enabled = !isDownloadingForAction,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = Color.White,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 16.dp),
                         ) {
-                            if (isDownloadingForAction) {
-                                CircularProgressIndicator(
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(18.dp),
+                            IosSettingsRow(
+                                icon = Icons.Rounded.TextFields,
+                                iconTint = colors.teal,
+                                title = "尝试以纯文本打开",
+                                subtitle = "适用于日志、配置、脚本或无后缀文本文件",
+                                onClick = onOpenAsText,
+                            )
+
+                            if (directUrlOverride == null && localFile == null) {
+                                IosHairlineDivider()
+                                IosSettingsRow(
+                                    icon = if (isOfflineDownloaded) Icons.Rounded.CloudDone else Icons.Rounded.CloudDownload,
+                                    iconTint = if (isOfflineDownloaded) colors.success else colors.accent,
+                                    title = when {
+                                        isOfflineDownloaded -> "已离线保存"
+                                        isOfflineDownloading -> "正在离线下载…"
+                                        else -> "离线下载"
+                                    },
+                                    subtitle = if (cryptContext != null) "复用 UCDP 本地解密并落盘" else null,
+                                    showChevron = !isOfflineDownloaded && !isOfflineDownloading,
+                                    onClick = {
+                                        if (!isOfflineDownloaded && !isOfflineDownloading) {
+                                            container.offlineManager.enqueue(server, normalizedPath, obj)
+                                            Toast.makeText(context, "已加入离线下载队列", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("正在准备文件…", fontWeight = FontWeight.SemiBold)
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.OpenInNew,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("下载并用系统应用打开", fontWeight = FontWeight.SemiBold)
                             }
+
+                            IosHairlineDivider()
+                            IosSettingsRow(
+                                icon = Icons.Rounded.ContentCopy,
+                                iconTint = colors.purple,
+                                title = "复制直链",
+                                subtitle = if (cryptContext != null) "加密盘文件将复制服务端访问链接" else null,
+                                onClick = {
+                                    scope.launch {
+                                        try {
+                                            val target = resolveRemoteFileTarget(
+                                                container = container,
+                                                server = server,
+                                                path = normalizedPath,
+                                                obj = obj,
+                                                directUrlOverride = directUrlOverride,
+                                            )
+                                            copyTextToClipboard(context, "直链", target.url, "已复制文件直链")
+                                        } catch (ex: Exception) {
+                                            Toast.makeText(
+                                                context,
+                                                "获取直链失败：${ex.message ?: "未知错误"}",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                    }
+                                },
+                            )
+
+                            IosHairlineDivider()
+                            IosSettingsRow(
+                                icon = Icons.Rounded.Share,
+                                iconTint = colors.success,
+                                title = "分享文件",
+                                onClick = {
+                                    runFileAction("准备分享文件") { file ->
+                                        shareLocalFile(context, container, file, obj.name)
+                                    }
+                                },
+                            )
                         }
-                    }
-                }
 
-                // Secondary actions in iOS Grouped Section
-                IosGroupedSection(title = "更多操作") {
-                    IosSettingsRow(
-                        icon = Icons.Rounded.TextFields,
-                        iconTint = colors.teal,
-                        title = "尝试以纯文本打开",
-                        subtitle = "适用于日志、配置、脚本或无后缀文本文件",
-                        onClick = onOpenAsText,
-                    )
-
-                    if (directUrlOverride == null) {
-                        IosHairlineDivider()
-                        IosSettingsRow(
-                            icon = if (isOfflineDownloaded) Icons.Rounded.CloudDone else Icons.Rounded.CloudDownload,
-                            iconTint = if (isOfflineDownloaded) colors.success else colors.accent,
-                            title = when {
-                                isOfflineDownloaded -> "已离线保存"
-                                isOfflineDownloading -> "正在离线下载…"
-                                else -> "离线下载"
-                            },
-                            subtitle = if (cryptContext != null) "复用 UCDP 本地解密并落盘" else null,
-                            showChevron = !isOfflineDownloaded && !isOfflineDownloading,
-                            onClick = {
-                                if (!isOfflineDownloaded && !isOfflineDownloading) {
-                                    container.offlineManager.enqueue(server, path, obj)
-                                    Toast.makeText(context, "已加入离线下载队列", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                        )
-                    }
-
-                    IosHairlineDivider()
-                    IosSettingsRow(
-                        icon = Icons.Rounded.ContentCopy,
-                        iconTint = colors.purple,
-                        title = "复制直链",
-                        subtitle = if (cryptContext != null) "加密盘文件将复制服务端访问链接" else null,
-                        onClick = {
-                            scope.launch {
-                                try {
-                                    val target = resolveRemoteFileTarget(
-                                        container = container,
-                                        server = server,
-                                        path = path,
-                                        obj = obj,
-                                        directUrlOverride = directUrlOverride,
-                                    )
-                                    copyTextToClipboard(context, "直链", target.url, "已复制文件直链")
-                                } catch (ex: Exception) {
-                                    Toast.makeText(
-                                        context,
-                                        "获取直链失败：${ex.message ?: "未知错误"}",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            }
-                        },
-                    )
-
-                    IosHairlineDivider()
-                    IosSettingsRow(
-                        icon = Icons.Rounded.Share,
-                        iconTint = colors.success,
-                        title = "分享文件",
-                        onClick = {
-                            runFileAction("准备分享文件") { file ->
-                                shareLocalFile(context, container, file, obj.name)
-                            }
-                        },
-                    )
-                }
-
-                // File metadata section
-                IosGroupedSection(title = "文件属性") {
-                    IosSettingsRow(
-                        title = "路径",
-                        value = PathUtils.normalizePath(path),
-                        showChevron = false,
-                    )
-                    IosHairlineDivider(startIndent = 16.dp)
-                    IosSettingsRow(
-                        title = "MIME 类型",
-                        value = PathUtils.mimeTypeForName(obj.name),
-                        showChevron = false,
-                    )
-                    IosHairlineDivider(startIndent = 16.dp)
-                    IosSettingsRow(
-                        title = "大小",
-                        value = if (obj.size > 0L) Formatters.formatBytes(obj.size) else "未知",
-                        showChevron = false,
-                    )
-                    IosHairlineDivider(startIndent = 16.dp)
-                    IosSettingsRow(
-                        title = "修改时间",
-                        value = Formatters.formatDate(obj.modifiedEpochMs),
-                        showChevron = false,
-                    )
-                }
+                        // File metadata section (tap path to copy)
+                        IosGroupedSection(title = "文件属性") {
+                            IosSettingsRow(
+                                title = "路径",
+                                value = normalizedPath,
+                                showChevron = false,
+                                onClick = {
+                                    copyTextToClipboard(context, "文件路径", normalizedPath, "已复制文件路径")
+                                },
+                            )
+                            IosHairlineDivider(startIndent = 16.dp)
+                            IosSettingsRow(
+                                title = "MIME 类型",
+                                value = PathUtils.mimeTypeForName(obj.name),
+                                showChevron = false,
+                            )
+                            IosHairlineDivider(startIndent = 16.dp)
+                            IosSettingsRow(
+                                title = "大小",
+                                value = if (hydratedSize > 0L) Formatters.formatBytes(hydratedSize) else "未知",
+                                showChevron = false,
+                            )
+                            IosHairlineDivider(startIndent = 16.dp)
+                            IosSettingsRow(
+                                title = "修改时间",
+                                value = if (hydratedModifiedMs > 0L) Formatters.formatDate(hydratedModifiedMs) else "未知",
+                                showChevron = false,
+                            )
+                        }
                     }
                 }
             }

@@ -52,6 +52,7 @@ import okio.BufferedSink
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -135,6 +136,7 @@ class OpenListApi(
         val json: Json = Json {
             ignoreUnknownKeys = true
             coerceInputValues = true
+            encodeDefaults = true
             isLenient = true
             explicitNulls = false
         }
@@ -217,7 +219,7 @@ class OpenListApi(
     private data class MediaFavoriteRequest(
         @SerialName("item_id") val itemId: Long,
         @SerialName("episode_index") val episodeIndex: Int = 0,
-        @SerialName("is_favorite") val isFavorite: Boolean,
+        @SerialName("favorite") val favorite: Boolean,
     )
 
     @Serializable
@@ -233,6 +235,8 @@ class OpenListApi(
         val path: String,
         @SerialName("inner_path") val innerPath: String = "/",
         val password: String = "",
+        val page: Int = 1,
+        @SerialName("per_page") val perPage: Int = 0,
         val refresh: Boolean = false,
         @SerialName("archive_pass") val archivePass: String = "",
     )
@@ -263,6 +267,7 @@ class OpenListApi(
             endpoint = "/api/public/settings",
             dataSerializer = JsonObject.serializer(),
             allowNullData = true,
+            includeAuth = false,
         ) ?: return emptyMap()
 
         return buildMap(obj.size) {
@@ -281,7 +286,7 @@ class OpenListApi(
         password: String,
         otpCode: String = "",
     ): String {
-        val body = json.encodeToString(
+        val hashedBody = json.encodeToString(
             LoginHashRequest.serializer(),
             LoginHashRequest(
                 username = username,
@@ -289,13 +294,26 @@ class OpenListApi(
                 otpCode = otpCode,
             ),
         )
-        val envelope = requestEnvelope(
-            method = "POST",
-            endpoint = "/api/auth/login/hash",
-            jsonBody = body,
-            dataSerializer = LoginTokenData.serializer(),
-            includeAuth = false,
-        )
+        val envelope = try {
+            val hashedEnvelope = requestEnvelope(
+                method = "POST",
+                endpoint = "/api/auth/login/hash",
+                jsonBody = hashedBody,
+                dataSerializer = LoginTokenData.serializer(),
+                includeAuth = false,
+            )
+            if (hashedEnvelope.code == 404 || hashedEnvelope.code == 405) {
+                requestPlainLoginEnvelope(username = username, password = password, otpCode = otpCode)
+            } else {
+                hashedEnvelope
+            }
+        } catch (e: OpenListApiError.HttpStatus) {
+            if (e.statusCode == 404 || e.statusCode == 405) {
+                requestPlainLoginEnvelope(username = username, password = password, otpCode = otpCode)
+            } else {
+                throw e
+            }
+        }
 
         if (envelope.code == 402 || isTwoFactorMessage(envelope.message)) {
             throw OpenListApiError.TwoFactorRequired(
@@ -308,6 +326,28 @@ class OpenListApi(
             throw OpenListApiError.ServerError(envelope.code, "登录响应缺少 token")
         }
         return tokenValue
+    }
+
+    private suspend fun requestPlainLoginEnvelope(
+        username: String,
+        password: String,
+        otpCode: String,
+    ): ApiEnvelope<LoginTokenData> {
+        val plainBody = json.encodeToString(
+            LoginHashRequest.serializer(),
+            LoginHashRequest(
+                username = username,
+                password = password,
+                otpCode = otpCode,
+            ),
+        )
+        return requestEnvelope(
+            method = "POST",
+            endpoint = "/api/auth/login",
+            jsonBody = plainBody,
+            dataSerializer = LoginTokenData.serializer(),
+            includeAuth = false,
+        )
     }
 
     suspend fun getMe(): CurrentUserData {
@@ -402,8 +442,8 @@ class OpenListApi(
                     parent = normalized,
                     keywords = keywords,
                     scope = scope,
-                    page = page,
-                    perPage = perPage,
+                    page = page.coerceAtLeast(1),
+                    perPage = perPage.coerceAtLeast(1),
                     password = password,
                 ),
             ),
@@ -510,6 +550,7 @@ class OpenListApi(
         remotePath: String,
         bytes: ByteArray,
         overwrite: Boolean = true,
+        asTask: Boolean = false,
     ) {
         val url = buildEndpointUrl("/api/fs/put")
         val httpUrl = url.toHttpUrlOrNull() ?: throw OpenListApiError.InvalidUrl("无效上传地址: $url")
@@ -517,8 +558,10 @@ class OpenListApi(
 
         val requestBuilder = Request.Builder()
             .url(httpUrl)
+            .header("Accept", "application/json")
             .header("File-Path", encodedFilePath)
             .header("Overwrite", if (overwrite) "true" else "false")
+            .header("As-Task", if (asTask) "true" else "false")
             .header("Content-Length", bytes.size.toString())
             .put(bytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
 
@@ -534,6 +577,7 @@ class OpenListApi(
         file: File,
         overwrite: Boolean = true,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
+        asTask: Boolean = false,
     ) {
         val url = buildEndpointUrl("/api/fs/put")
         val httpUrl = url.toHttpUrlOrNull() ?: throw OpenListApiError.InvalidUrl("无效上传地址: $url")
@@ -565,8 +609,10 @@ class OpenListApi(
 
         val requestBuilder = Request.Builder()
             .url(httpUrl)
+            .header("Accept", "application/json")
             .header("File-Path", encodedFilePath)
             .header("Overwrite", if (overwrite) "true" else "false")
+            .header("As-Task", if (asTask) "true" else "false")
             .put(streamingBody)
 
         if (token.isNotEmpty()) {
@@ -582,6 +628,7 @@ class OpenListApi(
             endpoint = "/api/public/media_status",
             dataSerializer = MediaLibraryStatus.serializer(),
             allowNullData = true,
+            includeAuth = false,
         ) ?: MediaLibraryStatus()
     }
 
@@ -593,8 +640,8 @@ class OpenListApi(
     ): MediaListPageResponse {
         val query = buildMap {
             put("media_type", mediaType)
-            put("page", page.toString())
-            put("page_size", pageSize.toString())
+            put("page", page.coerceAtLeast(1).toString())
+            put("page_size", pageSize.coerceAtLeast(1).toString())
             if (keyword.isNotBlank()) {
                 put("keyword", keyword)
             }
@@ -637,7 +684,7 @@ class OpenListApi(
                 MediaFavoriteRequest(
                     itemId = itemId,
                     episodeIndex = episodeIndex,
-                    isFavorite = favorite,
+                    favorite = favorite,
                 ),
             ),
             dataSerializer = JsonElement.serializer(),
@@ -669,18 +716,20 @@ class OpenListApi(
         val cover = item.cover.trim()
         if (cover.isEmpty()) return null
 
-        val isAbsoluteHttp = cover.startsWith("http://", ignoreCase = true) ||
-            cover.startsWith("https://", ignoreCase = true)
-        if (isAbsoluteHttp) {
+        val isAbsoluteOrProtocolRelative = cover.startsWith("http://", ignoreCase = true) ||
+            cover.startsWith("https://", ignoreCase = true) ||
+            cover.startsWith("//")
+        if (isAbsoluteOrProtocolRelative) {
+            val resolvedAbsolute = PathUtils.resolveMediaUrl(cover, normalizedBaseUrl) ?: cover
             return if (status?.proxyCover == true) {
                 val base = buildEndpointUrl("/api/public/media/proxy").toHttpUrlOrNull()
-                    ?: return cover
+                    ?: return resolvedAbsolute
                 base.newBuilder()
-                    .addQueryParameter("url", cover)
+                    .addQueryParameter("url", resolvedAbsolute)
                     .build()
                     .toString()
             } else {
-                PathUtils.resolveMediaUrl(cover, normalizedBaseUrl) ?: cover
+                resolvedAbsolute
             }
         }
 
@@ -688,15 +737,11 @@ class OpenListApi(
             return PathUtils.resolveMediaUrl(cover, normalizedBaseUrl)
         }
 
-        val thumbRoot = status?.thumbPath?.trim()?.takeIf { it.isNotEmpty() } ?: "/imgs"
-        val thumbPath = if (cover.startsWith("/")) {
-            PathUtils.normalizePath(cover)
-        } else {
-            PathUtils.join(thumbRoot, cover)
-        }
+        // OpenList `/api/public/media/thumb` joins `thumb_path` server-side; pass `item.cover` directly
+        // to avoid double-prefixing (matching iOS MediaLibraryView.resolvedCoverURL).
         val base = buildEndpointUrl("/api/public/media/thumb").toHttpUrlOrNull() ?: return null
         return base.newBuilder()
-            .addQueryParameter("path", thumbPath)
+            .addQueryParameter("path", cover)
             .build()
             .toString()
     }
@@ -731,6 +776,7 @@ class OpenListApi(
             endpoint = "/api/public/archive_extensions",
             dataSerializer = ListSerializer(String.serializer()),
             allowNullData = true,
+            includeAuth = false,
         ).orEmpty()
     }
 
@@ -847,11 +893,12 @@ class OpenListApi(
         url: String,
         maxBytes: Long = 50L * 1024L * 1024L,
     ): ByteArray {
-        val headers = authHeadersForUrl(url)
+        val resolvedUrl = resolveTransferUrl(url)
+        val headers = authHeadersForUrl(resolvedUrl)
         val result = try {
             BoundedRangeFetcher.fetchBounded(
                 client = transferClient,
-                url = url,
+                url = resolvedUrl,
                 headers = headers,
                 maxBytes = maxBytes,
             )
@@ -875,17 +922,17 @@ class OpenListApi(
         maxBytes: Long,
     ): Pair<ByteArray, Boolean> {
         if (maxBytes <= 0L) return ByteArray(0) to false
+        val resolvedUrl = resolveTransferUrl(url)
         val headers = buildMap {
-            putAll(authHeadersForUrl(url))
+            putAll(authHeadersForUrl(resolvedUrl))
             put("Range", "bytes=0-${maxBytes - 1}")
         }
         val result = try {
-            BoundedRangeFetcher.fetchRange(
+            BoundedRangeFetcher.fetchBounded(
                 client = transferClient,
-                url = url,
+                url = resolvedUrl,
                 headers = headers,
-                expectedMaxBytes = maxBytes,
-                rejectFull200 = false,
+                maxBytes = maxBytes,
             )
         } catch (e: CancellationException) {
             throw e
@@ -913,8 +960,12 @@ class OpenListApi(
         val totalFromContentRange = parseContentRangeTotal(result.contentRange)
         val exceededRequested = result.data.size.toLong() > maxBytes
         val data = if (exceededRequested) result.data.copyOf(maxBytes.toInt()) else result.data
+        val unknownTotalPartial = result.statusCode == 206 &&
+            totalFromContentRange == null &&
+            data.size.toLong() >= maxBytes
         val truncated = result.hitLimit ||
             exceededRequested ||
+            unknownTotalPartial ||
             (totalFromContentRange != null && totalFromContentRange > data.size.toLong()) ||
             (result.contentLength != null && result.contentLength > data.size.toLong())
 
@@ -931,9 +982,10 @@ class OpenListApi(
         if (lowered.startsWith("file://")) return
         val pathWithoutQuery = lowered.substringBefore('?').substringBefore('#')
         if (pathWithoutQuery.endsWith(".m3u8")) return
-        val httpUrl = trimmed.toHttpUrlOrNull() ?: return
+        val resolvedUrl = resolveTransferUrl(trimmed)
+        val httpUrl = resolvedUrl.toHttpUrlOrNull() ?: return
 
-        val headers = authHeadersForUrl(trimmed)
+        val headers = authHeadersForUrl(resolvedUrl)
         val attempts = maxAttempts.coerceAtLeast(1)
         for (attempt in 1..attempts) {
             currentCoroutineContext().ensureActive()
@@ -944,17 +996,36 @@ class OpenListApi(
             for ((k, v) in headers) {
                 reqBuilder.header(k, v)
             }
-            val succeeded = try {
-                executeCancellable(client, reqBuilder.build()) { response ->
-                    response.code == 200 || response.code == 206
+            val statusCode = try {
+                executeCancellableWithCall(client, reqBuilder.build()) { response, call ->
+                    val code = response.code
+                    if (code != 206) {
+                        // Cancel immediately so a 200-OK full-file response is not drained.
+                        call.cancel()
+                    }
+                    code
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                AppLogger.d("Network", "Warmup attempt $attempt failed for ${AppLogger.safeUrlString(trimmed)}: ${e.message}")
-                false
+                AppLogger.d(
+                    "Network",
+                    "Warmup attempt $attempt failed for ${AppLogger.safeUrlString(resolvedUrl)}: ${e.message}",
+                )
+                return
             }
-            if (succeeded) return
+            if (statusCode == 206) return
+            if (statusCode != 200) {
+                AppLogger.d(
+                    "Network",
+                    "Warmup attempt $attempt got HTTP $statusCode for ${AppLogger.safeUrlString(resolvedUrl)}; stopping",
+                )
+                return
+            }
+            AppLogger.d(
+                "Network",
+                "Warmup attempt $attempt got HTTP 200 for Range:0-1 on ${AppLogger.safeUrlString(resolvedUrl)}; retrying",
+            )
             if (attempt < attempts) {
                 delay(200L * attempt)
             }
@@ -970,6 +1041,16 @@ class OpenListApi(
         }
     }
 
+    private fun resolveTransferUrl(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return trimmed
+        return if (trimmed.startsWith("/") || trimmed.startsWith("//") || !trimmed.contains("://")) {
+            PathUtils.resolveMediaUrl(trimmed, normalizedBaseUrl) ?: trimmed
+        } else {
+            trimmed
+        }
+    }
+
     private suspend fun executeUploadRequest(request: Request) {
         val (statusCode, bodyText) = try {
             executeCancellable(transferClient, request) { response ->
@@ -982,10 +1063,29 @@ class OpenListApi(
         }
 
         if (statusCode == 401) {
-            throw OpenListApiError.Unauthorized("登录已过期，请重新登录")
+            val parsedMsg = extractEnvelopeMessage(bodyText)
+            throw OpenListApiError.Unauthorized(parsedMsg.ifBlank { "登录已过期，请重新登录" })
+        }
+        if (statusCode == 402) {
+            val parsedMsg = extractEnvelopeMessage(bodyText)
+            throw OpenListApiError.TwoFactorRequired(parsedMsg.ifBlank { "需要两步验证" })
         }
         if (statusCode !in 200..299) {
-            throw OpenListApiError.HttpStatus(statusCode, "上传失败 (HTTP $statusCode)")
+            val envelope = if (bodyText.isNotBlank()) {
+                runCatching {
+                    json.decodeFromString(ApiEnvelope.serializer(JsonElement.serializer()), bodyText)
+                }.getOrNull()
+            } else {
+                null
+            }
+            if (envelope != null && envelope.code != 0) {
+                checkEnvelopeCode(envelope)
+            }
+            val parsedMsg = extractEnvelopeMessage(bodyText)
+            throw OpenListApiError.HttpStatus(
+                statusCode,
+                parsedMsg.ifBlank { "上传失败 (HTTP $statusCode)" },
+            )
         }
         if (bodyText.isNotBlank()) {
             val envelope = runCatching {
@@ -1097,12 +1197,27 @@ class OpenListApi(
                 throw OpenListApiError.Unauthorized(parsedMsg.ifBlank { "登录已过期，请重新登录" })
             }
 
+            if (statusCode == 402) {
+                val parsedMsg = extractEnvelopeMessage(bodyText)
+                throw OpenListApiError.TwoFactorRequired(parsedMsg.ifBlank { "需要两步验证" })
+            }
+
             if (statusCode !in 200..299) {
                 val parsedEnvelope = runCatching {
                     json.decodeFromString(ApiEnvelope.serializer(dataSerializer), bodyText)
                 }.getOrNull()
                 if (parsedEnvelope != null && parsedEnvelope.code != 0) {
                     return parsedEnvelope
+                }
+                val fallbackEnvelope = runCatching {
+                    json.decodeFromString(ApiEnvelope.serializer(JsonElement.serializer()), bodyText)
+                }.getOrNull()
+                if (fallbackEnvelope != null && fallbackEnvelope.code != 0) {
+                    return ApiEnvelope(
+                        code = fallbackEnvelope.code,
+                        message = fallbackEnvelope.message,
+                        data = null,
+                    )
                 }
                 val message = extractEnvelopeMessage(bodyText).ifBlank { "HTTP $statusCode" }
                 throw OpenListApiError.HttpStatus(statusCode, message)
@@ -1136,6 +1251,9 @@ class OpenListApi(
             200 -> return
             401 -> throw OpenListApiError.Unauthorized(
                 envelope.message.ifBlank { "登录已过期，请重新登录" },
+            )
+            402 -> throw OpenListApiError.TwoFactorRequired(
+                envelope.message.ifBlank { "需要两步验证" },
             )
             else -> throw OpenListApiError.ServerError(
                 envelope.code,
@@ -1194,9 +1312,16 @@ class OpenListApi(
         archivePass: String,
         sign: String,
     ): String {
-        val params = mutableListOf("inner=${PathUtils.encodePathSegments(innerPath)}")
-        if (archivePass.isNotEmpty()) params.add("pass=$archivePass")
-        if (sign.isNotEmpty()) params.add("sign=$sign")
+        val utf8 = Charsets.UTF_8.name()
+        val params = mutableListOf(
+            "inner=${URLEncoder.encode(innerPath, utf8).replace("+", "%20")}",
+        )
+        if (archivePass.isNotEmpty()) {
+            params.add("pass=${URLEncoder.encode(archivePass, utf8).replace("+", "%20")}")
+        }
+        if (sign.isNotEmpty()) {
+            params.add("sign=${URLEncoder.encode(sign, utf8).replace("+", "%20")}")
+        }
         return "$base?${params.joinToString("&")}"
     }
 
@@ -1204,6 +1329,14 @@ class OpenListApi(
         httpClient: OkHttpClient,
         request: Request,
         block: (okhttp3.Response) -> T,
+    ): T = executeCancellableWithCall(httpClient, request) { response, _ ->
+        block(response)
+    }
+
+    private suspend fun <T> executeCancellableWithCall(
+        httpClient: OkHttpClient,
+        request: Request,
+        block: (okhttp3.Response, okhttp3.Call) -> T,
     ): T = withContext(Dispatchers.IO) {
         coroutineScope {
             val call = httpClient.newCall(request)
@@ -1224,7 +1357,7 @@ class OpenListApi(
             try {
                 currentCoroutineContext().ensureActive()
                 call.execute().use { response ->
-                    val result = block(response)
+                    val result = block(response, call)
                     completedNormally.set(true)
                     result
                 }

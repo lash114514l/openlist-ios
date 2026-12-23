@@ -1,6 +1,15 @@
 package com.openlist.android.ui.settings
 
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -17,37 +26,54 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import com.openlist.android.core.util.AppLogger
 import com.openlist.android.service.AppLockManager
+import com.openlist.android.ui.theme.AmbientCyan
 import com.openlist.android.ui.theme.AmbientGlassBackground
+import com.openlist.android.ui.theme.GlassButton
 import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
 import com.openlist.android.ui.theme.LocalOpenListColors
+
+/**
+ * Safely unwraps any [ContextWrapper] chain (Compose, theming, locale wrappers) to obtain the
+ * hosting [FragmentActivity] required by [BiometricPrompt] without ever throwing [ClassCastException].
+ */
+private tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
+    is FragmentActivity -> this
+    is ContextWrapper -> baseContext?.findFragmentActivity()
+    else -> null
+}
 
 @Composable
 fun AppLockOverlay(
@@ -61,6 +87,126 @@ fun AppLockOverlay(
 
     val visible = isLocked || isPrivacyShieldActive
     val colors = LocalOpenListColors.current
+    val context = LocalContext.current
+    val fragmentActivity = remember(context) { context.findFragmentActivity() }
+
+    var fallbackError by remember(isLocked) { mutableStateOf<String?>(null) }
+
+    val hasBiometricEnrolled = remember(context) {
+        val bm = BiometricManager.from(context)
+        val strongOrWeak = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.BIOMETRIC_WEAK
+        } else {
+            BiometricManager.Authenticators.BIOMETRIC_WEAK
+        }
+        bm.canAuthenticate(strongOrWeak) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    val isDeviceSecure = remember(context) {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        km?.isDeviceSecure == true
+    }
+
+    val confirmCredentialLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            fallbackError = null
+            appLockManager.markUnlockedFromDeviceCredential()
+        } else {
+            fallbackError = "已取消设备密码验证，请重试。"
+        }
+    }
+
+    fun launchPrimaryAuth() {
+        fallbackError = null
+        appLockManager.clearError()
+        val activity = fragmentActivity
+        if (activity != null) {
+            onRequestBiometric()
+        } else {
+            fallbackError = "当前窗口上下文不支持生物识别弹窗，请使用设备密码解锁。"
+        }
+    }
+
+    fun launchDeviceCredentialFallback() {
+        fallbackError = null
+        appLockManager.clearError()
+        val activity = fragmentActivity
+        if (activity == null) {
+            fallbackError = "无法获取活动窗口，请重启应用后重试。"
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bm = BiometricManager.from(activity)
+            val credOnly = BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            val strongOrCred = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            val allowed = when {
+                bm.canAuthenticate(credOnly) == BiometricManager.BIOMETRIC_SUCCESS -> credOnly
+                bm.canAuthenticate(strongOrCred) == BiometricManager.BIOMETRIC_SUCCESS -> strongOrCred
+                else -> {
+                    fallbackError = "此设备未设置锁屏 PIN 或密码。"
+                    return
+                }
+            }
+            try {
+                val prompt = BiometricPrompt(
+                    activity,
+                    ContextCompat.getMainExecutor(activity),
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            fallbackError = null
+                            appLockManager.markUnlockedFromDeviceCredential()
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            fallbackError = when (errorCode) {
+                                BiometricPrompt.ERROR_USER_CANCELED,
+                                BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                                BiometricPrompt.ERROR_CANCELED,
+                                -> "已取消设备密码验证，请重试。"
+                                else -> errString.toString().ifBlank { "设备密码验证失败，请重试。" }
+                            }
+                        }
+
+                        override fun onAuthenticationFailed() {
+                            fallbackError = "验证未通过，请重试。"
+                        }
+                    },
+                )
+                val info = BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("使用设备密码解锁 OpenList")
+                    .setSubtitle("输入设备 PIN、图案或锁屏密码")
+                    .setAllowedAuthenticators(allowed)
+                    .build()
+                prompt.authenticate(info)
+            } catch (ex: Exception) {
+                AppLogger.w("AppLockOverlay", "Device credential fallback failed: ${ex.message}")
+                fallbackError = ex.message?.takeIf { it.isNotBlank() } ?: "无法拉起设备密码验证，请重试。"
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            @Suppress("DEPRECATION")
+            val intent = km?.createConfirmDeviceCredentialIntent(
+                "解锁 OpenList",
+                "验证设备密码以访问您的云盘与加密内容",
+            )
+            if (intent != null) {
+                runCatching {
+                    confirmCredentialLauncher.launch(intent)
+                }.onFailure { ex ->
+                    AppLogger.w("AppLockOverlay", "Keyguard confirm intent failed: ${ex.message}")
+                    fallbackError = "无法拉起设备锁屏验证，请重试。"
+                }
+            } else {
+                fallbackError = "此设备未设置锁屏密码。"
+            }
+        }
+    }
 
     // Prevent system back button from dismissing the lock or privacy shield overlay.
     BackHandler(enabled = visible) {
@@ -82,49 +228,45 @@ fun AppLockOverlay(
                 ),
             contentAlignment = Alignment.Center,
         ) {
+            // Fully opaque ambient Liquid Glass backdrop matching iOS AppLockOverlayView:
+            // completely shields underlying screens/encrypted thumbnails while preserving luminous refraction.
             AmbientGlassBackground()
 
-            // Frosted opaque veil ensuring underlying sheets/players/encrypted thumbnails cannot bleed through
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        colors.groupedBackground.copy(alpha = if (colors.isDark) 0.90f else 0.88f),
-                    ),
-            )
-
             if (isLocked) {
+                val displayedError = fallbackError ?: authError
                 GlassCard(
                     modifier = Modifier
                         .padding(horizontal = 28.dp)
                         .widthIn(max = 380.dp)
                         .fillMaxWidth(),
-                    cornerRadius = 24.dp,
+                    cornerRadius = 28.dp,
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 24.dp, vertical = 30.dp),
+                            .padding(horizontal = 26.dp, vertical = 32.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(76.dp)
-                                .clip(RoundedCornerShape(22.dp))
-                                .background(
-                                    Brush.linearGradient(
-                                        colors = listOf(colors.brandAccent, colors.accent),
+                        GlassCircle(size = 94.dp) {
+                            Box(
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(colors.accent, AmbientCyan),
+                                        ),
                                     ),
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = "OpenList 已锁定",
-                                tint = Color.White,
-                                modifier = Modifier.size(38.dp),
-                            )
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = "OpenList 已锁定",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(34.dp),
+                                )
+                            }
                         }
 
                         Text(
@@ -139,16 +281,19 @@ fun AppLockOverlay(
 
                         Text(
                             text = "请验证生物识别或设备锁屏密码，以继续访问您的云盘与加密内容。",
-                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                            ),
                             color = colors.secondaryLabel,
                             textAlign = TextAlign.Center,
                         )
 
-                        if (!authError.isNullOrBlank()) {
+                        if (!displayedError.isNullOrBlank()) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .clip(RoundedCornerShape(14.dp))
                                     .background(colors.danger.copy(alpha = if (colors.isDark) 0.22f else 0.12f))
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -161,105 +306,88 @@ fun AppLockOverlay(
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Text(
-                                    text = authError ?: "",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = displayedError,
+                                    style = MaterialTheme.typography.bodySmall.copy(lineHeight = 17.sp),
                                     color = colors.danger,
                                     modifier = Modifier.weight(1f),
                                 )
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(2.dp))
 
-                        Button(
-                            onClick = {
-                                appLockManager.clearError()
-                                onRequestBiometric()
-                            },
+                        GlassButton(
+                            onClick = { launchPrimaryAuth() },
+                            prominent = true,
                             enabled = !isAuthenticating,
+                            isLoading = isAuthenticating,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = Color.White,
-                            ),
+                                .height(50.dp),
                         ) {
                             if (isAuthenticating) {
-                                CircularProgressIndicator(
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = "正在验证身份…",
                                     fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
                                 )
                             } else {
                                 Icon(
-                                    imageVector = Icons.Rounded.Fingerprint,
+                                    imageVector = if (hasBiometricEnrolled) {
+                                        Icons.Rounded.Fingerprint
+                                    } else {
+                                        Icons.Rounded.LockOpen
+                                    },
                                     contentDescription = null,
+                                    tint = Color.White,
                                     modifier = Modifier.size(20.dp),
                                 )
-                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "使用生物识别 / 密码解锁",
+                                    text = when {
+                                        !displayedError.isNullOrBlank() -> "重新验证解锁"
+                                        hasBiometricEnrolled -> "使用生物识别 / 密码解锁"
+                                        else -> "使用设备密码解锁"
+                                    },
                                     fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+
+                        // Direct PIN / device-credential fallback when biometric fails, is locked out, or unavailable
+                        if (isDeviceSecure && (!displayedError.isNullOrBlank() || !hasBiometricEnrolled)) {
+                            GlassButton(
+                                onClick = { launchDeviceCredentialFallback() },
+                                prominent = false,
+                                enabled = !isAuthenticating,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(46.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Key,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "使用设备 PIN / 锁屏密码",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.accent,
                                 )
                             }
                         }
                     }
                 }
             } else if (isPrivacyShieldActive) {
-                // Clean privacy veil when switcher snapshot protection is active without full app lock
-                GlassCard(
-                    modifier = Modifier
-                        .padding(horizontal = 36.dp)
-                        .widthIn(max = 320.dp)
-                        .fillMaxWidth(),
-                    cornerRadius = 22.dp,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 24.dp, vertical = 28.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(colors.success.copy(alpha = 0.16f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Shield,
-                                contentDescription = "隐私保护已启用",
-                                tint = colors.success,
-                                modifier = Modifier.size(34.dp),
-                            )
-                        }
-
-                        Text(
-                            text = "隐私保护已启用",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            ),
-                            color = colors.label,
-                            textAlign = TextAlign.Center,
-                        )
-
-                        Text(
-                            text = "已自动遮罩敏感与加密盘内容",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.secondaryLabel,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
+                // Sleek iOS-matched centered Liquid Glass privacy shield emblem for switcher snapshots
+                GlassCircle(size = 96.dp) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = "隐私保护已启用",
+                        tint = colors.accent,
+                        modifier = Modifier.size(46.dp),
+                    )
                 }
             }
         }

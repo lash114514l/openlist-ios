@@ -5,25 +5,29 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.media.AudioManager
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.annotation.OptIn
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -32,12 +36,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.List
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
@@ -49,6 +57,8 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -64,6 +74,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -72,19 +83,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -126,19 +142,25 @@ private enum class TheaterDragMode {
     SEEK,
 }
 
-private val PLAYBACK_RATES = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+private val PLAYBACK_RATES = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f)
+
+private val TheaterGlassFill = Color(0x9E12141A)
+private val TheaterGlassDarkFill = Color(0xBD101218)
+
+private fun theaterSpecularRimBrush(): Brush = Brush.linearGradient(
+    colors = listOf(
+        Color.White.copy(alpha = 0.44f),
+        Color.White.copy(alpha = 0.16f),
+        Color.White.copy(alpha = 0.06f),
+    ),
+)
 
 /**
- * Full-featured iOS-parity theater gesture & HUD overlay over the ExoPlayer surface.
+ * Full-featured iOS 26 Liquid Glass theater gesture & HUD overlay over the ExoPlayer surface.
  *
- * Supports:
- * - Single tap: toggle HUD (auto-hides after 4s while playing)
- * - Double tap: left `<33%` seek `-10s`, right `>67%` seek `+10s`, center toggle play/pause
- * - Horizontal drag: relative seek with floating target-time and `±Δs` glass HUD
- * - Left vertical drag: window screen brightness with `%` HUD
- * - Right vertical drag: `STREAM_MUSIC` media volume with `%` HUD
- * - Long press while playing: temporary `2.0×` speed boost pill, restores rate on release
- * - Screen gesture lock button locking all gestures except the unlock pill
+ * Gesture layer sits strictly *underneath* the interactive transport controls so taps on buttons
+ * or slider drags are never swallowed by double-tap seek or long-press speed boost, and edge
+ * margins are excluded so Android system edge-back and system-bar swipes work effortlessly.
  */
 @Composable
 fun TheaterGestureOverlay(
@@ -163,30 +185,52 @@ fun TheaterGestureOverlay(
     onToggleFullscreen: () -> Unit,
     modifier: Modifier = Modifier,
     subtitleSlot: @Composable (controlsVisible: Boolean, isLocked: Boolean) -> Unit = { _, _ -> },
+    storyboardFrames: List<StoryboardFrame> = emptyList(),
+    hasSubtitles: Boolean = false,
+    subtitleActive: Boolean = false,
+    hasPlaylist: Boolean = false,
+    hasPreviousEpisode: Boolean = false,
+    hasNextEpisode: Boolean = false,
+    canOpenExternalPlayer: Boolean = false,
+    onBack: (() -> Unit)? = null,
+    onOpenSubtitles: (() -> Unit)? = null,
+    onOpenPlaylist: (() -> Unit)? = null,
+    onOpenExternalPlayer: (() -> Unit)? = null,
+    onPreviousEpisode: (() -> Unit)? = null,
+    onNextEpisode: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
+    val density = LocalDensity.current
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
+    val horizontalEdgeMarginPx = with(density) { 28.dp.toPx() }
+    val verticalEdgeMarginPx = with(density) { 24.dp.toPx() }
+
     var showControls by remember { mutableStateOf(true) }
+    var interactionNonce by remember { mutableIntStateOf(0) }
     var isLocked by remember { mutableStateOf(false) }
     var activeHud by remember { mutableStateOf<TheaterGestureHud?>(null) }
     var hudDismissJob by remember { mutableStateOf<Job?>(null) }
     var showRateMenu by remember { mutableStateOf(false) }
+    var didAdjustBrightness by remember { mutableStateOf(false) }
 
     var surfaceSize by remember { mutableStateOf(IntSize.Zero) }
     var dragMode by remember { mutableStateOf(TheaterDragMode.UNDECIDED) }
+    var dragIgnoredEdge by remember { mutableStateOf(false) }
     var dragInitialValue by remember { mutableDoubleStateOf(0.0) }
     var dragTotalDelta by remember { mutableStateOf(Offset.Zero) }
     var dragStartOffset by remember { mutableStateOf(Offset.Zero) }
     var lastSeekTarget by remember { mutableStateOf<Double?>(null) }
 
+    // Jump-free scrubber state
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderTime by remember { mutableDoubleStateOf(0.0) }
+    var pendingSeekTarget by remember { mutableStateOf<Double?>(null) }
 
     var isSpeedBoosting by remember { mutableStateOf(false) }
     var rateBeforeBoost by remember { mutableFloatStateOf(1.0f) }
@@ -201,6 +245,31 @@ fun TheaterGestureOverlay(
     val latestOnSeekTo by rememberUpdatedState(onSeekTo)
     val latestOnChangeRate by rememberUpdatedState(onChangeRate)
 
+    fun bumpControlsTimer() {
+        interactionNonce += 1
+    }
+
+    // Reset scrub states on track change
+    LaunchedEffect(title) {
+        isDraggingSlider = false
+        pendingSeekTarget = null
+        sliderTime = 0.0
+    }
+
+    LaunchedEffect(pendingSeekTarget) {
+        val target = pendingSeekTarget ?: return@LaunchedEffect
+        delay(800L)
+        if (pendingSeekTarget == target) {
+            pendingSeekTarget = null
+        }
+    }
+    LaunchedEffect(currentSeconds, pendingSeekTarget) {
+        val target = pendingSeekTarget ?: return@LaunchedEffect
+        if (abs(currentSeconds - target) < 1.2) {
+            pendingSeekTarget = null
+        }
+    }
+
     fun showTransientHud(hud: TheaterGestureHud, autoDismiss: Boolean) {
         hudDismissJob?.cancel()
         activeHud = hud
@@ -214,11 +283,19 @@ fun TheaterGestureOverlay(
         }
     }
 
+    fun commitSeek(target: Double) {
+        val dur = latestDurationSec
+        val clamped = if (dur > 0.0) target.coerceIn(0.0, dur) else target.coerceAtLeast(0.0)
+        pendingSeekTarget = clamped
+        latestOnSeekTo(clamped)
+    }
+
     fun skipBy(deltaSec: Int) {
         val dur = latestDurationSec
         val rawTarget = latestCurrentSec + deltaSec.toDouble()
         val target = if (dur > 0.0) rawTarget.coerceIn(0.0, dur) else rawTarget.coerceAtLeast(0.0)
-        latestOnSeekTo(target)
+        commitSeek(target)
+        bumpControlsTimer()
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         showTransientHud(TheaterGestureHud.Skip(deltaSec), autoDismiss = true)
     }
@@ -226,10 +303,11 @@ fun TheaterGestureOverlay(
     fun beginSpeedBoost() {
         if (isSpeedBoosting || latestIsLocked || !latestIsPlaying) return
         rateBeforeBoost = latestPlaybackRate
+        val boostRate = if (latestPlaybackRate >= 2.0f) 3.0f else 2.0f
         isSpeedBoosting = true
-        latestOnChangeRate(2.0f)
+        latestOnChangeRate(boostRate)
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        showTransientHud(TheaterGestureHud.SpeedBoost(2.0f), autoDismiss = false)
+        showTransientHud(TheaterGestureHud.SpeedBoost(boostRate), autoDismiss = false)
     }
 
     fun endSpeedBoost() {
@@ -242,18 +320,30 @@ fun TheaterGestureOverlay(
         }
     }
 
-    DisposableEffect(Unit) {
+    // Always restore playback speed & window screen brightness override on exit
+    DisposableEffect(activity) {
         onDispose {
             hudDismissJob?.cancel()
             if (isSpeedBoosting) {
                 isSpeedBoosting = false
                 latestOnChangeRate(rateBeforeBoost)
             }
+            if (didAdjustBrightness) {
+                resetWindowBrightness(activity)
+            }
         }
     }
 
-    // Auto-hide controls after 4s while playing
-    LaunchedEffect(showControls, isPlaying, isDraggingSlider, dragMode, showRateMenu, isLocked) {
+    // Auto-hide controls after 4s while playing (resets on any control interaction)
+    LaunchedEffect(
+        showControls,
+        isPlaying,
+        isDraggingSlider,
+        dragMode,
+        showRateMenu,
+        isLocked,
+        interactionNonce,
+    ) {
         if (showControls && isPlaying && !isDraggingSlider && dragMode == TheaterDragMode.UNDECIDED && !showRateMenu) {
             delay(4_000L)
             showControls = false
@@ -267,139 +357,167 @@ fun TheaterGestureOverlay(
         return
     }
 
+    val specularRim = remember { theaterSpecularRimBrush() }
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .onSizeChanged { surfaceSize = it }
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        try {
-                            tryAwaitRelease()
-                        } finally {
-                            if (latestIsSpeedBoosting) {
-                                endSpeedBoost()
-                            }
-                        }
-                    },
-                    onLongPress = {
-                        if (!latestIsLocked && latestIsPlaying && dragMode == TheaterDragMode.UNDECIDED) {
-                            beginSpeedBoost()
-                        }
-                    },
-                    onDoubleTap = { offset ->
-                        if (latestIsLocked) {
-                            showControls = true
-                            return@detectTapGestures
-                        }
-                        val width = surfaceSize.width.coerceAtLeast(1).toFloat()
-                        val relX = offset.x / width
-                        when {
-                            relX < 0.33f -> skipBy(-10)
-                            relX > 0.67f -> skipBy(10)
-                            else -> {
-                                latestOnTogglePlayPause()
-                                showControls = true
-                            }
-                        }
-                    },
-                    onTap = {
-                        showControls = !showControls
-                    },
-                )
-            }
-            .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragStart = { startOffset ->
-                        dragMode = TheaterDragMode.UNDECIDED
-                        dragStartOffset = startOffset
-                        dragTotalDelta = Offset.Zero
-                        lastSeekTarget = null
-                    },
-                    onDragCancel = {
-                        val endedMode = dragMode
-                        dragMode = TheaterDragMode.UNDECIDED
-                        lastSeekTarget = null
-                        if (endedMode != TheaterDragMode.UNDECIDED) {
-                            activeHud?.let { showTransientHud(it, autoDismiss = true) }
-                        }
-                    },
-                    onDragEnd = {
-                        val endedMode = dragMode
-                        val target = lastSeekTarget
-                        dragMode = TheaterDragMode.UNDECIDED
-                        lastSeekTarget = null
-                        if (endedMode == TheaterDragMode.SEEK && target != null) {
-                            latestOnSeekTo(target)
-                        }
-                        if (endedMode != TheaterDragMode.UNDECIDED) {
-                            activeHud?.let { showTransientHud(it, autoDismiss = true) }
-                        }
-                    },
-                    onDrag = { change, dragAmount ->
-                        if (latestIsLocked || latestIsSpeedBoosting) return@detectDragGestures
-                        change.consume()
-                        dragTotalDelta += dragAmount
-
-                        val width = surfaceSize.width.coerceAtLeast(1).toFloat()
-                        val height = surfaceSize.height.coerceAtLeast(1).toFloat()
-
-                        if (dragMode == TheaterDragMode.UNDECIDED) {
-                            val absX = abs(dragTotalDelta.x)
-                            val absY = abs(dragTotalDelta.y)
-                            if (maxOf(absX, absY) < 18f) return@detectDragGestures
-                            dragMode = when {
-                                absX > absY -> {
-                                    dragInitialValue = latestCurrentSec
-                                    TheaterDragMode.SEEK
-                                }
-                                dragStartOffset.x < width * 0.5f -> {
-                                    dragInitialValue = currentWindowBrightness(activity, context).toDouble()
-                                    TheaterDragMode.BRIGHTNESS
-                                }
-                                else -> {
-                                    dragInitialValue = currentMediaVolumeFraction(audioManager).toDouble()
-                                    TheaterDragMode.VOLUME
-                                }
-                            }
-                        }
-
-                        when (dragMode) {
-                            TheaterDragMode.BRIGHTNESS -> {
-                                val delta = (-dragTotalDelta.y / maxOf(220f, height * 0.75f)).toDouble()
-                                val target = (dragInitialValue + delta).coerceIn(0.01, 1.0).toFloat()
-                                setWindowBrightness(activity, target)
-                                showTransientHud(TheaterGestureHud.Brightness(target), autoDismiss = false)
-                            }
-                            TheaterDragMode.VOLUME -> {
-                                val delta = (-dragTotalDelta.y / maxOf(220f, height * 0.75f)).toDouble()
-                                val target = (dragInitialValue + delta).coerceIn(0.0, 1.0).toFloat()
-                                setMediaVolumeFraction(audioManager, target)
-                                showTransientHud(TheaterGestureHud.Volume(target), autoDismiss = false)
-                            }
-                            TheaterDragMode.SEEK -> {
-                                val dur = latestDurationSec
-                                if (dur <= 1.0) return@detectDragGestures
-                                val range = minOf(dur, 180.0)
-                                val delta = (dragTotalDelta.x / maxOf(240f, width)).toDouble() * range
-                                val target = (dragInitialValue + delta).coerceIn(0.0, dur)
-                                lastSeekTarget = target
-                                showTransientHud(
-                                    TheaterGestureHud.Seek(
-                                        targetSeconds = target,
-                                        deltaSeconds = target - dragInitialValue,
-                                    ),
-                                    autoDismiss = false,
-                                )
-                            }
-                            TheaterDragMode.UNDECIDED -> Unit
-                        }
-                    },
-                )
-            },
+            .onSizeChanged { surfaceSize = it },
     ) {
-        // Top and bottom gradient scrims
-        AnimatedVisibility(
+        // 1. Dedicated background gesture capture layer UNDERNEATH all transport controls
+        //    so buttons and slider drags are never swallowed or hijacked by tap/drag detectors.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(horizontalEdgeMarginPx, verticalEdgeMarginPx) {
+                    detectTapGestures(
+                        onPress = {
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                if (latestIsSpeedBoosting) {
+                                    endSpeedBoost()
+                                }
+                            }
+                        },
+                        onLongPress = {
+                            if (!latestIsLocked && latestIsPlaying && dragMode == TheaterDragMode.UNDECIDED) {
+                                beginSpeedBoost()
+                            }
+                        },
+                        onDoubleTap = { offset ->
+                            if (latestIsLocked) {
+                                showControls = true
+                                bumpControlsTimer()
+                                return@detectTapGestures
+                            }
+                            val width = surfaceSize.width.coerceAtLeast(1).toFloat()
+                            val relX = offset.x / width
+                            when {
+                                relX < 0.33f -> skipBy(-10)
+                                relX > 0.67f -> skipBy(10)
+                                else -> {
+                                    latestOnTogglePlayPause()
+                                    showControls = true
+                                    bumpControlsTimer()
+                                }
+                            }
+                        },
+                        onTap = {
+                            showControls = !showControls
+                            if (showControls) bumpControlsTimer()
+                        },
+                    )
+                }
+                .pointerInput(horizontalEdgeMarginPx, verticalEdgeMarginPx) {
+                    detectDragGestures(
+                        onDragStart = { startOffset ->
+                            dragMode = TheaterDragMode.UNDECIDED
+                            dragStartOffset = startOffset
+                            dragTotalDelta = Offset.Zero
+                            lastSeekTarget = null
+                            val w = surfaceSize.width.toFloat()
+                            val h = surfaceSize.height.toFloat()
+                            // Exclude Android system edge-back & status/nav bar gesture zones
+                            dragIgnoredEdge = w > horizontalEdgeMarginPx * 3f && (
+                                startOffset.x < horizontalEdgeMarginPx ||
+                                    startOffset.x > w - horizontalEdgeMarginPx ||
+                                    startOffset.y < verticalEdgeMarginPx ||
+                                    (h > verticalEdgeMarginPx * 3f && startOffset.y > h - verticalEdgeMarginPx)
+                                )
+                        },
+                        onDragCancel = {
+                            val endedMode = dragMode
+                            dragMode = TheaterDragMode.UNDECIDED
+                            dragIgnoredEdge = false
+                            lastSeekTarget = null
+                            if (endedMode != TheaterDragMode.UNDECIDED) {
+                                activeHud?.let { showTransientHud(it, autoDismiss = true) }
+                            }
+                        },
+                        onDragEnd = {
+                            val endedMode = dragMode
+                            val target = lastSeekTarget
+                            dragMode = TheaterDragMode.UNDECIDED
+                            dragIgnoredEdge = false
+                            lastSeekTarget = null
+                            if (endedMode == TheaterDragMode.SEEK && target != null) {
+                                commitSeek(target)
+                            }
+                            if (endedMode != TheaterDragMode.UNDECIDED) {
+                                activeHud?.let { showTransientHud(it, autoDismiss = true) }
+                            }
+                        },
+                        onDrag = { change, dragAmount ->
+                            if (dragIgnoredEdge || latestIsLocked || latestIsSpeedBoosting) {
+                                return@detectDragGestures
+                            }
+                            dragTotalDelta += dragAmount
+
+                            val width = surfaceSize.width.coerceAtLeast(1).toFloat()
+                            val height = surfaceSize.height.coerceAtLeast(1).toFloat()
+
+                            if (dragMode == TheaterDragMode.UNDECIDED) {
+                                val absX = abs(dragTotalDelta.x)
+                                val absY = abs(dragTotalDelta.y)
+                                if (maxOf(absX, absY) < 18f) return@detectDragGestures
+                                dragMode = when {
+                                    absX > absY -> {
+                                        dragInitialValue = latestCurrentSec
+                                        TheaterDragMode.SEEK
+                                    }
+                                    dragStartOffset.x < width * 0.5f -> {
+                                        dragInitialValue = currentWindowBrightness(activity, context).toDouble()
+                                        TheaterDragMode.BRIGHTNESS
+                                    }
+                                    else -> {
+                                        dragInitialValue = currentMediaVolumeFraction(audioManager).toDouble()
+                                        TheaterDragMode.VOLUME
+                                    }
+                                }
+                            }
+
+                            // Consume only once a valid non-edge gesture axis is locked
+                            change.consume()
+
+                            when (dragMode) {
+                                TheaterDragMode.BRIGHTNESS -> {
+                                    val delta = (-dragTotalDelta.y / maxOf(220f, height * 0.75f)).toDouble()
+                                    val target = (dragInitialValue + delta).coerceIn(0.01, 1.0).toFloat()
+                                    didAdjustBrightness = true
+                                    setWindowBrightness(activity, target)
+                                    showTransientHud(TheaterGestureHud.Brightness(target), autoDismiss = false)
+                                }
+                                TheaterDragMode.VOLUME -> {
+                                    val delta = (-dragTotalDelta.y / maxOf(220f, height * 0.75f)).toDouble()
+                                    val target = (dragInitialValue + delta).coerceIn(0.0, 1.0).toFloat()
+                                    setMediaVolumeFraction(audioManager, target)
+                                    showTransientHud(TheaterGestureHud.Volume(target), autoDismiss = false)
+                                }
+                                TheaterDragMode.SEEK -> {
+                                    val dur = latestDurationSec
+                                    if (dur <= 1.0) return@detectDragGestures
+                                    val range = minOf(dur, 180.0)
+                                    val delta = (dragTotalDelta.x / maxOf(240f, width)).toDouble() * range
+                                    val target = (dragInitialValue + delta).coerceIn(0.0, dur)
+                                    lastSeekTarget = target
+                                    showTransientHud(
+                                        TheaterGestureHud.Seek(
+                                            targetSeconds = target,
+                                            deltaSeconds = target - dragInitialValue,
+                                        ),
+                                        autoDismiss = false,
+                                    )
+                                }
+                                TheaterDragMode.UNDECIDED -> Unit
+                            }
+                        },
+                    )
+                },
+        )
+
+        // 2. Top & bottom subtle gradient scrims
+        androidx.compose.animation.AnimatedVisibility(
             visible = showControls && !isLocked,
             enter = fadeIn(),
             exit = fadeOut(),
@@ -409,10 +527,10 @@ fun TheaterGestureOverlay(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (isFullscreen) 88.dp else 56.dp)
+                        .height(if (isFullscreen) 96.dp else 58.dp)
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(Color.Black.copy(alpha = 0.70f), Color.Transparent),
+                                colors = listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent),
                             ),
                         ),
                 )
@@ -420,32 +538,33 @@ fun TheaterGestureOverlay(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (isFullscreen) 96.dp else 66.dp)
+                        .height(if (isFullscreen) 114.dp else 72.dp)
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)),
+                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.80f)),
                             ),
                         ),
                 )
             }
         }
 
-        // Subtitle slot sits above scrims & below HUD pills
+        // 3. Subtitle slot sits cleanly above scrims & below interactive chrome
         subtitleSlot(showControls, isLocked)
 
-        // Lock-only unlock button or full controls chrome
-        AnimatedVisibility(
+        // 4. Screen-lock unlock pill
+        androidx.compose.animation.AnimatedVisibility(
             visible = showControls && isLocked,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = if (isFullscreen) 20.dp else 14.dp),
+                .padding(start = if (isFullscreen) 22.dp else 14.dp),
         ) {
             TheaterGlassCircleButton(
-                size = 42.dp,
+                size = 44.dp,
                 onClick = {
                     isLocked = false
+                    bumpControlsTimer()
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 },
             ) {
@@ -458,7 +577,8 @@ fun TheaterGestureOverlay(
             }
         }
 
-        AnimatedVisibility(
+        // 5. Floating Liquid Glass Theater Chrome
+        androidx.compose.animation.AnimatedVisibility(
             visible = showControls && !isLocked,
             enter = fadeIn(),
             exit = fadeOut(),
@@ -467,9 +587,17 @@ fun TheaterGestureOverlay(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(if (isFullscreen) Modifier.statusBarsPadding() else Modifier),
+                    .then(
+                        if (isFullscreen) {
+                            Modifier
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
-                // Top controls bar
+                // Top floating Liquid Glass capsule bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -481,131 +609,243 @@ fun TheaterGestureOverlay(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (isFullscreen) {
+                        // Back / exit fullscreen glass circle pill
                         TheaterGlassCircleButton(
-                            size = 34.dp,
-                            onClick = onToggleFullscreen,
+                            size = 36.dp,
+                            onClick = {
+                                bumpControlsTimer()
+                                onToggleFullscreen()
+                            },
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                imageVector = if (onBack != null) {
+                                    Icons.Rounded.KeyboardArrowDown
+                                } else {
+                                    Icons.AutoMirrored.Rounded.ArrowBack
+                                },
                                 contentDescription = "退出全屏",
                                 tint = Color.White,
                                 modifier = Modifier.size(22.dp),
                             )
                         }
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
+
+                        // Floating title + quality/transcode glass capsule
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(CircleShape)
+                                .background(TheaterGlassFill)
+                                .border(0.75.dp, specularRim, CircleShape)
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (isUsingTranscode) {
+                                Text(
+                                    text = transcodeProfile.ifBlank { "HLS" },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                    ),
+                                    color = IosTealDark,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(IosTealDark.copy(alpha = 0.20f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     } else {
                         Spacer(modifier = Modifier.weight(1f))
                     }
 
-                    // HLS Transcode trigger / badge
-                    TheaterGlassCapsuleButton(
-                        tint = if (isUsingTranscode) IosTealDark.copy(alpha = 0.45f) else Color.Black.copy(alpha = 0.36f),
-                        onClick = onRequestTranscode,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = "HLS 转码",
-                            tint = if (isUsingTranscode) IosTealDark else Color.White,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = when {
-                                isUsingTranscode && transcodeProfile.isNotBlank() -> "HLS · $transcodeProfile"
-                                isUsingTranscode -> "HLS"
-                                else -> "转码"
+                    // Grouped top-right Liquid Glass action pills
+                    TheaterGlassPillGroup {
+                        // HLS Transcode pill
+                        TheaterInlineGlassAction(
+                            onClick = {
+                                bumpControlsTimer()
+                                onRequestTranscode()
                             },
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = Color.White,
-                        )
-                    }
-
-                    // Fit / Fill aspect toggle
-                    TheaterGlassCapsuleButton(
-                        onClick = onToggleAspectMode,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AspectRatio,
-                            contentDescription = "画面比例",
-                            tint = Color.White,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = aspectMode.label,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = Color.White,
-                        )
-                    }
-
-                    // Picture-in-Picture button
-                    if (canEnterPiP) {
-                        TheaterGlassCircleButton(
-                            size = 32.dp,
-                            onClick = onEnterPiP,
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.PictureInPictureAlt,
-                                contentDescription = "画中画",
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp),
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = "HLS 转码",
+                                tint = if (isUsingTranscode) IosTealDark else Color.White,
+                                modifier = Modifier.size(15.dp),
                             )
-                        }
-                    }
-
-                    // Playback speed dropdown selector
-                    Box {
-                        TheaterGlassCapsuleButton(
-                            onClick = { showRateMenu = true },
-                        ) {
+                            Spacer(modifier = Modifier.width(3.dp))
                             Text(
-                                text = formatRateLabel(playbackRate),
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace,
-                                ),
-                                color = Color.White,
+                                text = if (isUsingTranscode) {
+                                    transcodeProfile.ifBlank { "HLS" }
+                                } else {
+                                    "转码"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (isUsingTranscode) IosTealDark else Color.White,
                             )
                         }
 
-                        DropdownMenu(
-                            expanded = showRateMenu,
-                            onDismissRequest = { showRateMenu = false },
-                            modifier = Modifier.background(Color(0xEE1C1C1E)),
+                        // Subtitle selector pill (when subtitles exist or handler supplied)
+                        if (hasSubtitles && onOpenSubtitles != null) {
+                            TheaterGlassHairlineDivider()
+                            TheaterInlineGlassAction(
+                                onClick = {
+                                    bumpControlsTimer()
+                                    onOpenSubtitles()
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ClosedCaption,
+                                    contentDescription = "字幕",
+                                    tint = if (subtitleActive) IosTealDark else Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+
+                        // Fit / Fill aspect toggle
+                        TheaterGlassHairlineDivider()
+                        TheaterInlineGlassAction(
+                            onClick = {
+                                bumpControlsTimer()
+                                onToggleAspectMode()
+                            },
                         ) {
-                            PLAYBACK_RATES.forEach { rate ->
-                                val selected = abs(playbackRate - rate) < 0.01f
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = formatRateLabel(rate),
-                                            color = if (selected) IosTealDark else Color.White,
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                        )
-                                    },
-                                    trailingIcon = if (selected) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = null,
-                                                tint = IosTealDark,
-                                                modifier = Modifier.size(16.dp),
+                            Icon(
+                                imageVector = Icons.Rounded.AspectRatio,
+                                contentDescription = "画面比例",
+                                tint = Color.White,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            if (isFullscreen) {
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = aspectMode.label,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color.White,
+                                )
+                            }
+                        }
+
+                        // Playback speed dropdown selector (0.5x – 3.0x)
+                        TheaterGlassHairlineDivider()
+                        Box {
+                            TheaterInlineGlassAction(
+                                onClick = {
+                                    bumpControlsTimer()
+                                    showRateMenu = true
+                                },
+                            ) {
+                                Text(
+                                    text = formatRateLabel(playbackRate),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    color = if (abs(playbackRate - 1.0f) > 0.01f) IosTealDark else Color.White,
+                                )
+                            }
+
+                            DropdownMenu(
+                                expanded = showRateMenu,
+                                onDismissRequest = {
+                                    showRateMenu = false
+                                    bumpControlsTimer()
+                                },
+                                modifier = Modifier.background(Color(0xF216181F)),
+                            ) {
+                                PLAYBACK_RATES.forEach { rate ->
+                                    val selected = abs(playbackRate - rate) < 0.01f
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = formatRateLabel(rate),
+                                                color = if (selected) IosTealDark else Color.White,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                                fontFamily = FontFamily.Monospace,
                                             )
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    onClick = {
-                                        showRateMenu = false
-                                        onChangeRate(rate)
-                                    },
+                                        },
+                                        trailingIcon = if (selected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = IosTealDark,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            showRateMenu = false
+                                            bumpControlsTimer()
+                                            onChangeRate(rate)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        // External player quick launch (fullscreen)
+                        if (isFullscreen && canOpenExternalPlayer && onOpenExternalPlayer != null) {
+                            TheaterGlassHairlineDivider()
+                            TheaterInlineGlassAction(
+                                onClick = {
+                                    bumpControlsTimer()
+                                    onOpenExternalPlayer()
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = "外部播放器",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+
+                        // Playlist drawer quick launch (fullscreen or multi-episode)
+                        if (isFullscreen && hasPlaylist && onOpenPlaylist != null) {
+                            TheaterGlassHairlineDivider()
+                            TheaterInlineGlassAction(
+                                onClick = {
+                                    bumpControlsTimer()
+                                    onOpenPlaylist()
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.List,
+                                    contentDescription = "选集",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+
+                        // Picture-in-Picture button
+                        if (canEnterPiP) {
+                            TheaterGlassHairlineDivider()
+                            TheaterInlineGlassAction(
+                                onClick = {
+                                    bumpControlsTimer()
+                                    onEnterPiP()
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PictureInPictureAlt,
+                                    contentDescription = "画中画",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp),
                                 )
                             }
                         }
@@ -614,14 +854,32 @@ fun TheaterGestureOverlay(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                // Center transport controls (-10s, Play/Pause, +10s)
+                // Center translucent circular Liquid Glass transport controls
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterHorizontally),
+                    horizontalArrangement = Arrangement.spacedBy(if (isFullscreen) 26.dp else 22.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (isFullscreen && hasPlaylist && onPreviousEpisode != null) {
+                        TheaterGlassCircleButton(
+                            size = 40.dp,
+                            enabled = hasPreviousEpisode,
+                            onClick = {
+                                bumpControlsTimer()
+                                onPreviousEpisode()
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipPrevious,
+                                contentDescription = "上一集",
+                                tint = Color.White.copy(alpha = if (hasPreviousEpisode) 0.95f else 0.35f),
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+
                     TheaterGlassCircleButton(
-                        size = 44.dp,
+                        size = 46.dp,
                         onClick = { skipBy(-10) },
                     ) {
                         Icon(
@@ -633,9 +891,11 @@ fun TheaterGestureOverlay(
                     }
 
                     TheaterGlassCircleButton(
-                        size = 56.dp,
+                        size = 62.dp,
+                        tint = Color(0xB8161922),
                         onClick = {
                             onTogglePlayPause()
+                            bumpControlsTimer()
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
                     ) {
@@ -643,12 +903,12 @@ fun TheaterGestureOverlay(
                             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (isPlaying) "暂停" else "播放",
                             tint = Color.White,
-                            modifier = Modifier.size(32.dp),
+                            modifier = Modifier.size(34.dp),
                         )
                     }
 
                     TheaterGlassCircleButton(
-                        size = 44.dp,
+                        size = 46.dp,
                         onClick = { skipBy(10) },
                     ) {
                         Icon(
@@ -658,18 +918,78 @@ fun TheaterGestureOverlay(
                             modifier = Modifier.size(24.dp),
                         )
                     }
+
+                    if (isFullscreen && hasPlaylist && onNextEpisode != null) {
+                        TheaterGlassCircleButton(
+                            size = 40.dp,
+                            enabled = hasNextEpisode,
+                            onClick = {
+                                bumpControlsTimer()
+                                onNextEpisode()
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SkipNext,
+                                contentDescription = "下一集",
+                                tint = Color.White.copy(alpha = if (hasNextEpisode) 0.95f else 0.35f),
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                // Bottom scrubber bar
+                // Live Storyboard preview bubble while dragging the scrub bar
+                val safeDur = durationSeconds.coerceAtLeast(0.0)
+                val displayedPos = when {
+                    isDraggingSlider -> sliderTime.coerceIn(0.0, maxOf(safeDur, 0.0))
+                    pendingSeekTarget != null -> pendingSeekTarget!!.coerceIn(0.0, maxOf(safeDur, 0.0))
+                    else -> currentSeconds.coerceIn(0.0, maxOf(safeDur, 0.0))
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = isDraggingSlider && safeDur > 0.0,
+                    enter = fadeIn() + scaleIn(initialScale = 0.92f),
+                    exit = fadeOut() + scaleOut(targetScale = 0.92f),
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(bottom = 8.dp),
+                ) {
+                    val previewFrame = remember(storyboardFrames.size, sliderTime) {
+                        nearestStoryboardFrame(storyboardFrames, sliderTime)
+                    }
+                    ScrubStoryboardBubble(
+                        targetSeconds = sliderTime,
+                        durationSeconds = safeDur,
+                        frame = previewFrame,
+                    )
+                }
+
+                // Bottom sleek Liquid Glass scrub bar capsule
+                val scrubBarShape = CircleShape
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(
                             horizontal = if (isFullscreen) 16.dp else 10.dp,
-                            vertical = if (isFullscreen) 8.dp else 6.dp,
-                        ),
+                            vertical = if (isFullscreen) 10.dp else 7.dp,
+                        )
+                        .shadow(
+                            elevation = 10.dp,
+                            shape = scrubBarShape,
+                            ambientColor = Color.Black.copy(alpha = 0.42f),
+                            spotColor = Color.Black.copy(alpha = 0.42f),
+                        )
+                        .clip(scrubBarShape)
+                        .background(TheaterGlassDarkFill)
+                        .border(0.75.dp, specularRim, scrubBarShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { bumpControlsTimer() },
+                        )
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -679,6 +999,7 @@ fun TheaterGestureOverlay(
                             .clip(CircleShape)
                             .clickable {
                                 isLocked = true
+                                bumpControlsTimer()
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             },
                         contentAlignment = Alignment.Center,
@@ -686,30 +1007,29 @@ fun TheaterGestureOverlay(
                         Icon(
                             imageVector = Icons.Rounded.LockOpen,
                             contentDescription = "锁定手势",
-                            tint = Color.White.copy(alpha = 0.9f),
-                            modifier = Modifier.size(18.dp),
+                            tint = Color.White.copy(alpha = 0.92f),
+                            modifier = Modifier.size(17.dp),
                         )
                     }
 
-                    val displayedPos = if (isDraggingSlider) sliderTime else currentSeconds
                     Text(
                         text = Formatters.formatDuration(displayedPos),
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
                             fontSize = 11.sp,
                         ),
                         color = Color.White,
-                        modifier = Modifier.widthIn(min = 40.dp),
+                        modifier = Modifier.widthIn(min = 38.dp),
                     )
 
-                    // Scrubber with buffered progress track
+                    // Slim scrub track with buffered progress + Slider
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .height(28.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        val safeDur = durationSeconds.coerceAtLeast(0.0)
                         val clampedBuf = bufferedRatio.coerceIn(0f, 1f)
 
                         // Buffered track behind slider
@@ -726,12 +1046,12 @@ fun TheaterGestureOverlay(
                                     .fillMaxWidth(clampedBuf)
                                     .height(3.dp)
                                     .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.45f)),
+                                    .background(Color.White.copy(alpha = 0.48f)),
                             )
                         }
 
                         val sliderPos = if (safeDur > 0.0) {
-                            (if (isDraggingSlider) sliderTime else currentSeconds.coerceIn(0.0, safeDur)).toFloat()
+                            displayedPos.toFloat().coerceIn(0f, safeDur.toFloat())
                         } else {
                             0f
                         }
@@ -741,11 +1061,15 @@ fun TheaterGestureOverlay(
                             onValueChange = { newVal ->
                                 isDraggingSlider = true
                                 sliderTime = newVal.toDouble()
+                                bumpControlsTimer()
                             },
                             onValueChangeFinished = {
-                                val target = sliderTime
-                                isDraggingSlider = false
-                                onSeekTo(target)
+                                if (isDraggingSlider) {
+                                    val target = sliderTime
+                                    isDraggingSlider = false
+                                    commitSeek(target)
+                                    bumpControlsTimer()
+                                }
                             },
                             valueRange = 0f..safeDur.toFloat().coerceAtLeast(1f),
                             enabled = safeDur > 0.0,
@@ -764,17 +1088,21 @@ fun TheaterGestureOverlay(
                         text = Formatters.formatDuration(durationSeconds),
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
                             fontSize = 11.sp,
                         ),
-                        color = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.widthIn(min = 40.dp),
+                        color = Color.White.copy(alpha = 0.80f),
+                        modifier = Modifier.widthIn(min = 38.dp),
                     )
 
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(30.dp)
                             .clip(CircleShape)
-                            .clickable(onClick = onToggleFullscreen),
+                            .clickable {
+                                bumpControlsTimer()
+                                onToggleFullscreen()
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -785,39 +1113,101 @@ fun TheaterGestureOverlay(
                             },
                             contentDescription = if (isFullscreen) "退出全屏" else "全屏",
                             tint = Color.White,
-                            modifier = Modifier.size(22.dp),
+                            modifier = Modifier.size(21.dp),
                         )
                     }
                 }
             }
         }
 
-        // Transient gesture HUDs (brightness, volume, seek, skip, 2x speed hold)
-        AnimatedVisibility(
+        // 6. Transient gesture HUDs (brightness, volume, seek + storyboard frame, skip, speed boost)
+        androidx.compose.animation.AnimatedVisibility(
             visible = activeHud != null,
             enter = fadeIn() + scaleIn(initialScale = 0.94f),
             exit = fadeOut() + scaleOut(targetScale = 0.94f),
             modifier = Modifier.fillMaxSize(),
         ) {
             activeHud?.let { hud ->
-                TheaterGestureHudView(hud = hud)
+                val seekPreviewFrame = if (hud is TheaterGestureHud.Seek) {
+                    nearestStoryboardFrame(storyboardFrames, hud.targetSeconds)
+                } else {
+                    null
+                }
+                TheaterGestureHudView(
+                    hud = hud,
+                    seekPreviewFrame = seekPreviewFrame,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun TheaterGestureHudView(hud: TheaterGestureHud) {
+private fun ScrubStoryboardBubble(
+    targetSeconds: Double,
+    durationSeconds: Double,
+    frame: StoryboardFrame?,
+) {
+    val bubbleShape = RoundedCornerShape(16.dp)
+    val rimBrush = remember { theaterSpecularRimBrush() }
+
+    Column(
+        modifier = Modifier
+            .shadow(
+                elevation = 14.dp,
+                shape = bubbleShape,
+                ambientColor = Color.Black.copy(alpha = 0.50f),
+                spotColor = Color.Black.copy(alpha = 0.50f),
+            )
+            .clip(bubbleShape)
+            .background(TheaterGlassDarkFill)
+            .border(0.75.dp, rimBrush, bubbleShape)
+            .padding(6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (frame != null && !frame.bitmap.isRecycled) {
+            val img = remember(frame.bitmap) { frame.bitmap.asImageBitmap() }
+            Image(
+                bitmap = img,
+                contentDescription = Formatters.formatDuration(targetSeconds),
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .width(148.dp)
+                    .height(84.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black),
+            )
+        }
+        Text(
+            text = "${Formatters.formatDuration(targetSeconds)} / ${Formatters.formatDuration(durationSeconds)}",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+            ),
+            color = Color.White,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+    }
+}
+
+@Composable
+private fun TheaterGestureHudView(
+    hud: TheaterGestureHud,
+    seekPreviewFrame: StoryboardFrame? = null,
+) {
     val boxAlignment = if (hud is TheaterGestureHud.SpeedBoost) {
         Alignment.TopCenter
     } else {
         Alignment.Center
     }
+    val rimBrush = remember { theaterSpecularRimBrush() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(top = if (hud is TheaterGestureHud.SpeedBoost) 18.dp else 0.dp),
+            .padding(top = if (hud is TheaterGestureHud.SpeedBoost) 20.dp else 0.dp),
         contentAlignment = boxAlignment,
     ) {
         when (hud) {
@@ -825,6 +1215,7 @@ private fun TheaterGestureHudView(hud: TheaterGestureHud) {
                 VerticalMeterHud(
                     icon = Icons.Rounded.WbSunny,
                     fraction = hud.value,
+                    rimBrush = rimBrush,
                 )
             }
             is TheaterGestureHud.Volume -> {
@@ -836,19 +1227,34 @@ private fun TheaterGestureHudView(hud: TheaterGestureHud) {
                 VerticalMeterHud(
                     icon = icon,
                     fraction = hud.value,
+                    rimBrush = rimBrush,
                 )
             }
             is TheaterGestureHud.Seek -> {
                 val cardShape = RoundedCornerShape(18.dp)
                 Column(
                     modifier = Modifier
+                        .shadow(14.dp, cardShape, ambientColor = Color.Black.copy(alpha = 0.45f))
                         .clip(cardShape)
-                        .background(Color.Black.copy(alpha = 0.62f))
-                        .border(0.75.dp, Color.White.copy(alpha = 0.22f), cardShape)
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                        .background(TheaterGlassDarkFill)
+                        .border(0.75.dp, rimBrush, cardShape)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (seekPreviewFrame != null && !seekPreviewFrame.bitmap.isRecycled) {
+                        val img = remember(seekPreviewFrame.bitmap) { seekPreviewFrame.bitmap.asImageBitmap() }
+                        Image(
+                            bitmap = img,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .width(140.dp)
+                                .height(80.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.Black),
+                        )
+                    }
                     Text(
                         text = Formatters.formatDuration(hud.targetSeconds),
                         style = MaterialTheme.typography.titleLarge.copy(
@@ -870,9 +1276,10 @@ private fun TheaterGestureHudView(hud: TheaterGestureHud) {
             is TheaterGestureHud.Skip -> {
                 Row(
                     modifier = Modifier
+                        .shadow(10.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.42f))
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.62f))
-                        .border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                        .background(TheaterGlassDarkFill)
+                        .border(0.75.dp, rimBrush, CircleShape)
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -896,9 +1303,10 @@ private fun TheaterGestureHudView(hud: TheaterGestureHud) {
             is TheaterGestureHud.SpeedBoost -> {
                 Row(
                     modifier = Modifier
+                        .shadow(10.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.42f))
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.64f))
-                        .border(0.75.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                        .background(TheaterGlassDarkFill)
+                        .border(0.75.dp, rimBrush, CircleShape)
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -924,14 +1332,16 @@ private fun TheaterGestureHudView(hud: TheaterGestureHud) {
 private fun VerticalMeterHud(
     icon: ImageVector,
     fraction: Float,
+    rimBrush: Brush,
 ) {
     val clamped = fraction.coerceIn(0f, 1f)
     val cardShape = RoundedCornerShape(18.dp)
     Column(
         modifier = Modifier
+            .shadow(14.dp, cardShape, ambientColor = Color.Black.copy(alpha = 0.45f))
             .clip(cardShape)
-            .background(Color.Black.copy(alpha = 0.62f))
-            .border(0.75.dp, Color.White.copy(alpha = 0.22f), cardShape)
+            .background(TheaterGlassDarkFill)
+            .border(0.75.dp, rimBrush, cardShape)
             .padding(horizontal = 18.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -963,19 +1373,74 @@ private fun VerticalMeterHud(
 }
 
 @Composable
+private fun TheaterGlassPillGroup(
+    content: @Composable RowScope.() -> Unit,
+) {
+    val rimBrush = remember { theaterSpecularRimBrush() }
+    Row(
+        modifier = Modifier
+            .shadow(
+                elevation = 8.dp,
+                shape = CircleShape,
+                ambientColor = Color.Black.copy(alpha = 0.36f),
+                spotColor = Color.Black.copy(alpha = 0.36f),
+            )
+            .clip(CircleShape)
+            .background(TheaterGlassFill)
+            .border(0.75.dp, rimBrush, CircleShape)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+@Composable
+private fun TheaterInlineGlassAction(
+    onClick: () -> Unit,
+    content: @Composable RowScope.() -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+@Composable
+private fun TheaterGlassHairlineDivider() {
+    Box(
+        modifier = Modifier
+            .width(0.6.dp)
+            .height(14.dp)
+            .background(Color.White.copy(alpha = 0.20f)),
+    )
+}
+
+@Composable
 internal fun TheaterGlassCircleButton(
-    size: androidx.compose.ui.unit.Dp,
-    tint: Color = Color.Black.copy(alpha = 0.38f),
+    size: Dp,
+    tint: Color = TheaterGlassFill,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val rimBrush = remember { theaterSpecularRimBrush() }
     Box(
         modifier = Modifier
             .size(size)
+            .shadow(
+                elevation = 8.dp,
+                shape = CircleShape,
+                ambientColor = Color.Black.copy(alpha = 0.36f),
+                spotColor = Color.Black.copy(alpha = 0.36f),
+            )
             .clip(CircleShape)
-            .background(tint)
-            .border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-            .clickable(onClick = onClick),
+            .background(if (enabled) tint else Color.Black.copy(alpha = 0.26f))
+            .border(0.8.dp, rimBrush, CircleShape)
+            .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         content()
@@ -984,15 +1449,22 @@ internal fun TheaterGlassCircleButton(
 
 @Composable
 internal fun TheaterGlassCapsuleButton(
-    tint: Color = Color.Black.copy(alpha = 0.38f),
+    tint: Color = TheaterGlassFill,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val rimBrush = remember { theaterSpecularRimBrush() }
     Row(
         modifier = Modifier
+            .shadow(
+                elevation = 8.dp,
+                shape = CircleShape,
+                ambientColor = Color.Black.copy(alpha = 0.34f),
+                spotColor = Color.Black.copy(alpha = 0.34f),
+            )
             .clip(CircleShape)
             .background(tint)
-            .border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+            .border(0.75.dp, rimBrush, CircleShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1002,10 +1474,12 @@ internal fun TheaterGlassCapsuleButton(
 }
 
 internal fun formatRateLabel(rate: Float): String = when {
-    abs(rate - 1.0f) < 0.01f -> "1.0×"
-    abs(rate - 2.0f) < 0.01f -> "2.0×"
     abs(rate - 0.5f) < 0.01f -> "0.5×"
+    abs(rate - 1.0f) < 0.01f -> "1.0×"
     abs(rate - 1.5f) < 0.01f -> "1.5×"
+    abs(rate - 2.0f) < 0.01f -> "2.0×"
+    abs(rate - 2.5f) < 0.01f -> "2.5×"
+    abs(rate - 3.0f) < 0.01f -> "3.0×"
     else -> String.format(Locale.US, "%.2f×", rate)
 }
 
@@ -1038,18 +1512,29 @@ private fun setWindowBrightness(activity: Activity?, value: Float) {
     window.attributes = lp
 }
 
+internal fun resetWindowBrightness(activity: Activity?) {
+    val window = activity?.window ?: return
+    val lp = window.attributes
+    if (lp.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+        lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        window.attributes = lp
+    }
+}
+
 private fun currentMediaVolumeFraction(audioManager: AudioManager?): Float {
     if (audioManager == null) return 0.5f
-    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-    val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
-    return curVol.toFloat() / maxVol.toFloat()
+    return runCatching {
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
+        curVol.toFloat() / maxVol.toFloat()
+    }.getOrDefault(0.5f)
 }
 
 private fun setMediaVolumeFraction(audioManager: AudioManager?, fraction: Float) {
     if (audioManager == null) return
-    val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-    val target = (fraction.coerceIn(0f, 1f) * maxVol.toFloat()).roundToInt().coerceIn(0, maxVol)
     runCatching {
+        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val target = (fraction.coerceIn(0f, 1f) * maxVol.toFloat()).roundToInt().coerceIn(0, maxVol)
         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
     }
 }

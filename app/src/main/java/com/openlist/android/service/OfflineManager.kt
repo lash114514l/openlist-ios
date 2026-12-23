@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
 import com.openlist.android.core.crypt.CiphertextBlockStore
 import com.openlist.android.core.crypt.RcloneCryptEngine
 import com.openlist.android.core.model.ActiveDownloadTask
@@ -56,11 +57,12 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Manages offline media downloads, pause/resume persistence, HTTP Range resumption,
  * zero-bandwidth Stream-to-Offline Crypt promotion, disk-to-disk Rclone decryption,
- * and MediaStore gallery export.
+ * [FileProvider] content URI generation, and MediaStore gallery export.
  */
 class OfflineManager(
     private val context: Context,
@@ -160,7 +162,7 @@ class OfflineManager(
         }
 
         if (validRecords.size != loadedRecords.size) {
-            persistRecords(validRecords)
+            persistCurrentRecords()
         }
         AppLogger.i(
             "Offline",
@@ -182,6 +184,11 @@ class OfflineManager(
     }
 
     fun localFile(record: OfflineFileRecord): File = File(rootDir, record.localFileName)
+
+    fun contentUri(file: File): Uri =
+        FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", file)
+
+    fun contentUri(record: OfflineFileRecord): Uri = contentUri(localFile(record))
 
     fun isDownloaded(serverId: String, path: String): Boolean =
         localFile(serverId, path) != null
@@ -214,40 +221,17 @@ class OfflineManager(
         val jobId = existingPaused?.jobId ?: UUID.randomUUID().toString()
         val ext = resolveExtension(item.name, item.isVideo)
 
-        removePausedRecord(id)
-
-        val initialTask = ActiveDownloadTask(
-            id = id,
-            jobId = jobId,
-            name = item.name,
-            isVideo = item.isVideo,
-            progress = computeProgress(existingPaused?.bytesWritten ?: 0L, item.size),
-            bytesWritten = existingPaused?.bytesWritten ?: 0L,
-            totalBytes = maxOf(item.size, existingPaused?.totalBytes ?: 0L),
-        )
-        upsertActiveTask(initialTask)
-
         val effectivePassword = folderPassword.ifEmpty {
             appState.folderPassword(server.id, normalizedPath)
         }
 
-        val job = scope.launch(Dispatchers.IO) {
-            runPlaintextDownload(
-                id = id,
-                jobId = jobId,
-                server = server,
-                normalizedPath = normalizedPath,
-                name = item.name,
-                fileExtension = ext,
-                isVideo = item.isVideo,
-                isImage = item.isImage,
-                expectedSize = item.size,
-                sign = item.sign,
-                folderPassword = effectivePassword,
-            )
+        val entryRef = AtomicReference<RunningJobEntry?>()
+        val job = scope.launch(context = Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val entry = entryRef.get() ?: return@launch
+            runPlaintextDownload(id = id, entry = entry)
         }
 
-        activeJobs[id] = RunningJobEntry(
+        val entry = RunningJobEntry(
             job = job,
             jobId = jobId,
             server = server,
@@ -261,6 +245,25 @@ class OfflineManager(
             folderPassword = effectivePassword,
             sign = item.sign,
         )
+        entryRef.set(entry)
+        if (activeJobs.putIfAbsent(id, entry) != null) {
+            job.cancel()
+            return
+        }
+
+        removePausedRecord(id)
+
+        val initialTask = ActiveDownloadTask(
+            id = id,
+            jobId = jobId,
+            name = item.name,
+            isVideo = item.isVideo,
+            progress = computeProgress(existingPaused?.bytesWritten ?: 0L, item.size),
+            bytesWritten = existingPaused?.bytesWritten ?: 0L,
+            totalBytes = maxOf(item.size, existingPaused?.totalBytes ?: 0L),
+        )
+        upsertActiveTask(initialTask)
+        job.start()
 
         AppLogger.i("Offline", "Enqueued download name=${item.name} path=$normalizedPath")
     }
@@ -281,37 +284,20 @@ class OfflineManager(
         val existingPaused = _pausedTasks.value.firstOrNull { it.id == id }
         val jobId = existingPaused?.jobId ?: UUID.randomUUID().toString()
         val ext = resolveExtension(item.name, item.isVideo)
+        val resumeLocalDecrypt = existingPaused?.isLocalDecrypt == true
 
-        removePausedRecord(id)
-
-        val initialTask = ActiveDownloadTask(
-            id = id,
-            jobId = jobId,
-            name = item.name,
-            isVideo = item.isVideo,
-            progress = computeProgress(existingPaused?.bytesWritten ?: 0L, item.size),
-            bytesWritten = existingPaused?.bytesWritten ?: 0L,
-            totalBytes = maxOf(item.size, existingPaused?.totalBytes ?: 0L),
-            isDecrypting = existingPaused?.isLocalDecrypt == true,
-        )
-        upsertActiveTask(initialTask)
-
-        val job = scope.launch(Dispatchers.IO) {
+        val entryRef = AtomicReference<RunningJobEntry?>()
+        val job = scope.launch(context = Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val entry = entryRef.get() ?: return@launch
             runCryptDirectDownload(
                 id = id,
-                jobId = jobId,
+                entry = entry,
                 cryptContext = cryptContext,
-                normalizedPath = normalizedPath,
-                name = item.name,
-                fileExtension = ext,
-                isVideo = item.isVideo,
-                isImage = item.isImage,
-                expectedSize = item.size,
-                resumeLocalDecrypt = existingPaused?.isLocalDecrypt == true,
+                resumeLocalDecrypt = resumeLocalDecrypt,
             )
         }
 
-        activeJobs[id] = RunningJobEntry(
+        val entry = RunningJobEntry(
             job = job,
             jobId = jobId,
             server = server,
@@ -324,8 +310,28 @@ class OfflineManager(
             cryptProfileId = cryptContext.profile.id,
             folderPassword = "",
             sign = item.sign,
-            isLocalDecrypt = existingPaused?.isLocalDecrypt == true,
+            isLocalDecrypt = resumeLocalDecrypt,
         )
+        entryRef.set(entry)
+        if (activeJobs.putIfAbsent(id, entry) != null) {
+            job.cancel()
+            return
+        }
+
+        removePausedRecord(id)
+
+        val initialTask = ActiveDownloadTask(
+            id = id,
+            jobId = jobId,
+            name = item.name,
+            isVideo = item.isVideo,
+            progress = computeProgress(existingPaused?.bytesWritten ?: 0L, item.size),
+            bytesWritten = existingPaused?.bytesWritten ?: 0L,
+            totalBytes = maxOf(item.size, existingPaused?.totalBytes ?: 0L),
+            isDecrypting = resumeLocalDecrypt,
+        )
+        upsertActiveTask(initialTask)
+        job.start()
 
         AppLogger.i("Offline", "Enqueued Crypt direct download name=${item.name} path=$normalizedPath")
     }
@@ -419,7 +425,7 @@ class OfflineManager(
         removeActiveTask(id)
         removePausedRecord(id)
 
-        if (jobId != null) {
+        if (entry == null && jobId != null) {
             scope.launch(Dispatchers.IO) {
                 cleanupTempFiles(jobId)
             }
@@ -429,19 +435,18 @@ class OfflineManager(
 
     fun deleteRecord(id: String) {
         var fileToDelete: File? = null
-        val updated: List<OfflineFileRecord>
         synchronized(stateLock) {
             val existing = _records.value.firstOrNull { it.id == id }
             if (existing != null) {
                 fileToDelete = File(rootDir, existing.localFileName)
             }
-            updated = _records.value.filterNot { it.id == id }
+            val updated = _records.value.filterNot { it.id == id }
             _records.value = updated
             rebuildFastPathMapLocked(updated)
         }
         scope.launch(Dispatchers.IO) {
             runCatching { fileToDelete?.takeIf { it.exists() }?.delete() }
-            persistRecords(updated)
+            persistCurrentRecords()
         }
     }
 
@@ -464,8 +469,8 @@ class OfflineManager(
             runCatching { child.deleteRecursively() }
         }
         ensureDirectories()
-        persistRecords(emptyList())
-        persistPaused(emptyList())
+        persistCurrentRecords()
+        persistCurrentPaused()
         AppLogger.i("Offline", "Cleared all offline files and pending tasks")
     }
 
@@ -589,17 +594,19 @@ class OfflineManager(
 
     private suspend fun runPlaintextDownload(
         id: String,
-        jobId: String,
-        server: ServerConfig,
-        normalizedPath: String,
-        name: String,
-        fileExtension: String,
-        isVideo: Boolean,
-        isImage: Boolean,
-        expectedSize: Long,
-        sign: String,
-        folderPassword: String,
+        entry: RunningJobEntry,
     ) {
+        val jobId = entry.jobId
+        val server = entry.server
+        val normalizedPath = entry.path
+        val name = entry.name
+        val fileExtension = entry.fileExtension
+        val isVideo = entry.isVideo
+        val isImage = entry.isImage
+        val expectedSize = entry.expectedSize
+        val sign = entry.sign
+        val folderPassword = entry.folderPassword
+
         val partFile = File(partDir, "$jobId.part")
         val finalFileName = makeLocalFileName(id, fileExtension)
         val finalFile = File(rootDir, finalFileName)
@@ -618,6 +625,8 @@ class OfflineManager(
 
             val headers = api.authHeadersForUrl(resolvedUrl)
             val effectiveExpected = maxOf(expectedSize, info?.size ?: 0L)
+            val existingPartLen = if (partFile.exists() && partFile.isFile) partFile.length() else 0L
+            ensureDiskSpace(maxOf(0L, effectiveExpected - existingPartLen), "下载 $name")
 
             val downloadedBytes = streamWithRangeResume(
                 id = id,
@@ -641,25 +650,29 @@ class OfflineManager(
                 sizeBytes = finalFile.length().takeIf { it > 0L } ?: downloadedBytes,
             )
         } catch (ce: CancellationException) {
-            handleJobCancellation(id, jobId)
+            handleJobCancellation(id, entry)
             throw ce
         } catch (ex: Exception) {
-            handleJobFailure(
-                id = id,
-                jobId = jobId,
-                server = server,
-                path = normalizedPath,
-                name = name,
-                fileExtension = fileExtension,
-                isVideo = isVideo,
-                isImage = isImage,
-                expectedSize = expectedSize,
-                cryptProfileId = null,
-                isLocalDecrypt = false,
-                error = ex,
-            )
+            if (entry.pausedByUser || entry.cancelledByUser) {
+                handleJobCancellation(id, entry)
+            } else {
+                handleJobFailure(
+                    id = id,
+                    jobId = jobId,
+                    server = server,
+                    path = normalizedPath,
+                    name = name,
+                    fileExtension = fileExtension,
+                    isVideo = isVideo,
+                    isImage = isImage,
+                    expectedSize = expectedSize,
+                    cryptProfileId = null,
+                    isLocalDecrypt = false,
+                    error = ex,
+                )
+            }
         } finally {
-            activeJobs.remove(id)
+            activeJobs.remove(id, entry)
         }
     }
 
@@ -669,17 +682,19 @@ class OfflineManager(
 
     private suspend fun runCryptDirectDownload(
         id: String,
-        jobId: String,
+        entry: RunningJobEntry,
         cryptContext: CryptDirectContext,
-        normalizedPath: String,
-        name: String,
-        fileExtension: String,
-        isVideo: Boolean,
-        isImage: Boolean,
-        expectedSize: Long,
         resumeLocalDecrypt: Boolean,
     ) {
+        val jobId = entry.jobId
         val server = cryptContext.server
+        val normalizedPath = entry.path
+        val name = entry.name
+        val fileExtension = entry.fileExtension
+        val isVideo = entry.isVideo
+        val isImage = entry.isImage
+        val expectedSize = entry.expectedSize
+
         val encFile = File(encTempDir, "$jobId.enc")
         val finalFileName = makeLocalFileName(id, fileExtension)
         val finalFile = File(rootDir, finalFileName)
@@ -702,6 +717,14 @@ class OfflineManager(
             var promotedFromCache = false
 
             if (needCiphertextFetch) {
+                val expectedEncryptedSize = if (expectedSize > 0L) {
+                    engine.encryptedSize(expectedSize)
+                } else {
+                    0L
+                }
+                val existingEncLen = if (encFile.exists() && encFile.isFile) encFile.length() else 0L
+                ensureDiskSpace(maxOf(0L, expectedEncryptedSize - existingEncLen), "下载加密文件 $name")
+
                 // Fast-path: Stream-to-Offline Promotion (ZERO network bytes!)
                 val cachedMeta = blockStore.loadMeta(fileKey)
                 if (cachedMeta?.isComplete == true) {
@@ -709,6 +732,7 @@ class OfflineManager(
                     try {
                         val completeCt = blockStore.completeCiphertextFile(fileKey)
                         if (pinned && completeCt != null && completeCt.exists()) {
+                            ensureDiskSpace(completeCt.length(), "复制加密缓存 $name")
                             copyFileCancellable(completeCt, encFile)
                             promotedFromCache = true
                             AppLogger.i(
@@ -724,11 +748,6 @@ class OfflineManager(
                 }
 
                 if (!promotedFromCache) {
-                    val expectedEncryptedSize = if (expectedSize > 0L) {
-                        engine.encryptedSize(expectedSize)
-                    } else {
-                        0L
-                    }
                     downloadCryptCiphertextWithRefresh(
                         id = id,
                         cryptContext = cryptContext,
@@ -741,8 +760,10 @@ class OfflineManager(
             }
 
             // Disk-to-disk Rclone Crypt decryption
-            activeJobs[id]?.isLocalDecrypt = true
+            entry.isLocalDecrypt = true
             val plaintextExpected = engine.decryptedSize(encFile.length()) ?: expectedSize
+            ensureDiskSpace(plaintextExpected, "解密离线文件 $name")
+
             updateActiveTask(id) { task ->
                 task.copy(
                     isDecrypting = true,
@@ -759,8 +780,7 @@ class OfflineManager(
                 sourceFile = encFile,
                 destFile = finalFile,
                 shouldStop = {
-                    val entry = activeJobs[id]
-                    !jobCtx.isActive || entry?.pausedByUser == true || entry?.cancelledByUser == true
+                    !jobCtx.isActive || entry.pausedByUser || entry.cancelledByUser
                 },
                 onProgress = { written, total ->
                     val now = System.currentTimeMillis()
@@ -794,26 +814,29 @@ class OfflineManager(
                 sizeBytes = finalFile.length().takeIf { it > 0L } ?: decryptedBytes,
             )
         } catch (ce: CancellationException) {
-            handleJobCancellation(id, jobId)
+            handleJobCancellation(id, entry)
             throw ce
         } catch (ex: Exception) {
-            val isLocalDecryptStage = activeJobs[id]?.isLocalDecrypt == true
-            handleJobFailure(
-                id = id,
-                jobId = jobId,
-                server = server,
-                path = normalizedPath,
-                name = name,
-                fileExtension = fileExtension,
-                isVideo = isVideo,
-                isImage = isImage,
-                expectedSize = expectedSize,
-                cryptProfileId = cryptContext.profile.id,
-                isLocalDecrypt = isLocalDecryptStage,
-                error = ex,
-            )
+            if (entry.pausedByUser || entry.cancelledByUser) {
+                handleJobCancellation(id, entry)
+            } else {
+                handleJobFailure(
+                    id = id,
+                    jobId = jobId,
+                    server = server,
+                    path = normalizedPath,
+                    name = name,
+                    fileExtension = fileExtension,
+                    isVideo = isVideo,
+                    isImage = isImage,
+                    expectedSize = expectedSize,
+                    cryptProfileId = cryptContext.profile.id,
+                    isLocalDecrypt = entry.isLocalDecrypt,
+                    error = ex,
+                )
+            }
         } finally {
-            activeJobs.remove(id)
+            activeJobs.remove(id, entry)
         }
     }
 
@@ -1002,6 +1025,11 @@ class OfflineManager(
                     expectedSize > 0L -> expectedSize
                     else -> 0L
                 }
+                val expectedResponseEnd = when {
+                    bodyLen > 0L -> baseOffset + bodyLen
+                    totalFromRange != null && totalFromRange > 0L -> totalFromRange
+                    else -> 0L
+                }
 
                 var written = baseOffset
                 var lastSampleTimeNs = System.nanoTime()
@@ -1053,6 +1081,12 @@ class OfflineManager(
                         }
                         output.flush()
                     }
+                }
+
+                if (expectedResponseEnd > 0L && written < expectedResponseEnd) {
+                    throw IOException(
+                        "下载连接提前中断 ($written / $expectedResponseEnd 字节)，请重试继续断点续传",
+                    )
                 }
 
                 completedNormally.set(true)
@@ -1110,18 +1144,17 @@ class OfflineManager(
             _pausedTasks.value = updatedPaused
         }
 
-        persistRecords(updatedRecords)
-        persistPaused(updatedPaused)
+        persistCurrentRecords()
+        persistCurrentPaused()
         postCompletionNotificationIfEnabled(name, sizeBytes)
         AppLogger.i("Offline", "Completed offline download name=$name size=$sizeBytes")
     }
 
-    private fun handleJobCancellation(id: String, jobId: String) {
-        val entry = activeJobs[id]
-        if (entry?.cancelledByUser == true) {
-            cleanupTempFiles(jobId)
+    private fun handleJobCancellation(id: String, entry: RunningJobEntry) {
+        if (entry.cancelledByUser) {
+            cleanupTempFiles(entry.jobId)
             removeActiveTask(id)
-        } else if (entry?.pausedByUser == true) {
+        } else if (entry.pausedByUser) {
             removeActiveTask(id)
         } else {
             removeActiveTask(id)
@@ -1199,27 +1232,25 @@ class OfflineManager(
     }
 
     private fun upsertPausedRecord(record: PausedDownloadRecord) {
-        val updated: List<PausedDownloadRecord>
         synchronized(stateLock) {
-            updated = listOf(record) + _pausedTasks.value.filterNot { it.id == record.id }
+            val updated = listOf(record) + _pausedTasks.value.filterNot { it.id == record.id }
             _pausedTasks.value = updated
         }
-        scope.launch(Dispatchers.IO) { persistPaused(updated) }
+        scope.launch(Dispatchers.IO) { persistCurrentPaused() }
     }
 
     private fun removePausedRecord(id: String) {
         var changed = false
-        val updated: List<PausedDownloadRecord>
         synchronized(stateLock) {
             val prev = _pausedTasks.value
-            updated = prev.filterNot { it.id == id }
+            val updated = prev.filterNot { it.id == id }
             if (updated.size != prev.size) {
                 _pausedTasks.value = updated
                 changed = true
             }
         }
         if (changed) {
-            scope.launch(Dispatchers.IO) { persistPaused(updated) }
+            scope.launch(Dispatchers.IO) { persistCurrentPaused() }
         }
     }
 
@@ -1230,22 +1261,56 @@ class OfflineManager(
         }
     }
 
+    private fun persistCurrentRecords() {
+        synchronized(persistLock) {
+            val snapshot = synchronized(stateLock) { _records.value }
+            persistRecordsLocked(snapshot)
+        }
+    }
+
+    private fun persistCurrentPaused() {
+        synchronized(persistLock) {
+            val snapshot = synchronized(stateLock) { _pausedTasks.value }
+            persistPausedLocked(snapshot)
+        }
+    }
+
     private fun persistRecords(list: List<OfflineFileRecord>) {
         synchronized(persistLock) {
-            ensureDirectories()
-            writeTextAtomically(
-                indexFile,
-                json.encodeToString(ListSerializer(OfflineFileRecord.serializer()), list),
-            )
+            persistRecordsLocked(list)
         }
     }
 
     private fun persistPaused(list: List<PausedDownloadRecord>) {
         synchronized(persistLock) {
-            ensureDirectories()
-            writeTextAtomically(
-                pausedFile,
-                json.encodeToString(ListSerializer(PausedDownloadRecord.serializer()), list),
+            persistPausedLocked(list)
+        }
+    }
+
+    private fun persistRecordsLocked(list: List<OfflineFileRecord>) {
+        ensureDirectories()
+        writeTextAtomically(
+            indexFile,
+            json.encodeToString(ListSerializer(OfflineFileRecord.serializer()), list),
+        )
+    }
+
+    private fun persistPausedLocked(list: List<PausedDownloadRecord>) {
+        ensureDirectories()
+        writeTextAtomically(
+            pausedFile,
+            json.encodeToString(ListSerializer(PausedDownloadRecord.serializer()), list),
+        )
+    }
+
+    private fun ensureDiskSpace(requiredBytes: Long, stageLabel: String) {
+        if (requiredBytes <= 0L) return
+        val usable = runCatching { rootDir.usableSpace }.getOrDefault(0L)
+        if (usable <= 0L) return
+        val needed = requiredBytes + MIN_FREE_DISK_RESERVE_BYTES
+        if (usable < needed) {
+            throw IOException(
+                "存储空间不足，无法$stageLabel（需要约 ${Formatters.formatBytes(requiredBytes)}，剩余 ${Formatters.formatBytes(usable)}）",
             )
         }
     }
@@ -1386,6 +1451,7 @@ class OfflineManager(
         private const val PROGRESS_EMIT_INTERVAL_NS: Long = 150_000_000L
         private const val EMA_PREVIOUS_WEIGHT: Double = 0.65
         private const val EMA_CURRENT_WEIGHT: Double = 0.35
+        private const val MIN_FREE_DISK_RESERVE_BYTES: Long = 64L * 1024L * 1024L
         private const val NOTIFICATION_CHANNEL_ID: String = "openlist_offline_downloads"
     }
 }

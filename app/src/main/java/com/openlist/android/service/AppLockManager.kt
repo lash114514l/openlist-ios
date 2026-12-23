@@ -61,6 +61,7 @@ class AppLockManager(
         _isLocked.value = enabled
         if (!enabled) {
             _isPrivacyShieldActive.value = false
+            _isAuthenticating.value = false
             _authError.value = null
         }
         updatePrivacyFlagIfChanged()
@@ -104,6 +105,7 @@ class AppLockManager(
     fun lockNow() {
         _isLocked.value = true
         _isPrivacyShieldActive.value = false
+        _isAuthenticating.value = false
         _authError.value = null
         updatePrivacyFlagIfChanged()
         try {
@@ -113,12 +115,16 @@ class AppLockManager(
         }
     }
 
-    fun unlockForTest() {
+    fun markUnlockedFromDeviceCredential() {
         _isLocked.value = false
         _isPrivacyShieldActive.value = false
         _isAuthenticating.value = false
         _authError.value = null
         updatePrivacyFlagIfChanged()
+    }
+
+    fun unlockForTest() {
+        markUnlockedFromDeviceCredential()
     }
 
     fun clearError() {

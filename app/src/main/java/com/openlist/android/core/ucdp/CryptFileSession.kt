@@ -392,7 +392,7 @@ class CryptFileSession(
         while (offset < meta.plaintextSize) {
             currentCoroutineContext().ensureActive()
             val end = minOf(meta.plaintextSize - 1L, offset + DOWNLOAD_CHUNK_BYTES - 1L)
-            val chunk = readDecryptedRange(offset, end, updateSequentialCursor = true)
+            val chunk = readDecryptedRange(offset, end, updateSequentialCursor = false)
             if (chunk.isEmpty()) break
             System.arraycopy(chunk, 0, output, offset.toInt(), chunk.size)
             offset += chunk.size.toLong()
@@ -446,9 +446,6 @@ class CryptFileSession(
             }
         } catch (t: Throwable) {
             runCatching { if (tempFile.exists()) tempFile.delete() }
-            if (!completed) {
-                runCatching { if (destFile.exists()) destFile.delete() }
-            }
             throw t
         } finally {
             if (!completed) {
@@ -614,13 +611,26 @@ class CryptFileSession(
         rejectFull200: Boolean,
     ): BoundedFetchResult {
         var refreshedLinkOnce = false
+        var forceRefreshNext = false
         var transientAttempt = 0
 
         while (true) {
             currentCoroutineContext().ensureActive()
-            val link = resolveDirectLink(forceRefresh = false)
-            val requestHeaders = LinkedHashMap<String, String>(link.flatHeaders.size + 1).apply {
-                putAll(link.flatHeaders)
+            val link = resolveDirectLink(forceRefresh = forceRefreshNext)
+            forceRefreshNext = false
+
+            val requestHeaders = LinkedHashMap<String, String>(link.flatHeaders.size + 2).apply {
+                for ((k, v) in link.flatHeaders) {
+                    if (!k.equals("Range", ignoreCase = true)) {
+                        put(k, v)
+                    }
+                }
+                if (context.adminToken.isNotEmpty() &&
+                    PathUtils.isSameOrigin(link.url, normalizedServerBase) &&
+                    keys.none { it.equals("Authorization", ignoreCase = true) }
+                ) {
+                    put("Authorization", context.adminToken)
+                }
                 put("Range", "bytes=$rangeStart-$rangeEndInclusive")
             }
 
@@ -635,6 +645,12 @@ class CryptFileSession(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: BoundedFetchException) {
+                if (!refreshedLinkOnce) {
+                    refreshedLinkOnce = true
+                    forceRefreshNext = true
+                    directLinkCache.remove(directLinkKey)
+                    continue
+                }
                 throw e
             } catch (e: IOException) {
                 if (transientAttempt < MAX_TRANSIENT_RETRIES) {
@@ -647,8 +663,8 @@ class CryptFileSession(
 
             if (isExpiredLinkResponse(result) && !refreshedLinkOnce) {
                 refreshedLinkOnce = true
+                forceRefreshNext = true
                 directLinkCache.remove(directLinkKey)
-                resolveDirectLink(forceRefresh = true)
                 continue
             }
 
@@ -745,14 +761,13 @@ class CryptFileSession(
             if (desiredBlocks <= 0) return
 
             prefetchEnd = minOf(meta.totalBlocks - 1L, nextBlock + desiredBlocks.toLong() - 1L)
-            if (prefetchEnd <= activeReadAheadEndBlock && readAheadJob?.isActive == true) {
-                return
-            }
-            activeReadAheadEndBlock = prefetchEnd
         }
 
         synchronized(prefetchJobLock) {
-            if (readAheadJob?.isActive == true) return
+            val active = readAheadJob?.isActive == true
+            if (active && prefetchEnd <= activeReadAheadEndBlock) return
+            if (active) return
+            activeReadAheadEndBlock = prefetchEnd
             readAheadJob = backgroundScope.launch {
                 runCatching {
                     loadPlaintextBlocks(meta, nextBlock, prefetchEnd)

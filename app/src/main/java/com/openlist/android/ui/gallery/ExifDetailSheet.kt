@@ -36,12 +36,14 @@ import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,13 +58,17 @@ import androidx.compose.ui.unit.dp
 import com.openlist.android.core.model.OpenListObject
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.ImageExifInfo
-import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.IosGreenDark
-import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSystemBlueDark
 import com.openlist.android.ui.theme.IosTealDark
 import com.openlist.android.ui.theme.LocalOpenListColors
+import com.openlist.android.ui.theme.OpenListTheme
 import java.util.Locale
+
+private val DarkGlassSheetBg = Color(0xF2121318)
+private val DarkGlassPanelBg = Color(0xEB111218)
+private val DarkGlassCardBg = Color(0x1CFFFFFF)
+private val DarkGlassHairline = Color(0x22FFFFFF)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,28 +82,62 @@ fun ExifDetailSheet(
     onFeedback: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
-    val colors = LocalOpenListColors.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    OpenListTheme(darkTheme = true) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val topRimBrush = remember {
+            Brush.horizontalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.08f),
+                    Color.White.copy(alpha = 0.34f),
+                    Color.White.copy(alpha = 0.08f),
+                ),
+            )
+        }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.cardBackground,
-        contentColor = colors.label,
-    ) {
-        ExifDetailContent(
-            filePath = filePath,
-            item = item,
-            exif = exif,
-            decodedDimensions = decodedDimensions,
-            directUrl = directUrl,
-            isCrypt = isCrypt,
-            onFeedback = onFeedback,
-            includeHeader = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding(),
-        )
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+            containerColor = DarkGlassSheetBg,
+            contentColor = Color.White,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            dragHandle = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.75.dp)
+                            .background(topRimBrush),
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(38.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.32f)),
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+            },
+        ) {
+            ExifDetailContent(
+                filePath = filePath,
+                item = item,
+                exif = exif,
+                decodedDimensions = decodedDimensions,
+                directUrl = directUrl,
+                isCrypt = isCrypt,
+                onFeedback = onFeedback,
+                includeHeader = true,
+                onDismissAction = onDismiss,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+            )
+        }
     }
 }
 
@@ -117,96 +157,110 @@ fun ExifInspectorPanel(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val colors = LocalOpenListColors.current
-    val rimBrush = Brush.verticalGradient(
-        colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
-    )
+    OpenListTheme(darkTheme = true) {
+        val rimBrush = remember {
+            Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.36f),
+                    Color.White.copy(alpha = 0.14f),
+                    Color.White.copy(alpha = 0.06f),
+                ),
+            )
+        }
+        val closeRimBrush = remember {
+            Brush.linearGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = 0.40f),
+                    Color.White.copy(alpha = 0.10f),
+                ),
+            )
+        }
 
-    Row(
-        modifier = modifier
-            .width(340.dp)
-            .fillMaxHeight()
-            .background(Color(0xEB14151A))
-            .background(colors.glassSurface),
-    ) {
-        // Leading specular hairline divider separating the docked inspector from the canvas
-        Box(
-            modifier = Modifier
-                .width(0.75.dp)
+        Row(
+            modifier = modifier
+                .width(348.dp)
                 .fillMaxHeight()
-                .background(rimBrush),
-        )
-
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight(),
+                .background(DarkGlassPanelBg),
         ) {
-            // Sticky Inspector Header with close button
-            Row(
+            // Leading specular hairline divider separating the docked inspector from the canvas
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Info,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(20.dp),
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "图片信息与 EXIF",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = colors.label,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = item.name,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.secondaryLabel,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.12f))
-                        .border(0.6.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "关闭检查器",
-                        tint = Color.White,
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
-            }
+                    .width(0.75.dp)
+                    .fillMaxHeight()
+                    .background(rimBrush),
+            )
 
-            IosHairlineDivider(startIndent = 0.dp)
-
-            ExifDetailContent(
-                filePath = filePath,
-                item = item,
-                exif = exif,
-                decodedDimensions = decodedDimensions,
-                directUrl = directUrl,
-                isCrypt = isCrypt,
-                onFeedback = onFeedback,
-                includeHeader = false,
+            Column(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth()
-                    .navigationBarsPadding(),
-            )
+                    .fillMaxHeight(),
+            ) {
+                // Sticky Inspector Header with Liquid Glass close pill
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = null,
+                        tint = IosSystemBlueDark,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "图片信息与 EXIF",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = item.name,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.65f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .border(0.75.dp, closeRimBrush, CircleShape)
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭检查器",
+                            tint = Color.White,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = DarkGlassHairline)
+
+                ExifDetailContent(
+                    filePath = filePath,
+                    item = item,
+                    exif = exif,
+                    decodedDimensions = decodedDimensions,
+                    directUrl = directUrl,
+                    isCrypt = isCrypt,
+                    onFeedback = onFeedback,
+                    includeHeader = false,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
+                )
+            }
         }
     }
 }
@@ -222,9 +276,18 @@ fun ExifDetailContent(
     onFeedback: (String) -> Unit = {},
     includeHeader: Boolean = true,
     modifier: Modifier = Modifier,
+    onDismissAction: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val colors = LocalOpenListColors.current
+    val primaryText = Color.White
+    val secondaryText = Color.White.copy(alpha = 0.68f)
+
+    fun copyToClipboard(label: String, text: String) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
+        onFeedback("已复制$label")
+    }
 
     val effectiveWidth = exif?.width ?: decodedDimensions?.first
     val effectiveHeight = exif?.height ?: decodedDimensions?.second
@@ -238,11 +301,11 @@ fun ExifDetailContent(
         modifier = modifier
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
-            .padding(top = if (includeHeader) 0.dp else 14.dp, bottom = 24.dp),
+            .padding(top = if (includeHeader) 2.dp else 14.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         if (includeHeader) {
-            // Sheet Header
+            // Sheet Header matching iOS `ImageGalleryView` info sheet header + 完成 pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -258,14 +321,35 @@ fun ExifDetailContent(
                     Text(
                         text = "图片信息与 EXIF",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = colors.label,
+                        color = primaryText,
                     )
                     Text(
                         text = item.name,
                         style = MaterialTheme.typography.labelMedium,
-                        color = colors.secondaryLabel,
+                        color = secondaryText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (onDismissAction != null) {
+                    val doneRim = remember {
+                        Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.36f),
+                                Color.White.copy(alpha = 0.10f),
+                            ),
+                        )
+                    }
+                    Text(
+                        text = "完成",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = Color.White,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .border(0.75.dp, doneRim, CircleShape)
+                            .clickable(onClick = onDismissAction)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
                     )
                 }
             }
@@ -295,23 +379,28 @@ fun ExifDetailContent(
                 }
             }
             rows.forEachIndexed { idx, (label, value) ->
-                ExifKeyValueRow(label = label, value = value)
+                val isCopyable = label == "路径" || label == "文件名"
+                ExifKeyValueRow(
+                    label = label,
+                    value = value,
+                    onClick = if (isCopyable) {
+                        { copyToClipboard(label, value) }
+                    } else {
+                        null
+                    },
+                )
                 if (idx < rows.lastIndex) {
-                    IosHairlineDivider()
+                    HorizontalDivider(thickness = 0.5.dp, color = DarkGlassHairline)
                 }
             }
 
             if (!directUrl.isNullOrBlank() && !isCrypt) {
-                IosHairlineDivider()
+                HorizontalDivider(thickness = 0.5.dp, color = DarkGlassHairline)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            clipboard?.setPrimaryClip(ClipData.newPlainText("图片直链", directUrl))
-                            onFeedback("已复制图片直链")
-                        }
+                        .clickable { copyToClipboard("图片直链", directUrl) }
                         .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -351,21 +440,22 @@ fun ExifDetailContent(
                 iconTint = IosSystemBlueDark,
             ) {
                 cameraRows.forEachIndexed { idx, (label, value) ->
-                    ExifKeyValueRow(label = label, value = value, monospaceValue = label in setOf("光圈", "快门速度", "ISO 感光度", "焦距", "拍摄时间"))
+                    ExifKeyValueRow(
+                        label = label,
+                        value = value,
+                        monospaceValue = label in setOf("光圈", "快门速度", "ISO 感光度", "焦距", "拍摄时间"),
+                    )
                     if (idx < cameraRows.lastIndex) {
-                        IosHairlineDivider()
+                        HorizontalDivider(thickness = 0.5.dp, color = DarkGlassHairline)
                     }
                 }
             }
         } else {
-            GlassCard(
-                modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 16.dp,
-            ) {
+            ExifDarkGlassContainer(cornerRadius = 16.dp) {
                 Text(
                     text = "未检测到相机 EXIF 拍摄信息",
                     style = MaterialTheme.typography.bodySmall,
-                    color = colors.secondaryLabel,
+                    color = secondaryText,
                     modifier = Modifier.padding(14.dp),
                 )
             }
@@ -386,6 +476,7 @@ fun ExifDetailContent(
                     label = "GPS 坐标",
                     value = coordsText,
                     monospaceValue = true,
+                    onClick = { copyToClipboard("GPS 坐标", coordsText) },
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Button(
@@ -401,7 +492,7 @@ fun ExifDetailContent(
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.accent,
                         contentColor = Color.White,
@@ -424,17 +515,39 @@ fun ExifDetailContent(
 }
 
 @Composable
+private fun ExifDarkGlassContainer(
+    cornerRadius: androidx.compose.ui.unit.Dp = 18.dp,
+    content: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    val rimBrush = remember {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.28f),
+                Color.White.copy(alpha = 0.10f),
+                Color.White.copy(alpha = 0.04f),
+            ),
+        )
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(DarkGlassCardBg)
+            .border(0.75.dp, rimBrush, shape),
+    ) {
+        content()
+    }
+}
+
+@Composable
 private fun ExifSectionCard(
     title: String,
     icon: ImageVector,
     iconTint: Color,
     content: @Composable () -> Unit,
 ) {
-    val colors = LocalOpenListColors.current
-    GlassCard(
-        modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 18.dp,
-    ) {
+    ExifDarkGlassContainer(cornerRadius = 18.dp) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -457,7 +570,7 @@ private fun ExifSectionCard(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.label,
+                    color = Color.White,
                 )
             }
             content()
@@ -470,11 +583,19 @@ private fun ExifKeyValueRow(
     label: String,
     value: String,
     monospaceValue: Boolean = false,
+    onClick: (() -> Unit)? = null,
 ) {
-    val colors = LocalOpenListColors.current
+    val clickModifier = if (onClick != null) {
+        Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+    } else {
+        Modifier
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(clickModifier)
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -482,7 +603,7 @@ private fun ExifKeyValueRow(
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
-            color = colors.secondaryLabel,
+            color = Color.White.copy(alpha = 0.65f),
             modifier = Modifier.width(78.dp),
         )
         Text(
@@ -491,7 +612,7 @@ private fun ExifKeyValueRow(
                 fontWeight = FontWeight.Medium,
                 fontFamily = if (monospaceValue) FontFamily.Monospace else FontFamily.Default,
             ),
-            color = colors.label,
+            color = Color.White,
             modifier = Modifier.weight(1f),
         )
     }

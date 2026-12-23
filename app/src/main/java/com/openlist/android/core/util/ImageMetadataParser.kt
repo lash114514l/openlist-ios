@@ -34,12 +34,20 @@ data class ImageExifInfo(
 object ImageMetadataParser {
     fun parseFromBytes(bytes: ByteArray): ImageExifInfo {
         if (bytes.isEmpty()) return ImageExifInfo()
-        return try {
+        val exifInfo = try {
             val exif = ExifInterface(ByteArrayInputStream(bytes))
             extractInfo(exif)
         } catch (_: Throwable) {
             ImageExifInfo()
         }
+        if (exifInfo.width != null && exifInfo.height != null) {
+            return exifInfo
+        }
+        val dims = parseContainerDimensions(bytes) ?: return exifInfo
+        return exifInfo.copy(
+            width = exifInfo.width ?: dims.first,
+            height = exifInfo.height ?: dims.second,
+        )
     }
 
     private fun extractInfo(exif: ExifInterface): ImageExifInfo {
@@ -71,6 +79,8 @@ object ImageMetadataParser {
         val shutter = formatShutter(exposure)
 
         val isoRaw = exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)?.trim()
+            ?: exif.getAttribute(ExifInterface.TAG_RECOMMENDED_EXPOSURE_INDEX)?.trim()
+            ?: exif.getAttribute(ExifInterface.TAG_STANDARD_OUTPUT_SENSITIVITY)?.trim()
         val iso = parseIso(isoRaw)
 
         val focalRaw = exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, Double.NaN)
@@ -126,4 +136,84 @@ object ImageMetadataParser {
         val parsed = firstToken.toIntOrNull()
         return if (parsed != null && parsed > 0) "ISO $parsed" else null
     }
+
+    private fun parseContainerDimensions(bytes: ByteArray): Pair<Int, Int>? {
+        // PNG signature + IHDR
+        if (bytes.size >= 24 &&
+            u8(bytes, 0) == 0x89 && u8(bytes, 1) == 0x50 && u8(bytes, 2) == 0x4E && u8(bytes, 3) == 0x47
+        ) {
+            val w = u32Be(bytes, 16)
+            val h = u32Be(bytes, 20)
+            if (w > 0 && h > 0) return w to h
+        }
+        // GIF87a / GIF89a
+        if (bytes.size >= 10 &&
+            u8(bytes, 0) == 'G'.code && u8(bytes, 1) == 'I'.code && u8(bytes, 2) == 'F'.code
+        ) {
+            val w = u16Le(bytes, 6)
+            val h = u16Le(bytes, 8)
+            if (w > 0 && h > 0) return w to h
+        }
+        // WebP (RIFF....WEBP)
+        if (bytes.size >= 30 &&
+            u8(bytes, 0) == 'R'.code && u8(bytes, 1) == 'I'.code && u8(bytes, 2) == 'F'.code && u8(bytes, 3) == 'F'.code &&
+            u8(bytes, 8) == 'W'.code && u8(bytes, 9) == 'E'.code && u8(bytes, 10) == 'B'.code && u8(bytes, 11) == 'P'.code
+        ) {
+            val c0 = u8(bytes, 12)
+            val c1 = u8(bytes, 13)
+            val c2 = u8(bytes, 14)
+            val c3 = u8(bytes, 15)
+            // VP8X extended header
+            if (c0 == 'V'.code && c1 == 'P'.code && c2 == '8'.code && c3 == 'X'.code) {
+                val w = (u8(bytes, 24) or (u8(bytes, 25) shl 8) or (u8(bytes, 26) shl 16)) + 1
+                val h = (u8(bytes, 27) or (u8(bytes, 28) shl 8) or (u8(bytes, 29) shl 16)) + 1
+                if (w > 0 && h > 0) return w to h
+            }
+            // VP8L lossless header
+            if (c0 == 'V'.code && c1 == 'P'.code && c2 == '8'.code && c3 == 'L'.code && bytes.size >= 25 && u8(bytes, 20) == 0x2F) {
+                val bits = u8(bytes, 21) or (u8(bytes, 22) shl 8) or (u8(bytes, 23) shl 16) or (u8(bytes, 24) shl 24)
+                val w = (bits and 0x3FFF) + 1
+                val h = ((bits ushr 14) and 0x3FFF) + 1
+                if (w > 0 && h > 0) return w to h
+            }
+            // VP8 lossy keyframe header
+            if (c0 == 'V'.code && c1 == 'P'.code && c2 == '8'.code && c3 == ' '.code &&
+                u8(bytes, 23) == 0x9D && u8(bytes, 24) == 0x01 && u8(bytes, 25) == 0x2A
+            ) {
+                val w = u16Le(bytes, 26) and 0x3FFF
+                val h = u16Le(bytes, 28) and 0x3FFF
+                if (w > 0 && h > 0) return w to h
+            }
+        }
+        // JPEG SOF marker scan
+        if (bytes.size >= 4 && u8(bytes, 0) == 0xFF && u8(bytes, 1) == 0xD8) {
+            var pos = 2
+            while (pos + 4 <= bytes.size) {
+                while (pos < bytes.size && u8(bytes, pos) != 0xFF) pos++
+                while (pos < bytes.size && u8(bytes, pos) == 0xFF) pos++
+                if (pos >= bytes.size) break
+                val marker = u8(bytes, pos++)
+                if (marker == 0xD9 || marker == 0xDA) break
+                if (marker == 0x01 || marker in 0xD0..0xD8) continue
+                if (pos + 2 > bytes.size) break
+                val segLen = u16Be(bytes, pos)
+                if (segLen < 2 || pos + segLen > bytes.size) break
+                val isSof = marker in 0xC0..0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC
+                if (isSof && segLen >= 7) {
+                    val h = u16Be(bytes, pos + 3)
+                    val w = u16Be(bytes, pos + 5)
+                    if (w > 0 && h > 0) return w to h
+                    break
+                }
+                pos += segLen
+            }
+        }
+        return null
+    }
+
+    private fun u8(b: ByteArray, i: Int): Int = b[i].toInt() and 0xFF
+    private fun u16Be(b: ByteArray, i: Int): Int = (u8(b, i) shl 8) or u8(b, i + 1)
+    private fun u16Le(b: ByteArray, i: Int): Int = u8(b, i) or (u8(b, i + 1) shl 8)
+    private fun u32Be(b: ByteArray, i: Int): Int =
+        (u8(b, i) shl 24) or (u8(b, i + 1) shl 16) or (u8(b, i + 2) shl 8) or u8(b, i + 3)
 }

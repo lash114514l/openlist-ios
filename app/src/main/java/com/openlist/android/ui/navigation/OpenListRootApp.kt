@@ -1,6 +1,11 @@
 package com.openlist.android.ui.navigation
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,15 +13,22 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -58,6 +70,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -86,10 +99,14 @@ import com.openlist.android.ui.settings.LogViewerScreen
 import com.openlist.android.ui.settings.SettingsScreen
 import com.openlist.android.ui.setup.ServerSetupScreen
 import com.openlist.android.ui.theme.AmbientGlassBackground
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassFloatingBar
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ProvideWindowLayoutInfo
 import com.openlist.android.ui.theme.WindowWidthTier
+import com.openlist.android.ui.theme.rememberGlassRimBrush
+import com.openlist.android.ui.theme.rememberGlassSheenBrush
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -99,6 +116,8 @@ private enum class RootTab(val label: String, val icon: ImageVector) {
     SETTINGS("设置", Icons.Rounded.Settings),
     SEARCH("搜索", Icons.Rounded.Search),
 }
+
+private val PrimaryCompactTabs = listOf(RootTab.BROWSE, RootTab.RECENT, RootTab.SETTINGS)
 
 private data class VideoOverlayState(
     val server: ServerConfig,
@@ -151,7 +170,8 @@ fun OpenListRootApp(
         val currentAudioTrack by container.audioPlayerManager.currentTrack.collectAsState()
 
         var selectedTab by remember { mutableIntStateOf(0) }
-        var pendingBrowsePath by remember { mutableStateOf<String?>(null) }
+        // Keyed by target serverId so cross-server folder jumps survive navResetNonce increments cleanly
+        var pendingBrowseTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
 
         // Full-screen overlay stack state
         var scopedSearchPath by remember { mutableStateOf<String?>(null) }
@@ -165,11 +185,22 @@ fun OpenListRootApp(
         var imageGalleryOverlay by remember { mutableStateOf<ImageGalleryOverlayState?>(null) }
         var videoOverlay by remember { mutableStateOf<VideoOverlayState?>(null) }
 
-        // Reset navigation & transient overlays when server switches or navResetNonce increments
+        // Clear expanded audio sheet state if playback stops/finishes externally
+        LaunchedEffect(currentAudioTrack) {
+            if (currentAudioTrack == null) {
+                showExpandedAudioSheet = false
+            }
+        }
+
+        // Reset transient navigation overlays when server switches or navResetNonce increments,
+        // preserving any pending cross-server folder jump targeting the newly active server.
         LaunchedEffect(navResetNonce) {
             if (navResetNonce > 0) {
-                selectedTab = 0
-                pendingBrowsePath = null
+                selectedTab = RootTab.BROWSE.ordinal
+                val currentActiveId = container.appState.activeServer.value?.id
+                if (pendingBrowseTarget?.first != currentActiveId) {
+                    pendingBrowseTarget = null
+                }
                 scopedSearchPath = null
                 showMediaLibrary = false
                 filePreviewOverlay = null
@@ -178,12 +209,16 @@ fun OpenListRootApp(
             }
         }
 
+        // Account for actual system navigation bar height (gesture pill or 3-button bar)
+        // so floating TabBar and MiniAudioPlayerBar never overlap scrollable list content.
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val bottomContentPadding = when (layoutInfo.widthTier) {
-            WindowWidthTier.COMPACT -> if (currentAudioTrack != null) 160.dp else 96.dp
-            WindowWidthTier.MEDIUM, WindowWidthTier.EXPANDED -> if (currentAudioTrack != null) 96.dp else 28.dp
+            WindowWidthTier.COMPACT -> navBarBottom + if (currentAudioTrack != null) 168.dp else 100.dp
+            WindowWidthTier.MEDIUM, WindowWidthTier.EXPANDED -> navBarBottom + if (currentAudioTrack != null) 98.dp else 28.dp
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
+            val currentServer = activeServer
             when {
                 !isLoaded -> {
                     AmbientGlassBackground()
@@ -191,10 +226,17 @@ fun OpenListRootApp(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center,
                     ) {
-                        CircularProgressIndicator(color = colors.accent)
+                        GlassCircle(size = 76.dp) {
+                            CircularProgressIndicator(
+                                color = colors.accent,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(30.dp),
+                            )
+                        }
                     }
                 }
-                activeServer == null -> {
+
+                currentServer == null -> {
                     ServerSetupScreen(
                         container = container,
                         editingServer = null,
@@ -202,28 +244,36 @@ fun OpenListRootApp(
                         onDone = {},
                     )
                 }
+
                 else -> {
-                    val server = activeServer!!
+                    // Return to primary Browse tab before exiting app when on secondary tabs
+                    BackHandler(enabled = selectedTab != RootTab.BROWSE.ordinal) {
+                        selectedTab = RootTab.BROWSE.ordinal
+                    }
+
+                    val pendingBrowsePath = pendingBrowseTarget
+                        ?.takeIf { it.first == currentServer.id }
+                        ?.second
 
                     val renderActiveTab: @Composable () -> Unit = {
                         RootTabContent(
                             selectedTab = selectedTab,
                             container = container,
-                            server = server,
+                            server = currentServer,
                             pendingBrowsePath = pendingBrowsePath,
-                            onConsumeExternalNavigate = { pendingBrowsePath = null },
+                            onConsumeExternalNavigate = { pendingBrowseTarget = null },
                             bottomContentPadding = bottomContentPadding,
                             onNavigateToFolder = { targetServer, folderPath ->
-                                scope.launch {
-                                    if (targetServer.id != server.id) {
+                                pendingBrowseTarget = targetServer.id to folderPath
+                                selectedTab = RootTab.BROWSE.ordinal
+                                if (targetServer.id != currentServer.id) {
+                                    scope.launch {
                                         container.appState.selectServer(targetServer.id)
                                     }
-                                    pendingBrowsePath = folderPath
-                                    selectedTab = RootTab.BROWSE.ordinal
                                 }
                             },
                             onNavigateCurrentServerFolder = { folderPath ->
-                                pendingBrowsePath = folderPath
+                                pendingBrowseTarget = currentServer.id to folderPath
                                 selectedTab = RootTab.BROWSE.ordinal
                             },
                             onOpenVideo = { targetServer, path, obj, playlist, localFile ->
@@ -270,15 +320,15 @@ fun OpenListRootApp(
                     }
 
                     // Adaptive root navigation shell:
-                    // COMPACT (<600dp): floating glass bottom tab bar + docked mini player
-                    // MEDIUM (600..839dp): sleek left glass Navigation Rail
-                    // EXPANDED (>=840dp): iPadOS NavigationSplitView-style permanent glass sidebar
+                    // COMPACT (<600dp): iOS 26 floating Liquid Glass 3-tab capsule + detached Search orb + docked mini player
+                    // MEDIUM (600..839dp): sleek left Liquid Glass Navigation Rail
+                    // EXPANDED (>=840dp): iPadOS 26 NavigationSplitView-style permanent Liquid Glass sidebar
                     when (layoutInfo.widthTier) {
                         WindowWidthTier.COMPACT -> {
                             Box(modifier = Modifier.fillMaxSize()) {
+                                AmbientGlassBackground()
                                 renderActiveTab()
 
-                                // Docked MiniAudioPlayerBar + iOS-style floating glass 4-tab bottom bar
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
@@ -336,9 +386,9 @@ fun OpenListRootApp(
                         }
 
                         WindowWidthTier.EXPANDED -> {
-                            val serverFolderFavorites = remember(favorites, server.id) {
+                            val serverFolderFavorites = remember(favorites, currentServer.id) {
                                 favorites
-                                    .filter { it.serverId == server.id && it.isFolder }
+                                    .filter { it.serverId == currentServer.id && it.isFolder }
                                     .take(6)
                             }
 
@@ -348,7 +398,7 @@ fun OpenListRootApp(
                                     PadGlassSidebar(
                                         selectedIndex = selectedTab,
                                         onSelectTab = { selectedTab = it },
-                                        activeServer = server,
+                                        activeServer = currentServer,
                                         servers = servers,
                                         onSelectServer = { srvId ->
                                             scope.launch { container.appState.selectServer(srvId) }
@@ -358,7 +408,7 @@ fun OpenListRootApp(
                                         },
                                         favoriteFolders = serverFolderFavorites,
                                         onOpenFavoriteFolder = { folderPath ->
-                                            pendingBrowsePath = folderPath
+                                            pendingBrowseTarget = currentServer.id to folderPath
                                             selectedTab = RootTab.BROWSE.ordinal
                                         },
                                     )
@@ -390,22 +440,22 @@ fun OpenListRootApp(
                     // Scoped GlobalSearch overlay launched from Browse screen's search action
                     scopedSearchPath?.let { scopeDir ->
                         BackHandler { scopedSearchPath = null }
-                        Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent) {
+                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
                             GlobalSearchScreen(
                                 container = container,
-                                server = server,
+                                server = currentServer,
                                 initialScopePath = scopeDir,
                                 showBackButton = true,
                                 onBack = { scopedSearchPath = null },
-                                bottomContentPadding = 32.dp,
+                                bottomContentPadding = navBarBottom + 32.dp,
                                 onNavigateToFolder = { folderPath ->
                                     scopedSearchPath = null
-                                    pendingBrowsePath = folderPath
+                                    pendingBrowseTarget = currentServer.id to folderPath
                                     selectedTab = RootTab.BROWSE.ordinal
                                 },
                                 onOpenVideo = { path, obj, playlist, localFile ->
                                     videoOverlay = VideoOverlayState(
-                                        server = server,
+                                        server = currentServer,
                                         initialPath = path,
                                         initialObject = obj,
                                         playlist = playlist,
@@ -414,7 +464,7 @@ fun OpenListRootApp(
                                 },
                                 onOpenImages = { images, initialIndex, localFile ->
                                     imageGalleryOverlay = ImageGalleryOverlayState(
-                                        server = server,
+                                        server = currentServer,
                                         images = images,
                                         initialIndex = initialIndex,
                                         localFile = localFile,
@@ -422,7 +472,7 @@ fun OpenListRootApp(
                                 },
                                 onOpenFilePreview = { path, obj, localFile ->
                                     filePreviewOverlay = FilePreviewOverlayState(
-                                        server = server,
+                                        server = currentServer,
                                         path = path,
                                         obj = obj,
                                         localFile = localFile,
@@ -435,14 +485,14 @@ fun OpenListRootApp(
                     // Media Library full-screen overlay
                     if (showMediaLibrary) {
                         BackHandler { showMediaLibrary = false }
-                        Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent) {
+                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
                             MediaLibraryScreen(
                                 container = container,
-                                server = server,
+                                server = currentServer,
                                 onBack = { showMediaLibrary = false },
                                 onOpenVideo = { path, obj, directUrl ->
                                     videoOverlay = VideoOverlayState(
-                                        server = server,
+                                        server = currentServer,
                                         initialPath = path,
                                         initialObject = obj,
                                         playlist = listOf(path to obj),
@@ -452,7 +502,7 @@ fun OpenListRootApp(
                                 },
                                 onOpenImages = { images, index, directUrls ->
                                     imageGalleryOverlay = ImageGalleryOverlayState(
-                                        server = server,
+                                        server = currentServer,
                                         images = images,
                                         initialIndex = index,
                                         localFile = null,
@@ -466,7 +516,7 @@ fun OpenListRootApp(
                     // Settings sub-pages (Crypt Settings, Log Viewer, Server Setup Modal)
                     if (showCryptSettings) {
                         BackHandler { showCryptSettings = false }
-                        Surface(modifier = Modifier.fillMaxSize(), color = colors.groupedBackground) {
+                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
                             CryptSettingsScreen(
                                 container = container,
                                 onBack = { showCryptSettings = false },
@@ -476,7 +526,7 @@ fun OpenListRootApp(
 
                     if (showLogViewer) {
                         BackHandler { showLogViewer = false }
-                        Surface(modifier = Modifier.fillMaxSize(), color = colors.groupedBackground) {
+                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
                             LogViewerScreen(
                                 onBack = { showLogViewer = false },
                             )
@@ -486,19 +536,18 @@ fun OpenListRootApp(
                     serverSetupModal?.let { modal ->
                         BackHandler { serverSetupModal = null }
                         if (layoutInfo.isTabletOrWide) {
-                            val sheetShape = RoundedCornerShape(24.dp)
-                            val rimBrush = Brush.linearGradient(
-                                colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
-                            )
+                            val sheetShape = RoundedCornerShape(28.dp)
+                            val rimBrush = rememberGlassRimBrush(colors)
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = if (colors.isDark) 0.56f else 0.36f))
+                                    .background(Color.Black.copy(alpha = if (colors.isDark) 0.58f else 0.34f))
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null,
                                         onClick = { serverSetupModal = null },
                                     )
+                                    .imePadding()
                                     .padding(24.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -508,13 +557,13 @@ fun OpenListRootApp(
                                         .heightIn(max = 760.dp)
                                         .fillMaxSize()
                                         .shadow(
-                                            elevation = if (colors.isDark) 24.dp else 16.dp,
+                                            elevation = if (colors.isDark) 26.dp else 18.dp,
                                             shape = sheetShape,
-                                            ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.50f else 0.22f),
-                                            spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.50f else 0.22f),
+                                            ambientColor = colors.glassShadow,
+                                            spotColor = colors.glassShadow,
                                         )
                                         .clip(sheetShape)
-                                        .border(width = 0.75.dp, brush = rimBrush, shape = sheetShape)
+                                        .border(width = 0.85.dp, brush = rimBrush, shape = sheetShape)
                                         .clickable(
                                             interactionSource = remember { MutableInteractionSource() },
                                             indication = null,
@@ -532,7 +581,7 @@ fun OpenListRootApp(
                                 }
                             }
                         } else {
-                            Surface(modifier = Modifier.fillMaxSize(), color = colors.groupedBackground) {
+                            OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
                                 ServerSetupScreen(
                                     container = container,
                                     editingServer = modal.editingServer,
@@ -546,7 +595,7 @@ fun OpenListRootApp(
                     // File Preview Router full-screen overlay (PDF, Office, Code/Text, Web, Archive)
                     filePreviewOverlay?.let { preview ->
                         BackHandler { filePreviewOverlay = null }
-                        Surface(modifier = Modifier.fillMaxSize(), color = colors.groupedBackground) {
+                        OverlaySurfaceContainer(backgroundColor = colors.groupedBackground) {
                             FilePreviewRouter(
                                 container = container,
                                 server = preview.server,
@@ -581,7 +630,7 @@ fun OpenListRootApp(
                     // Image Gallery full-screen overlay
                     imageGalleryOverlay?.let { gallery ->
                         BackHandler { imageGalleryOverlay = null }
-                        Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
+                        OverlaySurfaceContainer(backgroundColor = Color.Black) {
                             ImageGalleryScreen(
                                 container = container,
                                 server = gallery.server,
@@ -597,7 +646,7 @@ fun OpenListRootApp(
                     // Video Player full-screen overlay
                     videoOverlay?.let { player ->
                         BackHandler { videoOverlay = null }
-                        Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
+                        OverlaySurfaceContainer(backgroundColor = Color.Black) {
                             VideoPlayerScreen(
                                 container = container,
                                 server = player.server,
@@ -611,8 +660,9 @@ fun OpenListRootApp(
                         }
                     }
 
-                    // Expanded Audio Player Sheet
-                    if (showExpandedAudioSheet && currentAudioTrack != null) {
+                    // Expanded Audio Player Sheet (suppressed while locked/shielded so its Dialog window
+                    // can never appear above AppLockOverlay)
+                    if (showExpandedAudioSheet && currentAudioTrack != null && !isLocked && !isPrivacyShieldActive) {
                         ExpandedAudioPlayerSheet(
                             audioManager = container.audioPlayerManager,
                             onDismiss = { showExpandedAudioSheet = false },
@@ -621,29 +671,65 @@ fun OpenListRootApp(
                 }
             }
 
-            // Offline error alert dialog
-            offlineError?.let { errMsg ->
-                AlertDialog(
-                    onDismissRequest = { container.offlineManager.clearLastError() },
-                    title = { Text("离线下载提示") },
-                    text = { Text(errMsg) },
-                    confirmButton = {
-                        TextButton(onClick = { container.offlineManager.clearLastError() }) {
-                            Text("知道了", color = colors.accent)
-                        }
-                    },
-                )
+            // Offline error alert dialog (suppressed while locked/shielded so its Dialog window
+            // cannot render above AppLockOverlay)
+            if (!isLocked && !isPrivacyShieldActive) {
+                offlineError?.let { errMsg ->
+                    AlertDialog(
+                        onDismissRequest = { container.offlineManager.clearLastError() },
+                        containerColor = if (colors.isDark) Color(0xFF1C1C22) else Color(0xFFF9FAFE),
+                        title = {
+                            Text(
+                                text = "离线下载提示",
+                                color = colors.label,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = errMsg,
+                                color = colors.secondaryLabel,
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { container.offlineManager.clearLastError() }) {
+                                Text("知道了", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                            }
+                        },
+                    )
+                }
             }
 
-            // Top-level AppLock / Privacy Shield overlay covering EVERYTHING
-            if (isLocked || isPrivacyShieldActive) {
-                AppLockOverlay(
-                    appLockManager = container.appLockManager,
-                    onRequestBiometric = onRequestBiometric,
-                )
-            }
+            // Top-level AppLock / Privacy Shield overlay always composed at the top of the Z-stack
+            // so AnimatedVisibility fadeIn/fadeOut transitions work smoothly on lock and unlock.
+            AppLockOverlay(
+                appLockManager = container.appLockManager,
+                onRequestBiometric = onRequestBiometric,
+            )
         }
     }
+}
+
+/**
+ * Full-screen overlay wrapper that absorbs pointer events so taps never pass through
+ * to the underlying navigation bar or content layers.
+ */
+@Composable
+private fun OverlaySurfaceContainer(
+    backgroundColor: Color,
+    content: @Composable () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            ),
+        color = backgroundColor,
+        content = content,
+    )
 }
 
 @Composable
@@ -732,6 +818,11 @@ private fun RootTabContent(
     }
 }
 
+/**
+ * Apple iOS 26 floating Liquid Glass TabBar matching `ContentView.swift` (`TabView` with `Tab(role: .search)`):
+ * - Primary 3-tab floating Liquid Glass capsule with a smooth spring-animated sliding luminous glass active pill
+ * - Detached circular Liquid Glass Search orb on the trailing edge
+ */
 @Composable
 private fun IosFloatingTabBar(
     selectedIndex: Int,
@@ -739,62 +830,155 @@ private fun IosFloatingTabBar(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalOpenListColors.current
-    val shape = RoundedCornerShape(28.dp)
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
-    )
+    val rimBrush = rememberGlassRimBrush(colors)
+    val isSearchSelected = selectedIndex == RootTab.SEARCH.ordinal
+    val primarySelectedIdx = selectedIndex.coerceIn(0, PrimaryCompactTabs.lastIndex)
 
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .shadow(
-                elevation = if (colors.isDark) 14.dp else 8.dp,
-                shape = shape,
-                ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.42f else 0.12f),
-                spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.42f else 0.12f),
-            )
-            .clip(shape)
-            .background(colors.glassCapsuleSurface)
-            .border(width = 0.75.dp, brush = rimBrush, shape = shape)
-            .padding(horizontal = 6.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
+        modifier = modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        RootTab.entries.forEachIndexed { idx, tab ->
-            val selected = idx == selectedIndex
-            val interactionSource = remember { MutableInteractionSource() }
-            Column(
+        // Primary 3-tab Liquid Glass floating pill with animated sliding active glass capsule
+        GlassFloatingBar(
+            modifier = Modifier
+                .weight(1f)
+                .height(62.dp),
+            shape = CircleShape,
+            contentPadding = PaddingValues(5.dp),
+        ) {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val tabWidth = maxWidth / PrimaryCompactTabs.size
+                val indicatorOffset by animateDpAsState(
+                    targetValue = tabWidth * primarySelectedIdx,
+                    animationSpec = spring(
+                        stiffness = Spring.StiffnessMediumLow,
+                        dampingRatio = 0.80f,
+                    ),
+                    label = "tab_sliding_capsule_offset",
+                )
+                val indicatorAlpha by animateFloatAsState(
+                    targetValue = if (isSearchSelected) 0f else 1f,
+                    animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                    label = "tab_sliding_capsule_alpha",
+                )
+
+                // Sliding luminous Liquid Glass active capsule
+                Box(
+                    modifier = Modifier
+                        .offset(x = indicatorOffset)
+                        .width(tabWidth)
+                        .fillMaxHeight()
+                        .graphicsLayer { alpha = indicatorAlpha }
+                        .shadow(
+                            elevation = if (colors.isDark) 4.dp else 3.dp,
+                            shape = CircleShape,
+                            clip = false,
+                            ambientColor = colors.glassShadow,
+                            spotColor = colors.glassShadow,
+                        )
+                        .clip(CircleShape)
+                        .background(colors.glassActivePill)
+                        .background(
+                            colors.accent.copy(alpha = if (colors.isDark) 0.18f else 0.08f),
+                        )
+                        .border(width = 0.75.dp, brush = rimBrush, shape = CircleShape),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PrimaryCompactTabs.forEachIndexed { idx, tab ->
+                        val selected = idx == selectedIndex
+                        val tint by animateColorAsState(
+                            targetValue = if (selected) colors.accent else colors.secondaryLabel,
+                            label = "tab_tint_$idx",
+                        )
+                        val iconScale by animateFloatAsState(
+                            targetValue = if (selected) 1.06f else 1.0f,
+                            animationSpec = spring(
+                                stiffness = Spring.StiffnessMedium,
+                                dampingRatio = 0.72f,
+                            ),
+                            label = "tab_scale_$idx",
+                        )
+                        val interactionSource = remember { MutableInteractionSource() }
+
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .clickable(
+                                    interactionSource = interactionSource,
+                                    indication = null,
+                                    onClick = { onSelect(idx) },
+                                ),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
+                                tint = tint,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .graphicsLayer {
+                                        scaleX = iconScale
+                                        scaleY = iconScale
+                                    },
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = tab.label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = tint,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Detached iOS 26 circular Liquid Glass Search orb (`Tab(role: .search)`)
+        val searchIconTint by animateColorAsState(
+            targetValue = if (isSearchSelected) Color.White else colors.label,
+            label = "search_orb_tint",
+        )
+        GlassCircle(
+            size = 62.dp,
+            tint = if (isSearchSelected) colors.accent else null,
+            onClick = { onSelect(RootTab.SEARCH.ordinal) },
+        ) {
+            Box(
                 modifier = Modifier
-                    .weight(1f)
-                    .clip(CircleShape)
-                    .background(
-                        if (selected) colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.12f)
-                        else Color.Transparent,
-                    )
-                    .clickable(
-                        interactionSource = interactionSource,
-                        indication = null,
-                        onClick = { onSelect(idx) },
-                    )
-                    .padding(vertical = 7.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
+                    .fillMaxSize()
+                    .then(
+                        if (isSearchSelected) {
+                            Modifier.background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        colors.accent.copy(alpha = 0.92f),
+                                        colors.brandAccent.copy(alpha = 0.92f),
+                                    ),
+                                ),
+                            )
+                        } else {
+                            Modifier
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = tab.icon,
-                    contentDescription = tab.label,
-                    tint = if (selected) colors.accent else colors.secondaryLabel,
-                    modifier = Modifier.size(22.dp),
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = tab.label,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 11.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = if (selected) colors.accent else colors.secondaryLabel,
-                    maxLines = 1,
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = RootTab.SEARCH.label,
+                    tint = searchIconTint,
+                    modifier = Modifier.size(24.dp),
                 )
             }
         }
@@ -808,40 +992,45 @@ private fun PadGlassNavigationRail(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalOpenListColors.current
-    val surfaceColor = colors.cardBackground.copy(alpha = if (colors.isDark) 0.88f else 0.92f)
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
-    )
+    val rimBrush = rememberGlassRimBrush(colors)
+    val sheenBrush = rememberGlassSheenBrush(colors)
     val trailingDividerBrush = Brush.verticalGradient(
         colors = listOf(
-            colors.glassBorder,
-            colors.separator.copy(alpha = if (colors.isDark) 0.75f else 0.65f),
+            colors.glassBorder.copy(alpha = if (colors.isDark) 0.40f else 0.85f),
+            colors.separator.copy(alpha = if (colors.isDark) 0.65f else 0.50f),
             colors.glassBorderTrailing,
         ),
     )
 
     Box(
         modifier = modifier
-            .width(84.dp)
+            .width(86.dp)
             .fillMaxHeight()
-            .background(surfaceColor),
+            .background(colors.glassBarSurface)
+            .background(sheenBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 14.dp),
+                .padding(horizontal = 9.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val brandShape = RoundedCornerShape(10.dp)
+            val brandShape = RoundedCornerShape(11.dp)
             Image(
                 painter = painterResource(id = R.drawable.brand_icon),
                 contentDescription = "OpenList",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(36.dp)
+                    .size(38.dp)
+                    .shadow(
+                        elevation = 6.dp,
+                        shape = brandShape,
+                        ambientColor = colors.accent.copy(alpha = 0.25f),
+                        spotColor = colors.accent.copy(alpha = 0.25f),
+                    )
                     .clip(brandShape)
                     .border(width = 0.75.dp, brush = rimBrush, shape = brandShape),
             )
@@ -850,19 +1039,38 @@ private fun PadGlassNavigationRail(
 
             RootTab.entries.forEachIndexed { idx, tab ->
                 val selected = idx == selectedIndex
-                val capsuleShape = RoundedCornerShape(16.dp)
+                val capsuleShape = RoundedCornerShape(18.dp)
                 val interactionSource = remember { MutableInteractionSource() }
+                val tint by animateColorAsState(
+                    targetValue = if (selected) colors.accent else colors.secondaryLabel,
+                    label = "rail_tint_$idx",
+                )
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(
+                            if (selected) {
+                                Modifier.shadow(
+                                    elevation = if (colors.isDark) 4.dp else 3.dp,
+                                    shape = capsuleShape,
+                                    clip = false,
+                                    ambientColor = colors.glassShadow,
+                                    spotColor = colors.glassShadow,
+                                )
+                            } else {
+                                Modifier
+                            },
+                        )
                         .clip(capsuleShape)
                         .background(
-                            if (selected) colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.13f)
-                            else Color.Transparent,
+                            if (selected) colors.glassActivePill else Color.Transparent,
                         )
                         .then(
                             if (selected) {
-                                Modifier.border(width = 0.75.dp, brush = rimBrush, shape = capsuleShape)
+                                Modifier
+                                    .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.08f))
+                                    .border(width = 0.75.dp, brush = rimBrush, shape = capsuleShape)
                             } else {
                                 Modifier
                             },
@@ -879,7 +1087,7 @@ private fun PadGlassNavigationRail(
                     Icon(
                         imageVector = tab.icon,
                         contentDescription = tab.label,
-                        tint = if (selected) colors.accent else colors.secondaryLabel,
+                        tint = tint,
                         modifier = Modifier.size(22.dp),
                     )
                     Spacer(modifier = Modifier.height(3.dp))
@@ -889,7 +1097,7 @@ private fun PadGlassNavigationRail(
                             fontSize = 11.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         ),
-                        color = if (selected) colors.accent else colors.secondaryLabel,
+                        color = tint,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -897,7 +1105,7 @@ private fun PadGlassNavigationRail(
             }
         }
 
-        // Subtle trailing hairline glass border
+        // Subtle trailing specular hairline border
         Box(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
@@ -921,23 +1129,22 @@ private fun PadGlassSidebar(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalOpenListColors.current
-    val surfaceColor = colors.cardBackground.copy(alpha = if (colors.isDark) 0.88f else 0.92f)
-    val rimBrush = Brush.linearGradient(
-        colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
-    )
+    val rimBrush = rememberGlassRimBrush(colors)
+    val sheenBrush = rememberGlassSheenBrush(colors)
     val trailingDividerBrush = Brush.verticalGradient(
         colors = listOf(
-            colors.glassBorder,
-            colors.separator.copy(alpha = if (colors.isDark) 0.75f else 0.65f),
+            colors.glassBorder.copy(alpha = if (colors.isDark) 0.40f else 0.85f),
+            colors.separator.copy(alpha = if (colors.isDark) 0.65f else 0.50f),
             colors.glassBorderTrailing,
         ),
     )
 
     Box(
         modifier = modifier
-            .width(244.dp)
+            .width(248.dp)
             .fillMaxHeight()
-            .background(surfaceColor),
+            .background(colors.glassBarSurface)
+            .background(sheenBrush),
     ) {
         Column(
             modifier = Modifier
@@ -955,13 +1162,19 @@ private fun PadGlassSidebar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                val brandShape = RoundedCornerShape(10.dp)
+                val brandShape = RoundedCornerShape(11.dp)
                 Image(
                     painter = painterResource(id = R.drawable.brand_icon),
                     contentDescription = "OpenList",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(38.dp)
+                        .shadow(
+                            elevation = 6.dp,
+                            shape = brandShape,
+                            ambientColor = colors.accent.copy(alpha = 0.25f),
+                            spotColor = colors.accent.copy(alpha = 0.25f),
+                        )
                         .clip(brandShape)
                         .border(width = 0.75.dp, brush = rimBrush, shape = brandShape),
                 )
@@ -987,23 +1200,42 @@ private fun PadGlassSidebar(
 
             Spacer(modifier = Modifier.height(18.dp))
 
-            // Primary Navigation section
+            // Primary Navigation section with iPadOS 26 Liquid Glass active pill
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 RootTab.entries.forEachIndexed { idx, tab ->
                     val selected = idx == selectedIndex
-                    val pillShape = RoundedCornerShape(12.dp)
+                    val pillShape = RoundedCornerShape(14.dp)
                     val interactionSource = remember { MutableInteractionSource() }
+                    val tint by animateColorAsState(
+                        targetValue = if (selected) colors.accent else colors.secondaryLabel,
+                        label = "sidebar_tint_$idx",
+                    )
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(
+                                if (selected) {
+                                    Modifier.shadow(
+                                        elevation = if (colors.isDark) 4.dp else 3.dp,
+                                        shape = pillShape,
+                                        clip = false,
+                                        ambientColor = colors.glassShadow,
+                                        spotColor = colors.glassShadow,
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .clip(pillShape)
                             .background(
-                                if (selected) colors.accent.copy(alpha = if (colors.isDark) 0.22f else 0.13f)
-                                else Color.Transparent,
+                                if (selected) colors.glassActivePill else Color.Transparent,
                             )
                             .then(
                                 if (selected) {
-                                    Modifier.border(width = 0.75.dp, brush = rimBrush, shape = pillShape)
+                                    Modifier
+                                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.08f))
+                                        .border(width = 0.75.dp, brush = rimBrush, shape = pillShape)
                                 } else {
                                     Modifier
                                 },
@@ -1020,7 +1252,7 @@ private fun PadGlassSidebar(
                         Icon(
                             imageVector = tab.icon,
                             contentDescription = tab.label,
-                            tint = if (selected) colors.accent else colors.secondaryLabel,
+                            tint = tint,
                             modifier = Modifier.size(20.dp),
                         )
                         Text(
@@ -1058,13 +1290,13 @@ private fun PadGlassSidebar(
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 servers.forEach { srv ->
                     val isActive = srv.id == activeServer.id
-                    val rowShape = RoundedCornerShape(10.dp)
+                    val rowShape = RoundedCornerShape(11.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(rowShape)
                             .background(
-                                if (isActive) colors.accent.copy(alpha = if (colors.isDark) 0.14f else 0.08f)
+                                if (isActive) colors.accent.copy(alpha = if (colors.isDark) 0.16f else 0.09f)
                                 else Color.Transparent,
                             )
                             .clickable { onSelectServer(srv.id) }
@@ -1103,7 +1335,7 @@ private fun PadGlassSidebar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(11.dp))
                         .clickable(onClick = onAddServer)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1151,7 +1383,7 @@ private fun PadGlassSidebar(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(11.dp))
                                 .clickable { onOpenFavoriteFolder(fav.path) }
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1177,7 +1409,7 @@ private fun PadGlassSidebar(
             }
         }
 
-        // Trailing hairline divider
+        // Trailing specular hairline divider
         Box(
             modifier = Modifier
                 .align(Alignment.CenterEnd)

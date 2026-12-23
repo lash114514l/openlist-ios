@@ -2,6 +2,7 @@ package com.openlist.android.ui.preview
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -12,9 +13,11 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +54,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Movie
@@ -61,10 +65,7 @@ import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.ViewCarousel
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -74,6 +75,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -92,6 +94,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -103,6 +106,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openlist.android.core.model.ArchiveContentNode
 import com.openlist.android.core.model.ArchiveMetaResponse
+import com.openlist.android.core.model.CryptDirectContext
 import com.openlist.android.core.model.FilePreviewCategory
 import com.openlist.android.core.model.OpenListObject
 import com.openlist.android.core.model.ServerConfig
@@ -114,38 +118,79 @@ import com.openlist.android.service.AppContainer
 import com.openlist.android.service.AudioTrackItem
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.FloatingGlassCapsule
+import com.openlist.android.ui.theme.GlassButton
+import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassPill
+import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
+import com.openlist.android.ui.theme.liquidGlass
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+
+private const val MAX_LOCAL_ZIP_ENTRIES = 20_000
+private const val MAX_LOCAL_ZIP_COMIC_PAGE_BYTES = 32L * 1024L * 1024L
+private const val MAX_LOCAL_ZIP_EXTRACT_BYTES = 128L * 1024L * 1024L
+private const val MAX_AUTO_LOCAL_DOWNLOAD_BYTES = 80L * 1024L * 1024L
 
 private data class NestedArchivePreview(
     val innerPath: String,
     val obj: OpenListObject,
-    val extractUrl: String,
+    val extractUrl: String?,
+    val extractedLocalFile: File? = null,
+    val forceFallbackDetail: Boolean = false,
+)
+
+private data class LocalZipIndex(
+    val file: File,
+    val charset: Charset,
+    val dirs: Map<String, List<OpenListObject>>,
+    val entryNameByInnerPath: Map<String, String>,
+    val skippedUnsafeCount: Int,
 )
 
 data class ComicPageItem(
     val name: String,
     val innerPath: String,
     val url: String,
+    val localZipFile: File? = null,
+    val localEntryName: String? = null,
+    val localCharset: Charset? = null,
 )
 
 private object ComicPageBitmapCache {
-    private val cache = object : LruCache<String, Bitmap>(24 * 1024) {
+    private val cache = object : LruCache<String, Bitmap>(28 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
 
-    fun get(url: String): Bitmap? = cache.get(url)?.takeIf { !it.isRecycled }
+    fun get(key: String): Bitmap? = cache.get(key)?.takeIf { !it.isRecycled }
 
-    fun put(url: String, bitmap: Bitmap) {
+    fun put(key: String, bitmap: Bitmap) {
         if (!bitmap.isRecycled) {
-            cache.put(url, bitmap)
+            cache.put(key, bitmap)
         }
+    }
+
+    fun trimHalf() {
+        cache.trimToSize(cache.maxSize() / 2)
     }
 }
 
@@ -155,6 +200,8 @@ internal fun ArchiveBrowserScreen(
     server: ServerConfig,
     path: String,
     obj: OpenListObject,
+    localFile: File? = null,
+    cryptContext: CryptDirectContext? = null,
     onOpenVideo: (path: String, obj: OpenListObject, directUrl: String?) -> Unit,
     onOpenImages: (images: List<Pair<String, OpenListObject>>, index: Int, directUrls: Map<String, String>) -> Unit,
     onDismiss: () -> Unit,
@@ -162,18 +209,23 @@ internal fun ArchiveBrowserScreen(
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val api = remember(server.id, server.baseUrlString) { container.appState.api(server) }
     val normalizedArchivePath = remember(path) { PathUtils.normalizePath(path) }
     val folderPassword = remember(server.id, normalizedArchivePath) {
         container.appState.folderPassword(server.id, normalizedArchivePath)
     }
+    val ext = remember(obj.name) { PathUtils.fileExtension(obj.name).lowercase(Locale.ROOT) }
+    val isZipLikeExt = remember(ext) { ext in setOf("zip", "cbz", "jar", "apk", "epub") }
 
     var archiveMeta by remember(normalizedArchivePath) { mutableStateOf<ArchiveMetaResponse?>(null) }
+    var localZipIndex by remember(normalizedArchivePath, localFile) { mutableStateOf<LocalZipIndex?>(null) }
     var innerPathStack by remember(normalizedArchivePath) { mutableStateOf(listOf("/")) }
     val currentInnerPath = innerPathStack.lastOrNull() ?: "/"
 
     var entries by remember { mutableStateOf<List<OpenListObject>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+    var loadingMessage by remember { mutableStateOf("正在读取压缩包目录…") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var archivePass by remember(normalizedArchivePath) { mutableStateOf("") }
     var showPasswordDialog by remember { mutableStateOf(false) }
@@ -181,11 +233,21 @@ internal fun ArchiveBrowserScreen(
     var passwordHint by remember { mutableStateOf<String?>(null) }
     var refreshNonce by remember { mutableIntStateOf(0) }
     var forceRefresh by remember { mutableStateOf(false) }
+    var preferLocalDownload by remember(normalizedArchivePath) { mutableStateOf(false) }
 
     var nestedPreview by remember { mutableStateOf<NestedArchivePreview?>(null) }
     var comicModePages by remember { mutableStateOf<List<ComicPageItem>?>(null) }
     var comicStartIndex by remember { mutableIntStateOf(0) }
     var autoComicTriggered by remember(normalizedArchivePath) { mutableStateOf(false) }
+    var isExtractingInner by remember { mutableStateOf(false) }
+    var activeAuxJob by remember { mutableStateOf<Job?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeAuxJob?.cancel()
+            activeAuxJob = null
+        }
+    }
 
     // Nested back navigation
     BackHandler(enabled = nestedPreview != null || comicModePages != null || innerPathStack.size > 1) {
@@ -196,11 +258,107 @@ internal fun ArchiveBrowserScreen(
         }
     }
 
-    // Load archive metadata + current directory entries
-    LaunchedEffect(normalizedArchivePath, currentInnerPath, archivePass, refreshNonce) {
+    suspend fun downloadArchiveToLocalCache(): File {
+        localFile?.takeIf { it.exists() && it.isFile }?.let { return it }
+        val offlineFile = container.offlineManager.localFile(server.id, normalizedArchivePath)
+        if (offlineFile != null && offlineFile.exists() && offlineFile.isFile) return offlineFile
+
+        val cacheKey = previewCacheKey(server, normalizedArchivePath, obj, null)
+        val cached = withContext(Dispatchers.IO) {
+            container.previewFileCache.existingFile(cacheKey, ext.ifBlank { "zip" })
+        }
+        if (cached != null) return cached
+
+        return if (cryptContext != null) {
+            val session = container.cryptProxyServer.createDirectSession(
+                context = cryptContext,
+                virtualOrRemotePath = normalizedArchivePath,
+                fileName = obj.name,
+                allowTailPrefetch = false,
+            ) ?: throw IllegalStateException("无法初始化加密直连会话")
+            val target = container.previewFileCache.targetFile(cacheKey, ext.ifBlank { "zip" })
+            try {
+                session.downloadDecryptedToFile(target)
+                target
+            } finally {
+                session.invalidate()
+            }
+        } else {
+            val remote = resolveRemoteFileTarget(container, server, normalizedArchivePath, obj, null)
+            container.previewFileCache.downloadToCache(
+                key = cacheKey,
+                extension = ext.ifBlank { "zip" },
+                url = remote.url,
+                headers = remote.headers,
+            )
+        }
+    }
+
+    // Load archive metadata + current directory entries (local ZipFile or OpenList Archive API)
+    LaunchedEffect(normalizedArchivePath, currentInnerPath, archivePass, refreshNonce, preferLocalDownload, localFile) {
         isLoading = true
         errorMessage = null
+        loadingMessage = "正在读取压缩包目录…"
+
         try {
+            val existingLocal = localFile?.takeIf { it.exists() && it.isFile }
+                ?: if (preferLocalDownload) null else null
+
+            // Branch A: Local ZIP/CBZ index already built or offline local file supplied
+            if (localZipIndex != null && !forceRefresh) {
+                val idx = localZipIndex!!
+                val list = idx.dirs[PathUtils.normalizePath(currentInnerPath)].orEmpty()
+                entries = list
+                isLoading = false
+                if (!autoComicTriggered &&
+                    currentInnerPath == "/" &&
+                    PathUtils.isComicArchive(obj.name) &&
+                    list.isNotEmpty() &&
+                    list.all { resolvePreviewCategory(it) == FilePreviewCategory.IMAGE }
+                ) {
+                    autoComicTriggered = true
+                    comicStartIndex = 0
+                    comicModePages = buildLocalComicPages(idx, currentInnerPath, list)
+                }
+                return@LaunchedEffect
+            }
+
+            val shouldParseLocal = existingLocal != null || preferLocalDownload
+            if (shouldParseLocal) {
+                val targetFile = existingLocal ?: run {
+                    loadingMessage = if (cryptContext != null) "正在解密并缓存压缩包…" else "正在下载压缩包到本地解析…"
+                    downloadArchiveToLocalCache()
+                }
+                if (!isZipMagic(targetFile)) {
+                    isLoading = false
+                    forceRefresh = false
+                    errorMessage = "当前文件（.${ext.uppercase(Locale.ROOT)}）暂不支持客户端本地解析（仅支持 ZIP / CBZ 格式），请使用外部解压应用打开。"
+                    return@LaunchedEffect
+                }
+                loadingMessage = "正在解析 ZIP 目录结构…"
+                val builtIndex = withContext(Dispatchers.IO) {
+                    parseLocalZipIndex(targetFile)
+                }
+                localZipIndex = builtIndex
+                val list = builtIndex.dirs[PathUtils.normalizePath(currentInnerPath)].orEmpty()
+                entries = list
+                forceRefresh = false
+                isLoading = false
+
+                if (!autoComicTriggered &&
+                    currentInnerPath == "/" &&
+                    PathUtils.isComicArchive(obj.name) &&
+                    list.isNotEmpty() &&
+                    list.all { resolvePreviewCategory(it) == FilePreviewCategory.IMAGE }
+                ) {
+                    autoComicTriggered = true
+                    comicStartIndex = 0
+                    comicModePages = buildLocalComicPages(builtIndex, currentInnerPath, list)
+                }
+                return@LaunchedEffect
+            }
+
+            // Branch B: Online OpenList Archive API
             var meta = archiveMeta
             if (meta == null || forceRefresh) {
                 meta = api.fetchArchiveMeta(
@@ -236,7 +394,7 @@ internal fun ArchiveBrowserScreen(
                         throw err
                     }
                     val treeFallback = extractNodesFromMetaTree(meta.safeContent, currentInnerPath)
-                    if (treeFallback.isNotEmpty() || meta.safeContent.isNotEmpty()) {
+                    if (treeFallback.isNotEmpty() || (currentInnerPath == "/" && meta.safeContent.isNotEmpty())) {
                         treeFallback
                     } else {
                         throw err
@@ -257,7 +415,7 @@ internal fun ArchiveBrowserScreen(
                 currentInnerPath == "/" &&
                 PathUtils.isComicArchive(obj.name) &&
                 sorted.isNotEmpty() &&
-                sorted.all { it.isImage }
+                sorted.all { resolvePreviewCategory(it) == FilePreviewCategory.IMAGE }
             ) {
                 autoComicTriggered = true
                 comicStartIndex = 0
@@ -270,20 +428,44 @@ internal fun ArchiveBrowserScreen(
                     meta = meta,
                 )
             }
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: OpenListApiError.ArchivePasswordRequired) {
             isLoading = false
             forceRefresh = false
             passwordHint = ex.message
             showPasswordDialog = true
+            if (entries.isEmpty()) {
+                errorMessage = "该压缩包已加密，请输入解压密码。"
+            }
         } catch (ex: Exception) {
+            // Auto-fallback to local ZIP/CBZ parser for bounded files when server archive API is unavailable
+            val canAutoFallbackLocal = !preferLocalDownload &&
+                localZipIndex == null &&
+                isZipLikeExt &&
+                (obj.size in 1L..MAX_AUTO_LOCAL_DOWNLOAD_BYTES || cryptContext != null)
+            if (canAutoFallbackLocal) {
+                AppLogger.i("Archive", "Server archive API failed (${ex.message}); falling back to local ZIP parser")
+                preferLocalDownload = true
+                return@LaunchedEffect
+            }
             AppLogger.e("Archive", "Failed loading archive $normalizedArchivePath ($currentInnerPath): ${ex.message}")
             isLoading = false
             forceRefresh = false
-            errorMessage = ex.message ?: "压缩包加载失败"
+            errorMessage = buildString {
+                append(ex.message ?: "压缩包加载失败")
+                if (!isZipLikeExt) {
+                    append("\n\n服务端未开启在线解压或当前格式（.")
+                    append(ext.uppercase(Locale.ROOT).ifBlank { "ARCHIVE" })
+                    append("）暂不支持在线解析，可下载后用外部解压应用打开。")
+                }
+            }
         }
     }
 
-    val currentImages = remember(entries) { entries.filter { it.isImage } }
+    val currentImages = remember(entries) {
+        entries.filter { resolvePreviewCategory(it) == FilePreviewCategory.IMAGE }
+    }
 
     // Comic Reader full-screen overlay
     val activeComicPages = comicModePages
@@ -299,68 +481,237 @@ internal fun ArchiveBrowserScreen(
         return
     }
 
-    // Nested FilePreviewRouter overlay for inner documents/text/pdf/web
+    // Nested preview overlay for inner documents/text/pdf/web/fallback
     val activeNested = nestedPreview
     if (activeNested != null) {
-        FilePreviewRouter(
-            container = container,
-            server = server,
-            path = "$normalizedArchivePath!${activeNested.innerPath}",
-            obj = activeNested.obj,
-            localFile = null,
-            directUrlOverride = activeNested.extractUrl,
-            onOpenVideo = onOpenVideo,
-            onOpenImages = onOpenImages,
-            onDismiss = { nestedPreview = null },
-        )
+        if (activeNested.forceFallbackDetail) {
+            FileDetailFallbackScreen(
+                container = container,
+                server = server,
+                path = "$normalizedArchivePath!${activeNested.innerPath}",
+                obj = activeNested.obj,
+                localFile = activeNested.extractedLocalFile,
+                directUrlOverride = activeNested.extractUrl,
+                cryptContext = null,
+                onOpenAsText = {
+                    nestedPreview = activeNested.copy(forceFallbackDetail = false)
+                },
+                onDismiss = { nestedPreview = null },
+            )
+        } else {
+            FilePreviewRouter(
+                container = container,
+                server = server,
+                path = "$normalizedArchivePath!${activeNested.innerPath}",
+                obj = activeNested.obj,
+                localFile = activeNested.extractedLocalFile,
+                directUrlOverride = activeNested.extractUrl,
+                onOpenVideo = onOpenVideo,
+                onOpenImages = onOpenImages,
+                onDismiss = { nestedPreview = null },
+            )
+        }
         return
+    }
+
+    fun openInnerEntry(item: OpenListObject) {
+        val itemInnerPath = PathUtils.join(currentInnerPath, item.name)
+        if (item.isFolder) {
+            innerPathStack = innerPathStack + itemInnerPath
+            return
+        }
+
+        val itemCategory = resolvePreviewCategory(item)
+        val localIdx = localZipIndex
+        if (localIdx != null) {
+            val rawEntryName = localIdx.entryNameByInnerPath[PathUtils.normalizePath(itemInnerPath)]
+            if (rawEntryName == null) {
+                Toast.makeText(context, "找不到压缩包内条目：${item.name}", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (itemCategory == FilePreviewCategory.IMAGE) {
+                val pages = buildLocalComicPages(localIdx, currentInnerPath, currentImages)
+                val idx = currentImages.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                if (pages.isNotEmpty()) {
+                    comicStartIndex = idx
+                    comicModePages = pages
+                }
+                return
+            }
+            if (isExtractingInner) return
+            isExtractingInner = true
+            activeAuxJob?.cancel()
+            activeAuxJob = scope.launch {
+                try {
+                    val extracted = withContext(Dispatchers.IO) {
+                        extractLocalZipEntryToCache(
+                            container = container,
+                            zipIndex = localIdx,
+                            rawEntryName = rawEntryName,
+                            itemName = item.name,
+                            cacheKey = "zip|${localIdx.file.absolutePath}|${localIdx.file.lastModified()}|$itemInnerPath",
+                        )
+                    }
+                    isExtractingInner = false
+                    val virtualPath = "$normalizedArchivePath!$itemInnerPath"
+                    when (itemCategory) {
+                        FilePreviewCategory.VIDEO -> {
+                            onOpenVideo(virtualPath, item, extracted.toURI().toString())
+                        }
+
+                        FilePreviewCategory.AUDIO -> {
+                            val track = AudioTrackItem(
+                                id = "${server.id}|$virtualPath",
+                                serverId = server.id,
+                                serverName = server.displayName,
+                                path = virtualPath,
+                                title = item.name,
+                                url = extracted.toURI().toString(),
+                                headers = emptyMap(),
+                                isEncrypted = cryptContext != null,
+                            )
+                            container.audioPlayerManager.playQueue(listOf(track), 0)
+                            Toast.makeText(context, "开始播放：${item.name}", Toast.LENGTH_SHORT).show()
+                        }
+
+                        else -> {
+                            nestedPreview = NestedArchivePreview(
+                                innerPath = itemInnerPath,
+                                obj = item,
+                                extractUrl = null,
+                                extractedLocalFile = extracted,
+                            )
+                        }
+                    }
+                } catch (_: CancellationException) {
+                    isExtractingInner = false
+                } catch (ex: Exception) {
+                    isExtractingInner = false
+                    AppLogger.e("Archive", "Local zip extract failed for $itemInnerPath: ${ex.message}")
+                    Toast.makeText(context, "解压条目失败：${ex.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                }
+            }
+            return
+        }
+
+        // Online OpenList archive entry
+        val effectiveSign = item.sign.ifEmpty { archiveMeta?.sign.orEmpty() }
+        val extractUrl = api.archiveExtractUrl(
+            archivePath = normalizedArchivePath,
+            innerPath = itemInnerPath,
+            archivePass = archivePass,
+            sign = effectiveSign,
+            baseRawUrl = archiveMeta?.rawUrl,
+        )
+        val virtualPath = "$normalizedArchivePath!$itemInnerPath"
+
+        when (itemCategory) {
+            FilePreviewCategory.VIDEO -> {
+                onOpenVideo(virtualPath, item, extractUrl)
+            }
+
+            FilePreviewCategory.IMAGE -> {
+                val imagePairs = currentImages.map { img ->
+                    val p = PathUtils.join(currentInnerPath, img.name)
+                    "$normalizedArchivePath!$p" to img
+                }
+                val directUrls = currentImages.associate { img ->
+                    val p = PathUtils.join(currentInnerPath, img.name)
+                    val u = api.archiveExtractUrl(
+                        archivePath = normalizedArchivePath,
+                        innerPath = p,
+                        archivePass = archivePass,
+                        sign = img.sign.ifEmpty { archiveMeta?.sign.orEmpty() },
+                        baseRawUrl = archiveMeta?.rawUrl,
+                    )
+                    "$normalizedArchivePath!$p" to u
+                }
+                val idx = currentImages.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                onOpenImages(imagePairs, idx, directUrls)
+            }
+
+            FilePreviewCategory.AUDIO -> {
+                val audioItems = entries.filter { resolvePreviewCategory(it) == FilePreviewCategory.AUDIO }
+                val tracks = audioItems.map { audio ->
+                    val p = PathUtils.join(currentInnerPath, audio.name)
+                    val u = api.archiveExtractUrl(
+                        archivePath = normalizedArchivePath,
+                        innerPath = p,
+                        archivePass = archivePass,
+                        sign = audio.sign.ifEmpty { archiveMeta?.sign.orEmpty() },
+                        baseRawUrl = archiveMeta?.rawUrl,
+                    )
+                    AudioTrackItem(
+                        id = "${server.id}|$normalizedArchivePath!$p",
+                        serverId = server.id,
+                        serverName = server.displayName,
+                        path = "$normalizedArchivePath!$p",
+                        title = audio.name,
+                        url = u,
+                        headers = api.authHeadersForUrl(u),
+                        isEncrypted = false,
+                    )
+                }
+                val startIdx = audioItems.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                container.audioPlayerManager.playQueue(tracks, startIdx)
+                Toast.makeText(context, "开始播放：${item.name}", Toast.LENGTH_SHORT).show()
+            }
+
+            FilePreviewCategory.ARCHIVE -> {
+                // Match iOS ArchiveBrowserView.swift:377 — OpenList cannot recursively browse archive-in-archive
+                nestedPreview = NestedArchivePreview(
+                    innerPath = itemInnerPath,
+                    obj = item,
+                    extractUrl = extractUrl,
+                    forceFallbackDetail = true,
+                )
+            }
+
+            else -> {
+                nestedPreview = NestedArchivePreview(
+                    innerPath = itemInnerPath,
+                    obj = item,
+                    extractUrl = extractUrl,
+                )
+            }
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         AmbientGlassBackground()
 
         Column(modifier = Modifier.fillMaxSize()) {
+            val modeLabel = if (localZipIndex != null) "本地 ZIP 解析" else "压缩包在线浏览"
             PreviewTopBar(
                 title = if (currentInnerPath == "/") obj.name else PathUtils.lastPathComponent(currentInnerPath),
                 subtitle = if (currentInnerPath == "/") {
-                    "压缩包在线浏览 · 共 ${entries.size} 项"
+                    "$modeLabel · 共 ${entries.size} 项"
                 } else {
                     currentInnerPath
                 },
+                isEncrypted = cryptContext != null || archiveMeta?.encrypted == true,
                 onDismiss = {
                     if (innerPathStack.size > 1) {
                         innerPathStack = innerPathStack.dropLast(1)
                     } else {
+                        activeAuxJob?.cancel()
                         onDismiss()
                     }
                 },
             ) {
-                if (currentImages.isNotEmpty() && !isLoading) {
-                    TextButton(
+                if ((archiveMeta?.encrypted == true || archivePass.isNotEmpty()) && localZipIndex == null) {
+                    IconButton(
                         onClick = {
-                            comicStartIndex = 0
-                            comicModePages = buildComicPages(
-                                api = api,
-                                archivePath = normalizedArchivePath,
-                                innerDir = currentInnerPath,
-                                images = currentImages,
-                                archivePass = archivePass,
-                                meta = archiveMeta,
-                            )
+                            passwordInput = archivePass
+                            showPasswordDialog = true
                         },
-                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        modifier = Modifier.size(34.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.AutoStories,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = " 漫画模式阅读",
-                            color = colors.accent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = "输入或修改解压密码",
+                            tint = colors.warning,
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                 }
@@ -368,64 +719,18 @@ internal fun ArchiveBrowserScreen(
                 IconButton(
                     onClick = {
                         forceRefresh = true
+                        if (localZipIndex != null) localZipIndex = null
                         refreshNonce += 1
                     },
+                    modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "刷新",
                         tint = colors.accent,
+                        modifier = Modifier.size(19.dp),
                     )
                 }
-            }
-
-            // Inner directory breadcrumb bar when navigated deeper than root
-            if (innerPathStack.size > 1) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(colors.cardBackground.copy(alpha = 0.85f))
-                        .clickable { innerPathStack = innerPathStack.dropLast(1) }
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "返回上一级",
-                        tint = colors.accent,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "返回上一级",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                        color = colors.accent,
-                    )
-                    Spacer(modifier = Modifier.weight(1f))
-                    Text(
-                        text = currentInnerPath,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = colors.secondaryLabel,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
-            }
-
-            // Optional archive comment header
-            val comment = archiveMeta?.comment?.trim().orEmpty()
-            if (comment.isNotEmpty() && currentInnerPath == "/" && !isLoading) {
-                Text(
-                    text = comment,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.secondaryLabel,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(colors.cardBackground.copy(alpha = 0.72f))
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                )
-                HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
             }
 
             Box(
@@ -436,20 +741,61 @@ internal fun ArchiveBrowserScreen(
             ) {
                 when {
                     isLoading -> {
-                        PreviewLoadingView(message = "正在读取压缩包目录…")
+                        PreviewLoadingView(message = loadingMessage)
                     }
 
                     errorMessage != null -> {
                         PreviewErrorView(
-                            title = "无法在线浏览压缩包",
+                            title = "无法浏览压缩包",
                             message = errorMessage ?: "未知错误",
                             onRetry = {
                                 forceRefresh = true
                                 refreshNonce += 1
                             },
-                            secondaryActionLabel = if (archiveMeta?.encrypted == true) "输入解压密码" else null,
-                            onSecondaryAction = if (archiveMeta?.encrypted == true) {
-                                { showPasswordDialog = true }
+                            secondaryActionLabel = when {
+                                archiveMeta?.encrypted == true -> "输入解压密码"
+                                isZipLikeExt && localZipIndex == null && !preferLocalDownload -> "下载并本地解析"
+                                else -> "用外部应用打开"
+                            },
+                            onSecondaryAction = when {
+                                archiveMeta?.encrypted == true -> {
+                                    {
+                                        passwordInput = archivePass
+                                        showPasswordDialog = true
+                                    }
+                                }
+
+                                isZipLikeExt && localZipIndex == null && !preferLocalDownload -> {
+                                    { preferLocalDownload = true }
+                                }
+
+                                else -> {
+                                    {
+                                        activeAuxJob?.cancel()
+                                        activeAuxJob = scope.launch {
+                                            try {
+                                                Toast.makeText(context, "正在准备外部打开…", Toast.LENGTH_SHORT).show()
+                                                val file = downloadArchiveToLocalCache()
+                                                openLocalFileExternally(context, container, file, obj.name)
+                                            } catch (_: CancellationException) {
+                                                // User cancelled
+                                            } catch (ex: Exception) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "准备文件失败：${ex.message ?: "未知错误"}",
+                                                    Toast.LENGTH_LONG,
+                                                ).show()
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            tertiaryActionLabel = if (localFile == null) "加入离线下载" else null,
+                            onTertiaryAction = if (localFile == null) {
+                                {
+                                    container.offlineManager.enqueue(server, normalizedArchivePath, obj)
+                                    Toast.makeText(context, "已加入离线下载队列", Toast.LENGTH_SHORT).show()
+                                }
                             } else {
                                 null
                             },
@@ -470,108 +816,187 @@ internal fun ArchiveBrowserScreen(
                     else -> {
                         val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
                         val readableMaxWidth = if (layoutInfo.isTabletOrWide) 860.dp else Dp.Unspecified
+                        val comment = archiveMeta?.comment?.trim().orEmpty()
+                        val localIdx = localZipIndex
 
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
-                            item {
+                            // Liquid Glass summary / breadcrumb / comic mode header card (matching iOS Section 1)
+                            item(key = "archive_header") {
                                 ReadableContentContainer(maxWidth = readableMaxWidth) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(16.dp))
-                                            .background(colors.cardBackground),
+                                    GlassCard(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        cornerRadius = 18.dp,
                                     ) {
-                                        entries.forEachIndexed { index, item ->
-                                            val itemInnerPath = PathUtils.join(currentInnerPath, item.name)
-                                            ArchiveEntryRow(
-                                                item = item,
-                                                onClick = {
-                                                    if (item.isFolder) {
-                                                        innerPathStack = innerPathStack + itemInnerPath
-                                                    } else {
-                                                        val effectiveSign = item.sign.ifEmpty { archiveMeta?.sign.orEmpty() }
-                                                        val extractUrl = api.archiveExtractUrl(
-                                                            archivePath = normalizedArchivePath,
-                                                            innerPath = itemInnerPath,
-                                                            archivePass = archivePass,
-                                                            sign = effectiveSign,
-                                                            baseRawUrl = archiveMeta?.rawUrl,
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.FolderZip,
+                                                    contentDescription = null,
+                                                    tint = colors.warning,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                                Text(
+                                                    text = currentInnerPath,
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                    ),
+                                                    color = colors.secondaryLabel,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                if (localIdx != null) {
+                                                    Text(
+                                                        text = localIdx.charset.name(),
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        ),
+                                                        color = colors.teal,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .background(colors.teal.copy(alpha = 0.14f))
+                                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                                if (innerPathStack.size > 1) {
+                                                    GlassPill(
+                                                        onClick = { innerPathStack = innerPathStack.dropLast(1) },
+                                                        tint = colors.accent,
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                                            contentDescription = null,
+                                                            tint = colors.accent,
+                                                            modifier = Modifier.size(14.dp),
                                                         )
-                                                        val virtualPath = "$normalizedArchivePath!$itemInnerPath"
+                                                        Text(
+                                                            text = "返回上级",
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                            color = colors.accent,
+                                                        )
+                                                    }
+                                                }
+                                            }
 
-                                                        when (item.category) {
-                                                            FilePreviewCategory.VIDEO -> {
-                                                                onOpenVideo(virtualPath, item, extractUrl)
-                                                            }
+                                            if (comment.isNotEmpty() && currentInnerPath == "/") {
+                                                IosHairlineDivider(startIndent = 14.dp)
+                                                Text(
+                                                    text = comment,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = colors.secondaryLabel,
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                                                )
+                                            }
 
-                                                            FilePreviewCategory.IMAGE -> {
-                                                                val imagePairs = currentImages.map { img ->
-                                                                    val p = PathUtils.join(currentInnerPath, img.name)
-                                                                    "$normalizedArchivePath!$p" to img
-                                                                }
-                                                                val directUrls = currentImages.associate { img ->
-                                                                    val p = PathUtils.join(currentInnerPath, img.name)
-                                                                    val u = api.archiveExtractUrl(
-                                                                        archivePath = normalizedArchivePath,
-                                                                        innerPath = p,
-                                                                        archivePass = archivePass,
-                                                                        sign = img.sign.ifEmpty { archiveMeta?.sign.orEmpty() },
-                                                                        baseRawUrl = archiveMeta?.rawUrl,
-                                                                    )
-                                                                    "$normalizedArchivePath!$p" to u
-                                                                }
-                                                                val idx = currentImages.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                                onOpenImages(imagePairs, idx, directUrls)
-                                                            }
+                                            if (localIdx != null && localIdx.skippedUnsafeCount > 0 && currentInnerPath == "/") {
+                                                IosHairlineDivider(startIndent = 14.dp)
+                                                Text(
+                                                    text = "安全提示：已自动拦截 ${localIdx.skippedUnsafeCount} 个含非法越界路径（Zip Slip）的条目。",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.warning,
+                                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                                )
+                                            }
 
-                                                            FilePreviewCategory.AUDIO -> {
-                                                                val audioItems = entries.filter { it.isAudio }
-                                                                val tracks = audioItems.map { audio ->
-                                                                    val p = PathUtils.join(currentInnerPath, audio.name)
-                                                                    val u = api.archiveExtractUrl(
-                                                                        archivePath = normalizedArchivePath,
-                                                                        innerPath = p,
-                                                                        archivePass = archivePass,
-                                                                        sign = audio.sign.ifEmpty { archiveMeta?.sign.orEmpty() },
-                                                                        baseRawUrl = archiveMeta?.rawUrl,
-                                                                    )
-                                                                    AudioTrackItem(
-                                                                        id = "${server.id}|$normalizedArchivePath!$p",
-                                                                        serverId = server.id,
-                                                                        serverName = server.displayName,
-                                                                        path = "$normalizedArchivePath!$p",
-                                                                        title = audio.name,
-                                                                        url = u,
-                                                                        headers = api.authHeadersForUrl(u),
-                                                                        isEncrypted = false,
-                                                                    )
-                                                                }
-                                                                val startIdx = audioItems.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                                container.audioPlayerManager.playQueue(tracks, startIdx)
-                                                                Toast.makeText(context, "开始播放：${item.name}", Toast.LENGTH_SHORT).show()
-                                                            }
-
-                                                            else -> {
-                                                                nestedPreview = NestedArchivePreview(
-                                                                    innerPath = itemInnerPath,
-                                                                    obj = item,
-                                                                    extractUrl = extractUrl,
+                                            if (currentImages.isNotEmpty()) {
+                                                IosHairlineDivider(startIndent = 14.dp)
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable {
+                                                            comicStartIndex = 0
+                                                            comicModePages = if (localIdx != null) {
+                                                                buildLocalComicPages(localIdx, currentInnerPath, currentImages)
+                                                            } else {
+                                                                buildComicPages(
+                                                                    api = api,
+                                                                    archivePath = normalizedArchivePath,
+                                                                    innerDir = currentInnerPath,
+                                                                    images = currentImages,
+                                                                    archivePass = archivePass,
+                                                                    meta = archiveMeta,
                                                                 )
                                                             }
                                                         }
-                                                    }
-                                                },
+                                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.AutoStories,
+                                                        contentDescription = null,
+                                                        tint = colors.accent,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                    Text(
+                                                        text = "漫画模式阅读（共 ${currentImages.size} 张图片）",
+                                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = colors.accent,
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                    Icon(
+                                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                                        contentDescription = null,
+                                                        tint = colors.accent.copy(alpha = 0.7f),
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Translucent Liquid Glass Inset-Grouped entries list
+                            item(key = "archive_entries") {
+                                ReadableContentContainer(maxWidth = readableMaxWidth) {
+                                    IosGroupedSection(title = "压缩包内容（${entries.size} 项）") {
+                                        entries.forEachIndexed { index, item ->
+                                            ArchiveEntryRow(
+                                                item = item,
+                                                onClick = { openInnerEntry(item) },
                                             )
                                             if (index < entries.lastIndex) {
-                                                IosHairlineDivider(startIndent = 56.dp)
+                                                IosHairlineDivider(startIndent = 58.dp)
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+
+                // Extraction overlay when extracting a single file from a local ZIP
+                AnimatedVisibility(
+                    visible = isExtractingInner,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.Center),
+                ) {
+                    FloatingGlassCapsule {
+                        CircularProgressIndicator(
+                            color = colors.accent,
+                            strokeWidth = 2.2.dp,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "正在解压所选文件…",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                            color = colors.label,
+                        )
                     }
                 }
             }
@@ -655,15 +1080,15 @@ private fun ArchiveEntryRow(
         Box(
             modifier = Modifier
                 .size(34.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(tint.copy(alpha = 0.14f)),
+                .clip(RoundedCornerShape(9.dp))
+                .background(tint.copy(alpha = 0.16f)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = tint,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(19.dp),
             )
         }
         Spacer(modifier = Modifier.width(12.dp))
@@ -711,7 +1136,7 @@ private fun ArchiveEntryRow(
 private fun archiveItemIconAndTint(
     item: OpenListObject,
     colors: com.openlist.android.ui.theme.OpenListColors,
-): Pair<ImageVector, Color> = when (item.category) {
+): Pair<ImageVector, Color> = when (resolvePreviewCategory(item)) {
     FilePreviewCategory.FOLDER -> Icons.Rounded.Folder to colors.accent
     FilePreviewCategory.VIDEO -> Icons.Rounded.Movie to colors.purple
     FilePreviewCategory.IMAGE -> Icons.Rounded.Image to colors.success
@@ -743,6 +1168,23 @@ private fun buildComicPages(
     ComicPageItem(name = img.name, innerPath = innerPath, url = url)
 }
 
+private fun buildLocalComicPages(
+    zipIndex: LocalZipIndex,
+    innerDir: String,
+    images: List<OpenListObject>,
+): List<ComicPageItem> = images.mapNotNull { img ->
+    val innerPath = PathUtils.normalizePath(PathUtils.join(innerDir, img.name))
+    val rawEntry = zipIndex.entryNameByInnerPath[innerPath] ?: return@mapNotNull null
+    ComicPageItem(
+        name = img.name,
+        innerPath = innerPath,
+        url = "zip://${zipIndex.file.absolutePath}!$innerPath",
+        localZipFile = zipIndex.file,
+        localEntryName = rawEntry,
+        localCharset = zipIndex.charset,
+    )
+}
+
 private fun extractNodesFromMetaTree(
     roots: List<ArchiveContentNode>,
     innerPath: String,
@@ -754,7 +1196,7 @@ private fun extractNodesFromMetaTree(
     val segments = normalized.removePrefix("/").split('/').filter { it.isNotEmpty() }
     var currentNodes = roots
     for (seg in segments) {
-        val next = currentNodes.firstOrNull { it.name == seg } ?: return emptyList()
+        val next = currentNodes.firstOrNull { it.isDir && it.name == seg } ?: return emptyList()
         currentNodes = next.safeChildren
     }
     return currentNodes.map { it.toObject() }
@@ -765,6 +1207,247 @@ private fun naturalSortKey(name: String): String {
     return regex.replace(name.lowercase(Locale.ROOT)) { match ->
         match.value.padStart(10, '0')
     }
+}
+
+// -----------------------------------------------------------------------------
+// Local ZIP / CBZ Parser (UTF-8 + GB18030/GBK fallback, Zip Slip protection)
+// -----------------------------------------------------------------------------
+
+private fun isZipMagic(file: File): Boolean {
+    if (!file.exists() || !file.isFile || file.length() < 4L) return false
+    return runCatching {
+        file.inputStream().use { input ->
+            val header = ByteArray(4)
+            val read = input.read(header)
+            read == 4 &&
+                header[0] == 0x50.toByte() && // 'P'
+                header[1] == 0x4B.toByte() && // 'K'
+                (header[2] == 0x03.toByte() || header[2] == 0x05.toByte() || header[2] == 0x07.toByte())
+        }
+    }.getOrDefault(false)
+}
+
+private fun openZipWithCharset(file: File, charset: Charset): ZipFile {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        ZipFile(file, charset)
+    } else {
+        ZipFile(file)
+    }
+}
+
+/**
+ * Sanitizes a raw ZIP entry path against Zip Slip (`../`, drive letters, null bytes, backslashes).
+ * Returns null if the entry is unsafe or macOS resource-fork metadata.
+ */
+private fun sanitizeZipEntryPath(rawName: String): Pair<List<String>, Boolean>? {
+    if (rawName.isEmpty() || rawName.indexOf('\u0000') >= 0) return null
+    val unified = rawName.replace('\\', '/')
+    if (unified.startsWith("/") || (unified.length >= 2 && unified[1] == ':')) return null
+    val isExplicitDir = unified.endsWith("/")
+    val parts = unified.split('/').filter { it.isNotEmpty() }
+    if (parts.isEmpty()) return null
+    for (seg in parts) {
+        if (seg == ".." || seg == "." || seg.contains('\u0000')) return null
+    }
+    // Hide macOS Finder resource forks
+    if (parts.first() == "__MACOSX" || parts.last() == ".DS_Store" || parts.last().startsWith("._")) {
+        return null
+    }
+    return parts to isExplicitDir
+}
+
+private fun parseLocalZipIndex(file: File): LocalZipIndex {
+    val gbkCharset = runCatching { Charset.forName("GB18030") }
+        .getOrElse { runCatching { Charset.forName("GBK") }.getOrDefault(StandardCharsets.UTF_8) }
+
+    var selectedCharset: Charset = StandardCharsets.UTF_8
+    var zip: ZipFile = try {
+        val utf8Zip = openZipWithCharset(file, StandardCharsets.UTF_8)
+        val hasReplacement = runCatching {
+            val en = utf8Zip.entries()
+            var bad = false
+            var checked = 0
+            while (en.hasMoreElements() && checked < 500) {
+                val e = en.nextElement()
+                if (e.name.contains('\uFFFD')) {
+                    bad = true
+                    break
+                }
+                checked++
+            }
+            bad
+        }.getOrDefault(true)
+        if (hasReplacement && gbkCharset != StandardCharsets.UTF_8) {
+            runCatching { utf8Zip.close() }
+            selectedCharset = gbkCharset
+            openZipWithCharset(file, gbkCharset)
+        } else {
+            utf8Zip
+        }
+    } catch (_: IllegalArgumentException) {
+        selectedCharset = gbkCharset
+        openZipWithCharset(file, gbkCharset)
+    }
+
+    val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }
+
+    val dirChildren = LinkedHashMap<String, LinkedHashMap<String, OpenListObject>>()
+    val entryMap = HashMap<String, String>()
+    var skippedUnsafe = 0
+    var entryCount = 0
+
+    zip.use { zf ->
+        val enumeration = zf.entries()
+        while (enumeration.hasMoreElements() && entryCount < MAX_LOCAL_ZIP_ENTRIES) {
+            val entry: ZipEntry = enumeration.nextElement()
+            entryCount++
+            val rawName = entry.name
+            val sanitized = sanitizeZipEntryPath(rawName)
+            if (sanitized == null) {
+                if (rawName.contains("..") || rawName.startsWith("/") || rawName.startsWith("\\")) {
+                    skippedUnsafe++
+                }
+                continue
+            }
+            val (segments, isExplicitDir) = sanitized
+            val isDir = entry.isDirectory || isExplicitDir
+
+            // Ensure all parent directory nodes exist in the virtual directory tree
+            var currentDir = "/"
+            for (i in 0 until segments.lastIndex) {
+                val dirName = segments[i]
+                val bucket = dirChildren.getOrPut(currentDir) { LinkedHashMap() }
+                if (!bucket.containsKey("D|$dirName")) {
+                    bucket["D|$dirName"] = OpenListObject(
+                        name = dirName,
+                        size = 0L,
+                        isDir = true,
+                        type = 1,
+                    )
+                }
+                currentDir = PathUtils.join(currentDir, dirName)
+            }
+
+            val leafName = segments.last()
+            val modifiedStr = if (entry.time > 0L) isoFmt.format(Date(entry.time)) else ""
+            val leafBucket = dirChildren.getOrPut(currentDir) { LinkedHashMap() }
+            if (isDir) {
+                if (!leafBucket.containsKey("D|$leafName")) {
+                    leafBucket["D|$leafName"] = OpenListObject(
+                        name = leafName,
+                        size = 0L,
+                        isDir = true,
+                        modified = modifiedStr,
+                        type = 1,
+                    )
+                }
+                dirChildren.getOrPut(PathUtils.join(currentDir, leafName)) { LinkedHashMap() }
+            } else {
+                val safeSize = entry.size.coerceAtLeast(0L)
+                leafBucket["F|$leafName"] = OpenListObject(
+                    name = leafName,
+                    size = safeSize,
+                    isDir = false,
+                    modified = modifiedStr,
+                    type = 0,
+                )
+                val innerPath = PathUtils.normalizePath(PathUtils.join(currentDir, leafName))
+                entryMap[innerPath] = rawName
+            }
+        }
+    }
+
+    val sortedDirs = dirChildren.mapValues { (_, childMap) ->
+        childMap.values.sortedWith(
+            compareByDescending<OpenListObject> { it.isFolder }
+                .thenBy { naturalSortKey(it.name) },
+        )
+    }
+
+    return LocalZipIndex(
+        file = file,
+        charset = selectedCharset,
+        dirs = sortedDirs,
+        entryNameByInnerPath = entryMap,
+        skippedUnsafeCount = skippedUnsafe,
+    )
+}
+
+private fun readBoundedStream(input: InputStream, maxBytes: Long): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(16 * 1024)
+    var total = 0L
+    while (true) {
+        val n = input.read(buf)
+        if (n <= 0) break
+        total += n
+        if (total > maxBytes) {
+            throw IllegalStateException("压缩包内单文件超过安全大小限制（${Formatters.formatBytes(maxBytes)}）")
+        }
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
+private fun extractLocalZipEntryToCache(
+    container: AppContainer,
+    zipIndex: LocalZipIndex,
+    rawEntryName: String,
+    itemName: String,
+    cacheKey: String,
+): File {
+    val sanitized = sanitizeZipEntryPath(rawEntryName)
+        ?: throw SecurityException("拦截到不安全的压缩包路径：$rawEntryName")
+    if (sanitized.second) {
+        throw IllegalArgumentException("无法解压目录条目")
+    }
+    val ext = PathUtils.fileExtension(itemName).lowercase(Locale.ROOT)
+    container.previewFileCache.existingFile(cacheKey, ext)?.let { return it }
+
+    val target = container.previewFileCache.targetFile(cacheKey, ext)
+    val parentCanon = target.parentFile?.canonicalFile
+        ?: throw IllegalStateException("无效缓存目录")
+    if (!target.canonicalFile.path.startsWith(parentCanon.path + File.separator)) {
+        throw SecurityException("目标缓存路径越界")
+    }
+
+    val tmp = File(parentCanon, "${target.name}.part")
+    openZipWithCharset(zipIndex.file, zipIndex.charset).use { zf ->
+        val entry = zf.getEntry(rawEntryName)
+            ?: throw IllegalStateException("压缩包中找不到条目：$itemName")
+        if (entry.size > MAX_LOCAL_ZIP_EXTRACT_BYTES) {
+            throw IllegalStateException("单文件过大（超过 ${Formatters.formatBytes(MAX_LOCAL_ZIP_EXTRACT_BYTES)}）")
+        }
+        try {
+            zf.getInputStream(entry).use { input ->
+                FileOutputStream(tmp).use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_LOCAL_ZIP_EXTRACT_BYTES) {
+                            throw IllegalStateException("解压内容超过安全上限（${Formatters.formatBytes(MAX_LOCAL_ZIP_EXTRACT_BYTES)}）")
+                        }
+                        output.write(buf, 0, n)
+                    }
+                    output.flush()
+                }
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (ex: Exception) {
+            runCatching { tmp.delete() }
+            throw ex
+        }
+    }
+    return target
 }
 
 // -----------------------------------------------------------------------------
@@ -789,6 +1472,8 @@ fun ArchiveComicReaderScreen(
     var currentIndex by remember(pages) { mutableIntStateOf(safeStart) }
     var showHud by remember { mutableStateOf(true) }
     var verticalMode by remember { mutableStateOf(false) }
+
+    BackHandler(onBack = onDismiss)
 
     val pagerState = rememberPagerState(
         initialPage = safeStart,
@@ -850,7 +1535,7 @@ fun ArchiveComicReaderScreen(
                             ComicPageView(
                                 container = container,
                                 server = server,
-                                url = page.url,
+                                page = page,
                                 zoomable = false,
                                 onSingleTap = { showHud = !showHud },
                             )
@@ -867,14 +1552,14 @@ fun ArchiveComicReaderScreen(
                 ComicPageView(
                     container = container,
                     server = server,
-                    url = pages[idx].url,
+                    page = pages[idx],
                     zoomable = true,
                     onSingleTap = { showHud = !showHud },
                 )
             }
         }
 
-        // Top HUD
+        // Top Liquid Glass HUD matching iOS ArchiveComicReaderView
         AnimatedVisibility(
             visible = showHud,
             enter = fadeIn(),
@@ -890,13 +1575,11 @@ fun ArchiveComicReaderScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.56f))
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
+                GlassCircle(
+                    size = 40.dp,
+                    tint = Color.Black,
+                    clear = true,
+                    onClick = onDismiss,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -924,13 +1607,11 @@ fun ArchiveComicReaderScreen(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.56f))
-                        .clickable { verticalMode = !verticalMode },
-                    contentAlignment = Alignment.Center,
+                GlassCircle(
+                    size = 40.dp,
+                    tint = Color.Black,
+                    clear = true,
+                    onClick = { verticalMode = !verticalMode },
                 ) {
                     Icon(
                         imageVector = if (verticalMode) Icons.Rounded.ViewCarousel else Icons.Rounded.ViewAgenda,
@@ -942,7 +1623,7 @@ fun ArchiveComicReaderScreen(
             }
         }
 
-        // Bottom HUD with page jump slider
+        // Bottom Liquid Glass HUD with page jump slider
         AnimatedVisibility(
             visible = showHud && pages.size > 1,
             enter = fadeIn(),
@@ -959,9 +1640,13 @@ fun ArchiveComicReaderScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(Color.Black.copy(alpha = 0.68f))
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .liquidGlass(
+                            shape = RoundedCornerShape(22.dp),
+                            tint = Color.Black,
+                            clear = true,
+                            elevated = true,
+                        )
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -971,7 +1656,7 @@ fun ArchiveComicReaderScreen(
                         Text(
                             text = if (verticalMode) "条漫模式" else "翻页模式",
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.78f),
+                            color = Color.White.copy(alpha = 0.82f),
                         )
                         Text(
                             text = "第 ${currentIndex + 1} / ${pages.size} 页",
@@ -1001,7 +1686,7 @@ fun ArchiveComicReaderScreen(
                         colors = SliderDefaults.colors(
                             thumbColor = Color.White,
                             activeTrackColor = colors.accent,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                            inactiveTrackColor = Color.White.copy(alpha = 0.28f),
                         ),
                     )
                 }
@@ -1014,45 +1699,53 @@ fun ArchiveComicReaderScreen(
 private fun ComicPageView(
     container: AppContainer,
     server: ServerConfig,
-    url: String,
+    page: ComicPageItem,
     zoomable: Boolean,
     onSingleTap: () -> Unit,
 ) {
-    var bitmap by remember(url) { mutableStateOf(ComicPageBitmapCache.get(url)) }
-    var failed by remember(url) { mutableStateOf(false) }
-    var reloadNonce by remember(url) { mutableIntStateOf(0) }
+    val cacheKey = page.url
+    var bitmap by remember(cacheKey) { mutableStateOf(ComicPageBitmapCache.get(cacheKey)) }
+    var failed by remember(cacheKey) { mutableStateOf(false) }
+    var reloadNonce by remember(cacheKey) { mutableIntStateOf(0) }
 
-    var scale by remember(url) { mutableFloatStateOf(1f) }
-    var offset by remember(url) { mutableStateOf(Offset.Zero) }
+    var scale by remember(cacheKey) { mutableFloatStateOf(1f) }
+    var offset by remember(cacheKey) { mutableStateOf(Offset.Zero) }
 
-    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-        val nextScale = (scale * zoomChange).coerceIn(1f, 4.5f)
-        scale = nextScale
-        offset = if (nextScale > 1.02f) {
-            Offset(
-                x = (offset.x + panChange.x).coerceIn(-1600f, 1600f),
-                y = (offset.y + panChange.y).coerceIn(-2200f, 2200f),
-            )
-        } else {
-            Offset.Zero
-        }
-    }
-
-    LaunchedEffect(url, reloadNonce) {
+    LaunchedEffect(cacheKey, reloadNonce) {
         if (bitmap != null && !bitmap!!.isRecycled) return@LaunchedEffect
         failed = false
         try {
-            val api = container.appState.api(server)
-            val data = api.downloadData(url, maxBytes = 32L * 1024L * 1024L)
+            val data: ByteArray = if (page.localZipFile != null && page.localEntryName != null) {
+                withContext(Dispatchers.IO) {
+                    val charset = page.localCharset ?: StandardCharsets.UTF_8
+                    openZipWithCharset(page.localZipFile, charset).use { zf ->
+                        val entry = zf.getEntry(page.localEntryName)
+                            ?: throw IllegalStateException("找不到页面条目")
+                        zf.getInputStream(entry).use { input ->
+                            readBoundedStream(input, MAX_LOCAL_ZIP_COMIC_PAGE_BYTES)
+                        }
+                    }
+                }
+            } else {
+                val api = container.appState.api(server)
+                api.downloadData(page.url, maxBytes = MAX_LOCAL_ZIP_COMIC_PAGE_BYTES)
+            }
             val decoded = withContext(Dispatchers.Default) {
-                decodeDownsampledBitmap(data, maxDimension = 2200)
+                try {
+                    decodeDownsampledBitmap(data, maxDimension = 2200)
+                } catch (_: OutOfMemoryError) {
+                    ComicPageBitmapCache.trimHalf()
+                    decodeDownsampledBitmap(data, maxDimension = 1400)
+                }
             }
             if (decoded != null) {
-                ComicPageBitmapCache.put(url, decoded)
+                ComicPageBitmapCache.put(cacheKey, decoded)
                 bitmap = decoded
             } else {
                 failed = true
             }
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             AppLogger.w("Comic", "Failed loading comic page: ${ex.message}")
             failed = true
@@ -1066,7 +1759,7 @@ private fun ComicPageView(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(url) {
+                        .pointerInput(cacheKey) {
                             detectTapGestures(
                                 onTap = { onSingleTap() },
                                 onDoubleTap = {
@@ -1079,13 +1772,37 @@ private fun ComicPageView(
                                 },
                             )
                         }
-                        .then(
-                            if (scale > 1.02f) {
-                                Modifier.transformable(state = transformState)
-                            } else {
-                                Modifier
-                            },
-                        ),
+                        .pointerInput(cacheKey) {
+                            // Supports 2-finger pinch-to-zoom starting from 1.0x while leaving
+                            // 1-finger horizontal swipes unconsumed for HorizontalPager at 1.0x
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val isPinching = pressedCount >= 2 && kotlin.math.abs(zoomChange - 1f) > 0.002f
+                                    if (isPinching || scale > 1.02f) {
+                                        val nextScale = (scale * zoomChange).coerceIn(1f, 4.5f)
+                                        scale = nextScale
+                                        offset = if (nextScale > 1.02f) {
+                                            Offset(
+                                                x = (offset.x + panChange.x).coerceIn(-1600f, 1600f),
+                                                y = (offset.y + panChange.y).coerceIn(-2200f, 2200f),
+                                            )
+                                        } else {
+                                            Offset.Zero
+                                        }
+                                        event.changes.forEach { change ->
+                                            if (change.positionChanged()) {
+                                                change.consume()
+                                            }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Image(
@@ -1138,17 +1855,19 @@ private fun ComicPageView(
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.White.copy(alpha = 0.78f),
                     )
-                    Button(
+                    GlassButton(
                         onClick = {
                             failed = false
                             reloadNonce += 1
                         },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.White.copy(alpha = 0.18f),
-                            contentColor = Color.White,
-                        ),
+                        prominent = false,
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
                     ) {
-                        Text("重试")
+                        Text(
+                            text = "重试",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color.White,
+                        )
                     }
                 }
             }

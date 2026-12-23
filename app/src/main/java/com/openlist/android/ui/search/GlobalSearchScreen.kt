@@ -1,5 +1,8 @@
 package com.openlist.android.ui.search
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -13,11 +16,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,36 +34,41 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -70,22 +82,34 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openlist.android.core.model.BrowserFilter
+import com.openlist.android.core.model.ExternalPlayerApp
+import com.openlist.android.core.model.FavoriteItem
+import com.openlist.android.core.model.OfflineFileRecord
 import com.openlist.android.core.model.OpenListObject
+import com.openlist.android.core.model.SearchPageResponse
 import com.openlist.android.core.model.SearchResultNode
 import com.openlist.android.core.model.ServerConfig
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.PathUtils
+import com.openlist.android.data.network.OpenListApiError
 import com.openlist.android.service.AppContainer
 import com.openlist.android.service.AudioTrackItem
+import com.openlist.android.service.ExternalPlayerLauncher
 import com.openlist.android.ui.browser.FileFormatIconBadge
+import com.openlist.android.ui.browser.FileThumbnailCard
 import com.openlist.android.ui.theme.AdaptiveLayoutMath
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassCard
@@ -94,7 +118,9 @@ import com.openlist.android.ui.theme.IosSegmentedControl
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -105,6 +131,16 @@ import kotlin.math.roundToInt
 
 private const val SEARCH_DEBOUNCE_MS = 320L
 private const val SEARCH_PAGE_SIZE = 60
+
+private fun searchFilterIcon(filter: BrowserFilter): ImageVector = when (filter) {
+    BrowserFilter.ALL -> Icons.Rounded.Apps
+    BrowserFilter.VIDEO -> Icons.Rounded.Movie
+    BrowserFilter.IMAGE -> Icons.Rounded.Image
+    BrowserFilter.AUDIO -> Icons.Rounded.MusicNote
+    BrowserFilter.DOCUMENT -> Icons.Rounded.Description
+    BrowserFilter.ARCHIVE -> Icons.Rounded.FolderZip
+    BrowserFilter.FOLDER -> Icons.Rounded.Folder
+}
 
 private fun matchesSearchMediaFilter(node: SearchResultNode, filter: BrowserFilter): Boolean {
     if (filter == BrowserFilter.ALL) return true
@@ -136,12 +172,14 @@ fun GlobalSearchScreen(
 ) {
     val colors = LocalOpenListColors.current
     val layoutInfo = LocalWindowLayoutInfo.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by container.appState.settings.collectAsState()
     val favorites by container.appState.favorites.collectAsState()
     val offlineRecords by container.offlineManager.records.collectAsState()
+    val activeDownloads by container.offlineManager.activeTasks.collectAsState()
 
     val rootPath = remember(server.rootPath) { PathUtils.normalizePath(server.rootPath) }
     val normalizedInitialScope = remember(initialScopePath, rootPath) {
@@ -159,12 +197,17 @@ fun GlobalSearchScreen(
     var vaultResults by remember(server.id) { mutableStateOf<List<SearchResultNode>>(emptyList()) }
     var remoteTotal by remember(server.id) { mutableLongStateOf(0L) }
     var currentPage by remember(server.id) { mutableIntStateOf(1) }
+    var searchGeneration by remember(server.id) { mutableIntStateOf(0) }
+    var loadMoreJob by remember(server.id) { mutableStateOf<Job?>(null) }
 
     var isSearching by remember { mutableStateOf(false) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var remoteError by remember { mutableStateOf<String?>(null) }
 
     var actionTarget by remember { mutableStateOf<SearchResultNode?>(null) }
+
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val effectiveBottomPadding = bottomContentPadding + navBarBottom + 14.dp
 
     val activeSearchParent = remember(restrictToSubtree, normalizedInitialScope, rootPath) {
         if (restrictToSubtree && normalizedInitialScope != null) normalizedInitialScope else rootPath
@@ -173,12 +216,39 @@ fun GlobalSearchScreen(
     val offlinePathSet = remember(offlineRecords, server.id) {
         offlineRecords.filter { it.serverId == server.id }.map { it.path }.toSet()
     }
+    val activeDownloadIdSet = remember(activeDownloads) {
+        activeDownloads.map { it.id }.toSet()
+    }
     val favoriteKeySet = remember(favorites, server.id) {
         favorites.filter { it.serverId == server.id }.map { it.id }.toSet()
     }
 
-    // 320ms debounced concurrent search across remote /api/fs/search + local EncryptedVaultIndex
-    LaunchedEffect(server.id, query, serverScope, activeSearchParent, mediaFilter, settings.enableEncryptedVaultIndex) {
+    // Reconcile media filter & server scope so users never get stuck in contradictory filters
+    fun selectMediaFilter(filter: BrowserFilter) {
+        mediaFilter = filter
+        if (filter == BrowserFilter.FOLDER && serverScope == 2) {
+            serverScope = 0
+        } else if (filter != BrowserFilter.ALL && filter != BrowserFilter.FOLDER && serverScope == 1) {
+            serverScope = 0
+        }
+    }
+
+    fun selectServerScope(newScope: Int) {
+        serverScope = newScope
+        if (newScope == 1 && mediaFilter != BrowserFilter.ALL && mediaFilter != BrowserFilter.FOLDER) {
+            mediaFilter = BrowserFilter.ALL
+        } else if (newScope == 2 && mediaFilter == BrowserFilter.FOLDER) {
+            mediaFilter = BrowserFilter.ALL
+        }
+    }
+
+    // 320ms debounced concurrent search (cancels stale requests cleanly without re-fetching on client mediaFilter taps)
+    LaunchedEffect(server.id, query, serverScope, activeSearchParent, settings.enableEncryptedVaultIndex) {
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        isLoadingMore = false
+        val gen = ++searchGeneration
+
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
             remoteResults = emptyList()
@@ -198,10 +268,10 @@ fun GlobalSearchScreen(
         try {
             coroutineScope {
                 val remoteDeferred = async(Dispatchers.IO) {
-                    runCatching {
+                    suspend fun fetchPage1(): SearchPageResponse {
                         val api = container.appState.api(server)
                         val pwd = container.appState.folderPassword(server.id, activeSearchParent)
-                        api.search(
+                        return api.search(
                             parent = activeSearchParent,
                             keywords = trimmed,
                             scope = serverScope,
@@ -209,6 +279,22 @@ fun GlobalSearchScreen(
                             perPage = SEARCH_PAGE_SIZE,
                             password = pwd,
                         )
+                    }
+                    try {
+                        val page = try {
+                            fetchPage1()
+                        } catch (e: OpenListApiError.Unauthorized) {
+                            if (container.appState.reauthenticateIfNeeded(server)) {
+                                fetchPage1()
+                            } else {
+                                throw e
+                            }
+                        }
+                        Result.success(page)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
                     }
                 }
                 val vaultDeferred = async(Dispatchers.IO) {
@@ -224,7 +310,7 @@ fun GlobalSearchScreen(
                                 profilesWithSecrets = profilesWithSecrets,
                                 query = trimmed,
                                 subtreePrefix = if (activeSearchParent == "/") null else activeSearchParent,
-                                filter = mediaFilter,
+                                filter = BrowserFilter.ALL,
                                 limit = 200,
                             )
                             rawVault.filter { node ->
@@ -241,6 +327,8 @@ fun GlobalSearchScreen(
                 val remoteOutcome = remoteDeferred.await()
                 val vaultHits = vaultDeferred.await()
 
+                if (gen != searchGeneration) return@coroutineScope
+
                 vaultResults = vaultHits
                 remoteOutcome.onSuccess { pageResp ->
                     remoteResults = pageResp.safeContent
@@ -248,15 +336,28 @@ fun GlobalSearchScreen(
                 }.onFailure { err ->
                     remoteResults = emptyList()
                     remoteTotal = 0L
-                    remoteError = err.message?.takeIf { it.isNotBlank() } ?: "服务端搜索不可用"
+                    val rawMsg = err.message.orEmpty()
+                    remoteError = if (
+                        rawMsg.contains("index", ignoreCase = true) ||
+                        rawMsg.contains("500") ||
+                        rawMsg.contains("not enabled", ignoreCase = true)
+                    ) {
+                        "服务端搜索索引未开启或尚未构建"
+                    } else {
+                        rawMsg.takeIf { it.isNotBlank() } ?: "服务端搜索不可用"
+                    }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } finally {
-            isSearching = false
+            if (gen == searchGeneration) {
+                isSearching = false
+            }
         }
     }
 
-    // Merge vault results first (deduplicated by fullPath) + remote results filtered by client media chips
+    // Merge vault results first (deduplicated by id) + remote results filtered by client media chips
     val mergedResults = remember(vaultResults, remoteResults, mediaFilter) {
         val seen = HashSet<String>()
         val list = ArrayList<SearchResultNode>(vaultResults.size + remoteResults.size)
@@ -279,28 +380,74 @@ fun GlobalSearchScreen(
         val trimmed = query.trim()
         if (trimmed.isEmpty() || isLoadingMore || !hasMoreRemote) return
         val nextPage = currentPage + 1
-        scope.launch {
+        val capturedGen = searchGeneration
+        val capturedScope = serverScope
+        val capturedParent = activeSearchParent
+        loadMoreJob?.cancel()
+        loadMoreJob = scope.launch {
             isLoadingMore = true
             try {
-                val api = container.appState.api(server)
-                val pwd = container.appState.folderPassword(server.id, activeSearchParent)
-                val resp = api.search(
-                    parent = activeSearchParent,
-                    keywords = trimmed,
-                    scope = serverScope,
-                    page = nextPage,
-                    perPage = SEARCH_PAGE_SIZE,
-                    password = pwd,
-                )
+                suspend fun fetchNext(): SearchPageResponse {
+                    val api = container.appState.api(server)
+                    val pwd = container.appState.folderPassword(server.id, capturedParent)
+                    return api.search(
+                        parent = capturedParent,
+                        keywords = trimmed,
+                        scope = capturedScope,
+                        page = nextPage,
+                        perPage = SEARCH_PAGE_SIZE,
+                        password = pwd,
+                    )
+                }
+                val resp = try {
+                    fetchNext()
+                } catch (e: OpenListApiError.Unauthorized) {
+                    if (container.appState.reauthenticateIfNeeded(server)) fetchNext() else throw e
+                }
+                if (capturedGen != searchGeneration) return@launch
                 val existingIds = remoteResults.map { it.id }.toHashSet()
                 val appended = resp.safeContent.filter { existingIds.add(it.id) }
                 remoteResults = remoteResults + appended
                 remoteTotal = resp.total
                 currentPage = nextPage
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                snackbarHostState.showSnackbar("加载更多失败：${e.message ?: "未知错误"}")
+                if (capturedGen == searchGeneration) {
+                    snackbarHostState.showSnackbar("加载更多失败：${e.message ?: "未知错误"}")
+                }
             } finally {
-                isLoadingMore = false
+                if (capturedGen == searchGeneration) {
+                    isLoadingMore = false
+                }
+            }
+        }
+    }
+
+    fun copyDirectLink(node: SearchResultNode) {
+        if (node.isDir) return
+        scope.launch {
+            if (container.appState.cryptContext(server, node.fullPath) != null) {
+                snackbarHostState.showSnackbar("加密文件不支持外部直链复制")
+                return@launch
+            }
+            val api = container.appState.api(server)
+            val pwd = container.appState.folderPassword(server.id, node.parent)
+            val url = runCatching {
+                val info = api.getFile(node.fullPath, password = pwd)
+                val raw = info.rawUrl.trim()
+                if (raw.isNotEmpty()) {
+                    PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                } else {
+                    PathUtils.directFileUrl(server.baseUrlString, node.fullPath, info.sign)
+                }
+            }.getOrNull() ?: PathUtils.directFileUrl(server.baseUrlString, node.fullPath, "")
+            if (!url.isNullOrBlank()) {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("OpenList直链", url))
+                snackbarHostState.showSnackbar("已复制文件直链")
+            } else {
+                snackbarHostState.showSnackbar("无法获取文件直链")
             }
         }
     }
@@ -314,11 +461,44 @@ fun GlobalSearchScreen(
         val obj = node.toObject()
         val localFile = container.offlineManager.localFileFast(server.id, path)
         when {
-            obj.isVideo -> onOpenVideo(path, obj, listOf(path to obj), localFile)
+            obj.isVideo -> {
+                val preferred = settings.preferredPlayer
+                val isCrypt = container.appState.cryptContext(server, path) != null
+                if (localFile == null &&
+                    !isCrypt &&
+                    preferred != ExternalPlayerApp.SYSTEM &&
+                    ExternalPlayerLauncher.isInstalled(context, preferred)
+                ) {
+                    scope.launch {
+                        val api = container.appState.api(server)
+                        val pwd = container.appState.folderPassword(server.id, node.parent)
+                        val url = runCatching {
+                            val info = api.getFile(path, password = pwd)
+                            val raw = info.rawUrl.trim()
+                            if (raw.isNotEmpty()) {
+                                PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                            } else {
+                                PathUtils.directFileUrl(server.baseUrlString, path, info.sign)
+                            }
+                        }.getOrNull() ?: PathUtils.directFileUrl(server.baseUrlString, path, "")
+                        val launched = if (!url.isNullOrBlank()) {
+                            ExternalPlayerLauncher.launch(context, preferred, url, obj.name).isSuccess
+                        } else {
+                            false
+                        }
+                        if (!launched) {
+                            onOpenVideo(path, obj, listOf(path to obj), null)
+                        }
+                    }
+                } else {
+                    onOpenVideo(path, obj, listOf(path to obj), localFile)
+                }
+            }
             obj.isImage -> onOpenImages(listOf(path to obj), 0, localFile)
             obj.isAudio -> {
                 scope.launch {
                     val api = container.appState.api(server)
+                    val pwd = container.appState.folderPassword(server.id, node.parent)
                     val track = withContext(Dispatchers.IO) {
                         if (localFile != null && localFile.exists()) {
                             AudioTrackItem(
@@ -351,7 +531,16 @@ fun GlobalSearchScreen(
                                     )
                                 }
                             } else {
-                                PathUtils.directFileUrl(server.baseUrlString, path, obj.sign)?.let { url ->
+                                val resolvedUrl = runCatching {
+                                    val info = api.getFile(path, password = pwd)
+                                    val raw = info.rawUrl.trim()
+                                    if (raw.isNotEmpty()) {
+                                        PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                                    } else {
+                                        PathUtils.directFileUrl(server.baseUrlString, path, info.sign)
+                                    }
+                                }.getOrNull() ?: PathUtils.directFileUrl(server.baseUrlString, path, obj.sign)
+                                resolvedUrl?.takeIf { it.isNotBlank() }?.let { url ->
                                     AudioTrackItem(
                                         id = "${server.id}|$path",
                                         serverId = server.id,
@@ -377,6 +566,8 @@ fun GlobalSearchScreen(
         }
     }
 
+    val rimBrush = Brush.linearGradient(listOf(colors.glassBorder, colors.glassBorderTrailing))
+
     Box(modifier = Modifier.fillMaxSize()) {
         AmbientGlassBackground()
 
@@ -385,33 +576,65 @@ fun GlobalSearchScreen(
             snackbarHost = {
                 SnackbarHost(
                     hostState = snackbarHostState,
-                    modifier = Modifier.padding(bottom = bottomContentPadding),
+                    modifier = Modifier.padding(bottom = effectiveBottomPadding),
                 )
             },
             topBar = {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = colors.cardBackground.copy(alpha = 0.88f),
-                        titleContentColor = colors.label,
-                    ),
-                    navigationIcon = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.glassCapsuleSurface)
+                        .statusBarsPadding(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         if (showBackButton && onBack != null) {
-                            IconButton(onClick = onBack) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.glassSurface)
+                                    .border(0.6.dp, rimBrush, CircleShape)
+                                    .clickable(onClick = onBack),
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                     contentDescription = "返回",
                                     tint = colors.accent,
+                                    modifier = Modifier.size(18.dp),
                                 )
                             }
                         }
-                    },
-                    title = {
                         Text(
                             text = "搜索",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            style = MaterialTheme.typography.titleLarge.copy(
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = colors.label,
+                            modifier = Modifier.weight(1f),
                         )
-                    },
-                )
+                        Text(
+                            text = server.displayName,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.secondaryLabel,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.glassSurface)
+                                .border(0.5.dp, rimBrush, CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+                }
             },
         ) { innerPadding ->
             Column(
@@ -419,184 +642,146 @@ fun GlobalSearchScreen(
                     .fillMaxSize()
                     .padding(top = innerPadding.calculateTopPadding()),
             ) {
-                if (layoutInfo.isTabletOrWide) {
-                    ReadableContentContainer(maxWidth = 960.dp) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                GlobalSearchInputBar(
-                                    query = query,
-                                    onQueryChange = { query = it },
-                                    isSearching = isSearching,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                IosSegmentedControl(
-                                    items = listOf("全部", "文件夹", "文件"),
-                                    selectedIndex = serverScope,
-                                    onSelect = { serverScope = it },
-                                    modifier = Modifier.widthIn(max = 280.dp),
-                                )
-                            }
-
-                            if (hasSubtreeOption && normalizedInitialScope != null) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    FilterChip(
-                                        selected = restrictToSubtree,
-                                        onClick = { restrictToSubtree = !restrictToSubtree },
-                                        label = {
-                                            Text(
-                                                text = if (restrictToSubtree) {
-                                                    "当前目录：${PathUtils.lastPathComponent(normalizedInitialScope)}"
-                                                } else {
-                                                    "范围：全站搜索"
-                                                },
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Rounded.FolderOpen,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-
-                            LazyRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                contentPadding = PaddingValues(horizontal = layoutInfo.contentHorizontalPadding, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                items(BrowserFilter.entries) { filter ->
-                                    val selected = mediaFilter == filter
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = if (selected) colors.accent else colors.cardBackground,
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .border(
-                                                width = 0.5.dp,
-                                                color = if (selected) colors.accent else colors.separator,
-                                                shape = CircleShape,
-                                            )
-                                            .clickable { mediaFilter = filter },
-                                    ) {
-                                        Text(
-                                            text = filter.label,
-                                            style = MaterialTheme.typography.labelMedium.copy(
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            ),
-                                            color = if (selected) Color.White else colors.label,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (remoteError != null && query.isNotBlank()) {
-                                Text(
-                                    text = "服务端搜索提示：$remoteError（已同时检索本地加密索引）",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.warning,
-                                    modifier = Modifier.padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp),
-                                )
-                            }
+                val searchControls: @Composable () -> Unit = {
+                    if (layoutInfo.isTabletOrWide) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            GlobalSearchGlassCapsuleBar(
+                                query = query,
+                                onQueryChange = { query = it },
+                                isSearching = isSearching,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IosSegmentedControl(
+                                items = listOf("全部", "文件夹", "文件"),
+                                selectedIndex = serverScope,
+                                onSelect = { selectServerScope(it) },
+                                modifier = Modifier.widthIn(max = 260.dp),
+                            )
                         }
+                    } else {
+                        GlobalSearchGlassCapsuleBar(
+                            query = query,
+                            onQueryChange = { query = it },
+                            isSearching = isSearching,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                        IosSegmentedControl(
+                            items = listOf("全部", "文件夹", "文件"),
+                            selectedIndex = serverScope,
+                            onSelect = { selectServerScope(it) },
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
+                        )
                     }
-                } else {
-                    // Search input field
-                    GlobalSearchInputBar(
-                        query = query,
-                        onQueryChange = { query = it },
-                        isSearching = isSearching,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                    )
 
-                    // Scope segmented control (全部 / 文件夹 / 文件)
-                    IosSegmentedControl(
-                        items = listOf("全部", "文件夹", "文件"),
-                        selectedIndex = serverScope,
-                        onSelect = { serverScope = it },
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
-                    )
-
-                    // Subtree scope toggle when opened from a specific directory
+                    // Subtree scope glass pill when opened from a specific directory
                     if (hasSubtreeOption && normalizedInitialScope != null) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 4.dp),
+                                .padding(
+                                    horizontal = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 14.dp,
+                                    vertical = 4.dp,
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            FilterChip(
-                                selected = restrictToSubtree,
-                                onClick = { restrictToSubtree = !restrictToSubtree },
-                                label = {
-                                    Text(
-                                        text = if (restrictToSubtree) {
-                                            "当前目录：${PathUtils.lastPathComponent(normalizedInitialScope)}"
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (restrictToSubtree) {
+                                            colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.14f)
                                         } else {
-                                            "范围：全站搜索"
+                                            colors.glassSurface
                                         },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Rounded.FolderOpen,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
+                                    .border(
+                                        width = 0.65.dp,
+                                        brush = if (restrictToSubtree) {
+                                            Brush.linearGradient(
+                                                listOf(colors.accent.copy(alpha = 0.55f), colors.accent.copy(alpha = 0.25f)),
+                                            )
+                                        } else {
+                                            rimBrush
+                                        },
+                                        shape = CircleShape,
                                     )
-                                },
-                            )
+                                    .clickable { restrictToSubtree = !restrictToSubtree }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderOpen,
+                                    contentDescription = null,
+                                    tint = if (restrictToSubtree) colors.accent else colors.secondaryLabel,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = if (restrictToSubtree) {
+                                        "当前目录：${PathUtils.lastPathComponent(normalizedInitialScope)}"
+                                    } else {
+                                        "范围：全站搜索"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = if (restrictToSubtree) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    color = if (restrictToSubtree) colors.accent else colors.label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
 
-                    // Client media filter chips
+                    // Liquid Glass category filter pills
                     LazyRow(
                         modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(
+                            horizontal = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 14.dp,
+                            vertical = 6.dp,
+                        ),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(BrowserFilter.entries) { filter ->
                             val selected = mediaFilter == filter
-                            Surface(
-                                shape = CircleShape,
-                                color = if (selected) colors.accent else colors.cardBackground,
+                            Row(
                                 modifier = Modifier
                                     .clip(CircleShape)
+                                    .background(if (selected) colors.accent else colors.glassSurface)
                                     .border(
-                                        width = 0.5.dp,
-                                        color = if (selected) colors.accent else colors.separator,
+                                        width = 0.65.dp,
+                                        brush = if (selected) {
+                                            Brush.linearGradient(listOf(Color.White.copy(alpha = 0.45f), colors.accent))
+                                        } else {
+                                            rimBrush
+                                        },
                                         shape = CircleShape,
                                     )
-                                    .clickable { mediaFilter = filter },
+                                    .clickable { selectMediaFilter(filter) }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
+                                Icon(
+                                    imageVector = searchFilterIcon(filter),
+                                    contentDescription = null,
+                                    tint = if (selected) Color.White else colors.accent,
+                                    modifier = Modifier.size(14.dp),
+                                )
                                 Text(
                                     text = filter.label,
                                     style = MaterialTheme.typography.labelMedium.copy(
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                     ),
                                     color = if (selected) Color.White else colors.label,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
                             }
                         }
@@ -607,9 +792,22 @@ fun GlobalSearchScreen(
                             text = "服务端搜索提示：$remoteError（已同时检索本地加密索引）",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.warning,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(
+                                horizontal = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp,
+                                vertical = 4.dp,
+                            ),
                         )
                     }
+                }
+
+                if (layoutInfo.isTabletOrWide) {
+                    ReadableContentContainer(maxWidth = 960.dp) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            searchControls()
+                        }
+                    }
+                } else {
+                    searchControls()
                 }
 
                 // Results list / adaptive grid
@@ -622,25 +820,46 @@ fun GlobalSearchScreen(
                                 .padding(24.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = null,
-                                    tint = colors.tertiaryLabel,
-                                    modifier = Modifier.size(44.dp),
-                                )
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Text(
-                                    text = "输入关键词开始搜索",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = colors.secondaryLabel,
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "同时检索 OpenList 全站索引与本地 Rclone Crypt 加密目录索引",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.tertiaryLabel,
-                                )
+                            GlassCard(
+                                modifier = Modifier
+                                    .widthIn(max = 420.dp)
+                                    .fillMaxWidth(),
+                                cornerRadius = 22.dp,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 24.dp, vertical = 26.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.accent.copy(alpha = 0.14f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Search,
+                                            contentDescription = null,
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(28.dp),
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    Text(
+                                        text = "输入关键词开始搜索",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.label,
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "同时检索 OpenList 全站索引与本地 Rclone Crypt 加密目录索引",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.secondaryLabel,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
                             }
                         }
                     }
@@ -648,14 +867,32 @@ fun GlobalSearchScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .weight(1f),
+                                .weight(1f)
+                                .padding(24.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = "未找到匹配的文件或文件夹",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = colors.secondaryLabel,
-                            )
+                            GlassCard(cornerRadius = 20.dp) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 26.dp, vertical = 22.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "未找到匹配的文件或文件夹",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = colors.secondaryLabel,
+                                    )
+                                    if (hasMoreRemote) {
+                                        TextButton(onClick = { loadMoreRemote() }) {
+                                            Text("加载更多结果以继续筛选", color = colors.accent)
+                                        }
+                                    } else if (mediaFilter != BrowserFilter.ALL) {
+                                        TextButton(onClick = { mediaFilter = BrowserFilter.ALL }) {
+                                            Text("显示全部类型", color = colors.accent)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     else -> {
@@ -676,7 +913,7 @@ fun GlobalSearchScreen(
                                         start = layoutInfo.contentHorizontalPadding,
                                         end = layoutInfo.contentHorizontalPadding,
                                         top = 6.dp,
-                                        bottom = bottomContentPadding,
+                                        bottom = effectiveBottomPadding,
                                     ),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -690,12 +927,10 @@ fun GlobalSearchScreen(
 
                                     items(items = mergedResults, key = { it.id }) { node ->
                                         val isOffline = node.fullPath in offlinePathSet
-                                        val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
-                                            server.id,
-                                            node.isDir,
-                                            node.fullPath,
-                                        ) in favoriteKeySet
-                                        SearchResultCard(
+                                        val isFav = FavoriteItem.makeId(server.id, node.isDir, node.fullPath) in favoriteKeySet
+                                        SearchResultGlassCard(
+                                            container = container,
+                                            server = server,
                                             node = node,
                                             isFavorite = isFav,
                                             isOffline = isOffline,
@@ -722,28 +957,28 @@ fun GlobalSearchScreen(
                                         start = 14.dp,
                                         end = 14.dp,
                                         top = 4.dp,
-                                        bottom = bottomContentPadding,
+                                        bottom = effectiveBottomPadding,
                                     ),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     item(key = "search_count") {
                                         SearchResultCountBanner(
                                             totalResults = mergedResults.size,
                                             vaultCount = vaultCount,
                                         )
+                                        Spacer(modifier = Modifier.height(6.dp))
                                     }
 
-                                    items(items = mergedResults, key = { it.id }) { node ->
+                                    itemsIndexed(items = mergedResults, key = { _, it -> it.id }) { idx, node ->
                                         val isOffline = node.fullPath in offlinePathSet
-                                        val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
-                                            server.id,
-                                            node.isDir,
-                                            node.fullPath,
-                                        ) in favoriteKeySet
-                                        SearchResultCard(
+                                        val isFav = FavoriteItem.makeId(server.id, node.isDir, node.fullPath) in favoriteKeySet
+                                        SearchResultGroupedRow(
+                                            container = container,
+                                            server = server,
                                             node = node,
                                             isFavorite = isFav,
                                             isOffline = isOffline,
+                                            isFirst = idx == 0,
+                                            isLast = idx == mergedResults.lastIndex,
                                             onClick = { openNode(node) },
                                             onLongClick = { actionTarget = node },
                                         )
@@ -771,21 +1006,20 @@ fun GlobalSearchScreen(
     // Long-press action sheet for search result
     actionTarget?.let { node ->
         val obj = node.toObject()
-        val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
-            server.id,
-            node.isDir,
-            node.fullPath,
-        ) in favoriteKeySet
+        val isFav = FavoriteItem.makeId(server.id, node.isDir, node.fullPath) in favoriteKeySet
         val isOffline = node.fullPath in offlinePathSet
+        val offlineId = OfflineFileRecord.makeId(server.id, node.fullPath)
+        val isDownloading = offlineId in activeDownloadIdSet
+        val isCrypt = container.appState.cryptContext(server, node.fullPath) != null
 
         ModalBottomSheet(
             onDismissRequest = { actionTarget = null },
-            containerColor = colors.cardBackground,
+            containerColor = colors.glassCapsuleSurface,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 24.dp),
+                    .padding(bottom = 28.dp),
             ) {
                 Text(
                     text = node.name,
@@ -815,11 +1049,27 @@ fun GlobalSearchScreen(
                         onNavigateToFolder(node.parent)
                     },
                 )
-                if (!node.isDir && !isOffline) {
+                if (!node.isDir && !isCrypt) {
                     SearchActionRow(
-                        icon = Icons.Rounded.Download,
+                        icon = Icons.Rounded.ContentCopy,
                         tint = colors.accent,
-                        label = "下载到本地离线",
+                        label = "复制直链",
+                        onClick = {
+                            actionTarget = null
+                            copyDirectLink(node)
+                        },
+                    )
+                }
+                if (!node.isDir) {
+                    SearchActionRow(
+                        icon = if (isOffline) Icons.Rounded.CloudDone else Icons.Rounded.Download,
+                        tint = if (isOffline) colors.success else colors.accent,
+                        label = when {
+                            isOffline -> "已离线下载"
+                            isDownloading -> "正在离线下载..."
+                            else -> "下载到本地离线"
+                        },
+                        enabled = !isOffline && !isDownloading,
                         onClick = {
                             actionTarget = null
                             val cryptCtx = container.appState.cryptContext(server, node.fullPath)
@@ -853,25 +1103,32 @@ fun GlobalSearchScreen(
 }
 
 @Composable
-private fun GlobalSearchInputBar(
+private fun GlobalSearchGlassCapsuleBar(
     query: String,
     onQueryChange: (String) -> Unit,
     isSearching: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalOpenListColors.current
+    val rimBrush = Brush.linearGradient(listOf(colors.glassBorder, colors.glassBorderTrailing))
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.cardBackground)
-            .border(0.5.dp, colors.separator, RoundedCornerShape(14.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .shadow(
+                elevation = if (colors.isDark) 8.dp else 4.dp,
+                shape = CircleShape,
+                ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.30f else 0.08f),
+                spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.30f else 0.08f),
+            )
+            .clip(CircleShape)
+            .background(colors.glassCapsuleSurface)
+            .border(0.75.dp, rimBrush, CircleShape)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
             imageVector = Icons.Rounded.Search,
             contentDescription = null,
-            tint = colors.secondaryLabel,
+            tint = colors.accent,
             modifier = Modifier.size(20.dp),
         )
         Spacer(modifier = Modifier.width(8.dp))
@@ -879,7 +1136,7 @@ private fun GlobalSearchInputBar(
             value = query,
             onValueChange = onQueryChange,
             singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.label),
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.label, fontSize = 15.sp),
             cursorBrush = SolidColor(colors.accent),
             modifier = Modifier.weight(1f),
             decorationBox = { inner ->
@@ -902,14 +1159,21 @@ private fun GlobalSearchInputBar(
             Spacer(modifier = Modifier.width(6.dp))
         }
         if (query.isNotEmpty()) {
-            Icon(
-                imageVector = Icons.Rounded.Close,
-                contentDescription = "清除",
-                tint = colors.secondaryLabel,
+            Box(
                 modifier = Modifier
-                    .size(18.dp)
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(colors.secondaryLabel.copy(alpha = 0.22f))
                     .clickable { onQueryChange("") },
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "清除",
+                    tint = colors.label,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
         }
     }
 }
@@ -927,129 +1191,202 @@ private fun SearchResultCountBanner(
     }
     Text(
         text = summary,
-        style = MaterialTheme.typography.labelSmall,
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
         color = colors.secondaryLabel,
-        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
     )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SearchResultCard(
+private fun SearchResultGlassCard(
+    container: AppContainer,
+    server: ServerConfig,
     node: SearchResultNode,
     isFavorite: Boolean,
     isOffline: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
+    GlassCard(
+        cornerRadius = 16.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+    ) {
+        SearchResultRowContent(
+            container = container,
+            server = server,
+            node = node,
+            isFavorite = isFavorite,
+            isOffline = isOffline,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SearchResultGroupedRow(
+    container: AppContainer,
+    server: ServerConfig,
+    node: SearchResultNode,
+    isFavorite: Boolean,
+    isOffline: Boolean,
+    isFirst: Boolean,
+    isLast: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val shape = RoundedCornerShape(
+        topStart = if (isFirst) 18.dp else 0.dp,
+        topEnd = if (isFirst) 18.dp else 0.dp,
+        bottomStart = if (isLast) 18.dp else 0.dp,
+        bottomEnd = if (isLast) 18.dp else 0.dp,
+    )
+    val rimBrush = Brush.linearGradient(listOf(colors.glassBorder, colors.glassBorderTrailing))
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.glassSurface)
+            .border(0.5.dp, rimBrush, shape)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+    ) {
+        SearchResultRowContent(
+            container = container,
+            server = server,
+            node = node,
+            isFavorite = isFavorite,
+            isOffline = isOffline,
+        )
+        if (!isLast) {
+            IosHairlineDivider(startIndent = 74.dp)
+        }
+    }
+}
+
+@Composable
+private fun SearchResultRowContent(
+    container: AppContainer,
+    server: ServerConfig,
+    node: SearchResultNode,
+    isFavorite: Boolean,
+    isOffline: Boolean,
+) {
     val colors = LocalOpenListColors.current
     val obj = remember(node) { node.toObject() }
 
-    GlassCard(
-        cornerRadius = 14.dp,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick,
-            ),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        if (node.isDir) {
+            FileFormatIconBadge(obj = obj, size = 48.dp)
+        } else {
+            FileThumbnailCard(
+                container = container,
+                server = server,
+                path = node.fullPath,
+                obj = obj,
+                cornerRadius = 11.dp,
+                showBadges = false,
+                isCompactTile = true,
+                modifier = Modifier.size(48.dp),
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            FileFormatIconBadge(obj = obj, size = 40.dp)
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = node.name,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                        color = colors.label,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (node.isFromVaultIndex) {
-                        Surface(
-                            shape = CircleShape,
-                            color = colors.success.copy(alpha = 0.16f),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Lock,
-                                    contentDescription = null,
-                                    tint = colors.success,
-                                    modifier = Modifier.size(10.dp),
-                                )
-                                Text(
-                                    text = "加密索引",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    color = colors.success,
-                                )
-                            }
-                        }
-                    }
-                }
-                Text(
-                    text = node.parent,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.secondaryLabel,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (!node.isDir && node.size > 0L) {
-                    Text(
-                        text = Formatters.formatBytes(node.size),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.tertiaryLabel,
-                    )
-                }
-            }
-
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (isFavorite) {
-                    Icon(
-                        imageVector = Icons.Rounded.Star,
-                        contentDescription = "已收藏",
-                        tint = colors.warning,
-                        modifier = Modifier.size(16.dp),
-                    )
+                Text(
+                    text = node.name,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                    ),
+                    color = colors.label,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (node.isFromVaultIndex) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.success.copy(alpha = 0.16f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = colors.success,
+                            modifier = Modifier.size(10.dp),
+                        )
+                        Text(
+                            text = "加密索引",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = colors.success,
+                        )
+                    }
                 }
-                if (isOffline) {
-                    Icon(
-                        imageVector = Icons.Rounded.CloudDone,
-                        contentDescription = "已离线",
-                        tint = colors.success,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = colors.tertiaryLabel,
-                    modifier = Modifier.size(18.dp),
+            }
+            Text(
+                text = node.parent,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.secondaryLabel,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!node.isDir && node.size > 0L) {
+                Text(
+                    text = Formatters.formatBytes(node.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.tertiaryLabel,
                 )
             }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (isFavorite) {
+                Icon(
+                    imageVector = Icons.Rounded.Star,
+                    contentDescription = "已收藏",
+                    tint = colors.warning,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            if (isOffline) {
+                Icon(
+                    imageVector = Icons.Rounded.CloudDone,
+                    contentDescription = "已离线",
+                    tint = colors.success,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = colors.tertiaryLabel,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }
@@ -1065,7 +1402,7 @@ private fun SearchLoadMoreFooter(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
+            .padding(vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         if (isLoadingMore) {
@@ -1088,16 +1425,17 @@ private fun SearchLoadMoreFooter(
 
 @Composable
 private fun SearchActionRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     tint: Color,
     label: String,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -1105,13 +1443,13 @@ private fun SearchActionRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = tint,
+            tint = if (enabled) tint else colors.tertiaryLabel,
             modifier = Modifier.size(21.dp),
         )
         Text(
             text = label,
             style = MaterialTheme.typography.bodyLarge,
-            color = colors.label,
+            color = if (enabled) colors.label else colors.tertiaryLabel,
         )
     }
 }

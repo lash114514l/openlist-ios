@@ -61,18 +61,20 @@ class CryptLocalProxyServer(
     private val serverLock = Any()
     private val sessionLock = Any()
 
-    private val sessions = LinkedHashMap<String, CryptFileSession>(MAX_SESSIONS + 2)
+    private val sessions = LinkedHashMap<String, CryptFileSession>(MAX_SESSIONS + 2, 0.75f, true)
 
     @Volatile
     private var serverSocket: ServerSocket? = null
     @Volatile
     private var listeningPort: Int = -1
+    @Volatile
+    private var lastBoundPort: Int = -1
     private var serverScope: CoroutineScope? = null
     private var acceptJob: Job? = null
 
     /**
      * Registers a decrypted streaming session on the loopback proxy server, lazily starting the
-     * listener on an ephemeral `127.0.0.1` port and evicting the oldest session past 12 entries.
+     * listener on an ephemeral `127.0.0.1` port and evicting the least-recently-used session past 12 entries.
      */
     fun registerSession(
         context: CryptDirectContext,
@@ -113,6 +115,27 @@ class CryptLocalProxyServer(
             proxyUrl = proxyUrl,
             session = session,
         )
+    }
+
+    /**
+     * Unregisters and invalidates a single session by [sessionId] (e.g. after short-lived
+     * video thumbnail extraction) so transient sessions never evict active playback sessions.
+     */
+    fun unregisterSession(sessionId: String) {
+        val removed = synchronized(sessionLock) {
+            sessions.remove(sessionId)
+        }
+        removed?.let { runCatching { it.invalidate() } }
+    }
+
+    /**
+     * Ensures the loopback socket is actively listening whenever at least one session is
+     * registered (recovering from OS socket teardown during app background/Doze).
+     */
+    fun ensureListeningIfHasSessions(): Int {
+        val hasSessions = synchronized(sessionLock) { sessions.isNotEmpty() }
+        if (!hasSessions) return listeningPort
+        return ensureServerStarted()
     }
 
     /**
@@ -166,6 +189,7 @@ class CryptLocalProxyServer(
             socketToClose = serverSocket
             serverSocket = null
             listeningPort = -1
+            lastBoundPort = -1
             acceptJob?.cancel()
             acceptJob = null
             scopeToCancel = serverScope
@@ -187,19 +211,28 @@ class CryptLocalProxyServer(
 
     private fun ensureServerStarted(): Int = synchronized(serverLock) {
         val existing = serverSocket
-        if (existing != null && !existing.isClosed && listeningPort > 0) {
+        if (existing != null && !existing.isClosed && listeningPort > 0 && acceptJob?.isActive == true) {
             return@synchronized listeningPort
         }
 
+        // Clean up any stale/dead socket or scope before rebinding
+        runCatching { existing?.close() }
+        acceptJob?.cancel()
+        acceptJob = null
+        serverScope?.cancel()
+        serverScope = null
+        serverSocket = null
+        listeningPort = -1
+
         try {
-            val socket = ServerSocket()
-            socket.reuseAddress = true
-            socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), BACKLOG)
+            val loopback = InetAddress.getByName("127.0.0.1")
+            val socket = bindLoopbackSocket(loopback, preferredPort = lastBoundPort)
             val port = socket.localPort
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
             serverSocket = socket
             listeningPort = port
+            lastBoundPort = port
             serverScope = scope
             acceptJob = scope.launch {
                 acceptLoop(socket, scope)
@@ -212,20 +245,48 @@ class CryptLocalProxyServer(
         }
     }
 
-    private suspend fun acceptLoop(socket: ServerSocket, scope: CoroutineScope) {
-        while (scope.isActive && !socket.isClosed) {
-            val client = try {
-                socket.accept()
-            } catch (_: SocketException) {
-                break
-            } catch (ex: IOException) {
-                if (socket.isClosed) break
-                AppLogger.w("CryptProxy", "Accept error: ${ex.message}")
-                continue
+    private fun bindLoopbackSocket(loopback: InetAddress, preferredPort: Int): ServerSocket {
+        if (preferredPort in 1024..65535) {
+            try {
+                val preferred = ServerSocket()
+                preferred.reuseAddress = true
+                preferred.bind(InetSocketAddress(loopback, preferredPort), BACKLOG)
+                return preferred
+            } catch (_: IOException) {
+                // Previous port unavailable; fall back to an ephemeral OS-assigned port.
             }
+        }
+        val ephemeral = ServerSocket()
+        ephemeral.reuseAddress = true
+        ephemeral.bind(InetSocketAddress(loopback, 0), BACKLOG)
+        return ephemeral
+    }
 
-            scope.launch {
-                handleClient(client)
+    private suspend fun acceptLoop(socket: ServerSocket, scope: CoroutineScope) {
+        try {
+            while (scope.isActive && !socket.isClosed) {
+                val client = try {
+                    socket.accept()
+                } catch (_: SocketException) {
+                    break
+                } catch (ex: IOException) {
+                    if (socket.isClosed) break
+                    AppLogger.w("CryptProxy", "Accept error: ${ex.message}")
+                    continue
+                }
+
+                scope.launch {
+                    handleClient(client)
+                }
+            }
+        } finally {
+            runCatching { if (!socket.isClosed) socket.close() }
+            synchronized(serverLock) {
+                if (serverSocket === socket) {
+                    serverSocket = null
+                    listeningPort = -1
+                    acceptJob = null
+                }
             }
         }
     }
@@ -233,6 +294,7 @@ class CryptLocalProxyServer(
     private suspend fun handleClient(socket: Socket) {
         socket.use { client ->
             runCatching { client.soTimeout = CLIENT_SO_TIMEOUT_MS }
+            runCatching { client.tcpNoDelay = true }
             val input = client.getInputStream()
             val output = BufferedOutputStream(client.getOutputStream(), SOCKET_BUFFER_SIZE)
 
@@ -428,7 +490,16 @@ class CryptLocalProxyServer(
         val version = parts[2]
         if (!version.startsWith("HTTP/1.", ignoreCase = true)) return null
 
-        val pathOnly = rawTarget.substringBefore('?')
+        val stripped = rawTarget.substringBefore('#').substringBefore('?')
+        val pathOnly = if (stripped.startsWith("http://", ignoreCase = true) ||
+            stripped.startsWith("https://", ignoreCase = true)
+        ) {
+            val schemeEnd = stripped.indexOf("://") + 3
+            val pathStart = stripped.indexOf('/', startIndex = schemeEnd)
+            if (pathStart >= 0) stripped.substring(pathStart) else "/"
+        } else {
+            stripped
+        }
         val headers = LinkedHashMap<String, String>()
         for (i in 1 until lines.size) {
             val line = lines[i]

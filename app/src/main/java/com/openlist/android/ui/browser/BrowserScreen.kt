@@ -28,12 +28,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -43,16 +47,20 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.automirrored.rounded.ViewList
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Campaign
@@ -70,12 +78,16 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
@@ -84,6 +96,8 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.UnfoldMore
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.ViewModule
 import androidx.compose.material3.AlertDialog
@@ -94,7 +108,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -102,11 +115,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -122,11 +132,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -138,6 +153,9 @@ import com.openlist.android.core.model.BrowserFilter
 import com.openlist.android.core.model.BrowserLayoutMode
 import com.openlist.android.core.model.CryptProfile
 import com.openlist.android.core.model.ExternalPlayerApp
+import com.openlist.android.core.model.FavoriteItem
+import com.openlist.android.core.model.FsListResponse
+import com.openlist.android.core.model.OfflineFileRecord
 import com.openlist.android.core.model.OpenListObject
 import com.openlist.android.core.model.ServerConfig
 import com.openlist.android.core.model.SortField
@@ -155,6 +173,7 @@ import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -196,6 +215,7 @@ private data class BreadcrumbItem(
 
 private data class SiblingCoverPairing(
     val videoToCoverPath: Map<String, String>,
+    val videoToCoverObject: Map<String, OpenListObject>,
     val pairedCoverWireNames: Set<String>,
 )
 
@@ -205,7 +225,7 @@ private fun computeSiblingCoverPairing(
     enabled: Boolean,
 ): SiblingCoverPairing {
     if (!enabled || objects.isEmpty()) {
-        return SiblingCoverPairing(emptyMap(), emptySet())
+        return SiblingCoverPairing(emptyMap(), emptyMap(), emptySet())
     }
     val priority = PathUtils.siblingCoverPriority
     val imagesByStem = HashMap<String, Pair<Int, OpenListObject>>()
@@ -222,9 +242,10 @@ private fun computeSiblingCoverPairing(
         }
     }
     if (imagesByStem.isEmpty()) {
-        return SiblingCoverPairing(emptyMap(), emptySet())
+        return SiblingCoverPairing(emptyMap(), emptyMap(), emptySet())
     }
     val videoToCover = HashMap<String, String>()
+    val videoToCoverObj = HashMap<String, OpenListObject>()
     val pairedWireNames = HashSet<String>()
     for (obj in objects) {
         if (obj.isFolder || !obj.isVideo) continue
@@ -232,9 +253,59 @@ private fun computeSiblingCoverPairing(
         val matched = imagesByStem[stem]?.second ?: continue
         val coverPath = PathUtils.join(currentPath, matched.wireName)
         videoToCover[obj.id] = coverPath
+        videoToCoverObj[obj.id] = matched
         pairedWireNames.add(matched.wireName)
     }
-    return SiblingCoverPairing(videoToCover, pairedWireNames)
+    return SiblingCoverPairing(videoToCover, videoToCoverObj, pairedWireNames)
+}
+
+/**
+ * Returns sibling cover objects that belong EXCLUSIVELY to [targets] (i.e. no other remaining
+ * video in [allObjects] shares the same cover wireName). Prevents deleting or moving a shared cover.
+ */
+private fun exclusiveSiblingCovers(
+    targets: List<OpenListObject>,
+    allObjects: List<OpenListObject>,
+    pairing: SiblingCoverPairing,
+): List<OpenListObject> {
+    if (targets.isEmpty() || pairing.videoToCoverObject.isEmpty()) return emptyList()
+    val targetIds = targets.map { it.id }.toSet()
+    val retainedCoverWireNames = HashSet<String>()
+    for (obj in allObjects) {
+        if (obj.id in targetIds) continue
+        pairing.videoToCoverObject[obj.id]?.let { retainedCoverWireNames.add(it.wireName) }
+    }
+    val seen = HashSet<String>()
+    val result = ArrayList<OpenListObject>()
+    for (t in targets) {
+        val cover = pairing.videoToCoverObject[t.id] ?: continue
+        if (cover.wireName in retainedCoverWireNames) continue
+        if (seen.add(cover.wireName)) {
+            result.add(cover)
+        }
+    }
+    return result
+}
+
+private fun isValidEntryName(raw: String): String? {
+    val trimmed = raw.trim()
+    return when {
+        trimmed.isEmpty() -> "名称不能为空"
+        trimmed == "." || trimmed == ".." -> "名称不能为 . 或 .."
+        trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\u0000') ->
+            "名称不能包含路径分隔符 / 或 \\"
+        else -> null
+    }
+}
+
+private fun filterIcon(filter: BrowserFilter): ImageVector = when (filter) {
+    BrowserFilter.ALL -> Icons.Rounded.Apps
+    BrowserFilter.VIDEO -> Icons.Rounded.Movie
+    BrowserFilter.IMAGE -> Icons.Rounded.Image
+    BrowserFilter.AUDIO -> Icons.Rounded.MusicNote
+    BrowserFilter.DOCUMENT -> Icons.Rounded.Description
+    BrowserFilter.ARCHIVE -> Icons.Rounded.FolderZip
+    BrowserFilter.FOLDER -> Icons.Rounded.Folder
 }
 
 private fun matchesBrowserFilter(obj: OpenListObject, filter: BrowserFilter): Boolean = when (filter) {
@@ -298,10 +369,13 @@ fun BrowserScreen(
 
     val rootPath = remember(server.rootPath) { PathUtils.normalizePath(server.rootPath) }
     var currentPath by remember(server.id, rootPath) { mutableStateOf(rootPath) }
+    var lastLoadedPath by remember(server.id) { mutableStateOf<String?>(null) }
     var rawObjects by remember(server.id) { mutableStateOf<List<OpenListObject>>(emptyList()) }
     var headerText by remember(server.id) { mutableStateOf("") }
     var readmeText by remember(server.id) { mutableStateOf("") }
     var canWrite by remember(server.id) { mutableStateOf(false) }
+    var serverTotalCount by remember(server.id) { mutableStateOf(0L) }
+    var providerName by remember(server.id) { mutableStateOf("") }
 
     var isLoading by remember { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
@@ -320,19 +394,25 @@ fun BrowserScreen(
     var readmeExpanded by remember { mutableStateOf(false) }
 
     // Menus & dialogs
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showAddMenu by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showServerSwitcherDialog by remember { mutableStateOf(false) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+    var newFolderError by remember { mutableStateOf<String?>(null) }
 
     var passwordPromptPath by remember { mutableStateOf<String?>(null) }
     var passwordPromptMessage by remember { mutableStateOf("") }
     var passwordInput by remember { mutableStateOf("") }
+    var passwordVerifyError by remember { mutableStateOf<String?>(null) }
+    var isVerifyingPassword by remember { mutableStateOf(false) }
 
     var contextMenuTarget by remember { mutableStateOf<OpenListObject?>(null) }
     var showExternalPlayerSheet by remember { mutableStateOf<Pair<String, OpenListObject>?>(null) }
     var renameTarget by remember { mutableStateOf<OpenListObject?>(null) }
     var renameInput by remember { mutableStateOf("") }
+    var renameError by remember { mutableStateOf<String?>(null) }
 
     var deleteTargets by remember { mutableStateOf<List<OpenListObject>>(emptyList()) }
     var alsoDeleteSiblingCover by remember { mutableStateOf(true) }
@@ -342,16 +422,22 @@ fun BrowserScreen(
     // Multi-select batch mode
     var isSelecting by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var isBatchBusy by remember { mutableStateOf(false) }
 
     // Upload progress banner
     var uploadStatusText by remember { mutableStateOf<String?>(null) }
     var uploadProgress by remember { mutableFloatStateOf(0f) }
+
+    // Account for system gesture navigation bar inset so floating TabBar + MiniAudioPlayerBar never cover items
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val effectiveBottomPadding = bottomContentPadding + navBarBottom + 14.dp
 
     // External path navigation (from Favorites or Global Search)
     LaunchedEffect(externalNavigatePath) {
         val target = externalNavigatePath?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         currentPath = PathUtils.normalizePath(target)
         filterQuery = ""
+        showInlineFilter = false
         selectedFilter = BrowserFilter.ALL
         isSelecting = false
         selectedIds = emptySet()
@@ -366,6 +452,7 @@ fun BrowserScreen(
         findMatchingCryptRemoteProfile(cryptProfiles, server.id, currentPath)
     }
     val isCryptDir = activeCryptContext != null
+    val isRawCryptRemoteDir = activeRemoteCryptProfile != null
 
     // Track encrypted content active token for AppLock / recents privacy shield
     val privacyToken = remember { "browser-${UUID.randomUUID()}" }
@@ -378,21 +465,36 @@ fun BrowserScreen(
 
     val canGoUp = currentPath != rootPath && currentPath != "/"
 
-    fun navigateUp() {
-        if (!canGoUp) return
-        val parent = PathUtils.parentPath(currentPath)
-        currentPath = if (rootPath != "/" && !parent.startsWith(rootPath)) rootPath else parent
+    fun navigateToPath(targetPath: String) {
+        val norm = PathUtils.normalizePath(targetPath)
+        if (norm == currentPath) return
+        currentPath = norm
         filterQuery = ""
+        showInlineFilter = false
+        selectedFilter = BrowserFilter.ALL
         isSelecting = false
         selectedIds = emptySet()
     }
 
-    BackHandler(enabled = isSelecting || canGoUp) {
-        if (isSelecting) {
-            isSelecting = false
-            selectedIds = emptySet()
-        } else {
-            navigateUp()
+    fun navigateUp() {
+        if (!canGoUp) return
+        val parent = PathUtils.parentPath(currentPath)
+        val clamped = if (rootPath != "/" && !parent.startsWith(rootPath)) rootPath else parent
+        navigateToPath(clamped)
+    }
+
+    // Android System Back: exit multi-select -> close inline filter -> navigate to parent folder
+    BackHandler(enabled = isSelecting || showInlineFilter || canGoUp) {
+        when {
+            isSelecting -> {
+                isSelecting = false
+                selectedIds = emptySet()
+            }
+            showInlineFilter -> {
+                showInlineFilter = false
+                filterQuery = ""
+            }
+            canGoUp -> navigateUp()
         }
     }
 
@@ -428,18 +530,28 @@ fun BrowserScreen(
 
     val currentFolderTitle = breadcrumbs.lastOrNull()?.label ?: server.displayName
 
-    // Directory fetch with 401 auto-reauth, PasswordRequired handling, Crypt name decryption, and VaultIndex update
-    LaunchedEffect(server.id, currentPath, reloadNonce) {
+    // Directory fetch with 401 auto-reauth, PasswordRequired/403 handling, Crypt name decryption, and VaultIndex update
+    LaunchedEffect(server.id, currentPath, reloadNonce, cryptProfiles) {
         val doRefresh = forceServerRefresh
         forceServerRefresh = false
-        if (rawObjects.isEmpty() || !doRefresh) {
+        val pathChanged = lastLoadedPath != currentPath
+        if (pathChanged) {
+            // Clear stale previous-directory state immediately on navigation
+            rawObjects = emptyList()
+            headerText = ""
+            readmeText = ""
+            canWrite = false
+            serverTotalCount = 0L
+            providerName = ""
+            isLoading = true
+        } else if (rawObjects.isEmpty() || !doRefresh) {
             isLoading = true
         } else {
             isRefreshing = true
         }
         errorMessage = null
 
-        suspend fun fetchOnce(): com.openlist.android.core.model.FsListResponse {
+        suspend fun fetchOnce(): FsListResponse {
             val api = container.appState.api(server)
             val pwd = container.appState.folderPassword(server.id, currentPath)
             return api.listDirectory(path = currentPath, password = pwd, refresh = doRefresh)
@@ -477,6 +589,9 @@ fun BrowserScreen(
             headerText = response.header.trim()
             readmeText = response.readme.trim()
             canWrite = response.write
+            serverTotalCount = response.total.takeIf { it > 0L } ?: mapped.size.toLong()
+            providerName = response.provider.trim()
+            lastLoadedPath = currentPath
 
             // Index decrypted entries into EncryptedVaultIndex when browsing inside a Crypt profile
             val ctx = container.appState.cryptContext(server, currentPath)
@@ -492,10 +607,37 @@ fun BrowserScreen(
                     )
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: OpenListApiError.PasswordRequired) {
-            passwordPromptPath = e.path.ifBlank { currentPath }
-            passwordPromptMessage = e.message ?: "该目录需要访问密码"
-            errorMessage = e.message ?: "需要访问密码"
+            val target = e.path.ifBlank { currentPath }
+            passwordInput = container.appState.folderPassword(server.id, target)
+            passwordVerifyError = null
+            passwordPromptPath = target
+            passwordPromptMessage = e.message?.takeIf { it.isNotBlank() } ?: "该目录需要访问密码"
+            errorMessage = passwordPromptMessage
+        } catch (e: OpenListApiError.HttpStatus) {
+            val msg = e.message.orEmpty()
+            if (e.statusCode == 403 && (msg.contains("password", ignoreCase = true) || msg.contains("密码"))) {
+                passwordInput = container.appState.folderPassword(server.id, currentPath)
+                passwordVerifyError = null
+                passwordPromptPath = currentPath
+                passwordPromptMessage = msg.ifBlank { "该目录需要访问密码" }
+                errorMessage = passwordPromptMessage
+            } else {
+                errorMessage = msg.takeIf { it.isNotBlank() } ?: "加载目录失败 (HTTP ${e.statusCode})"
+            }
+        } catch (e: OpenListApiError.ServerError) {
+            val msg = e.message.orEmpty()
+            if (e.code == 403 && (msg.contains("password", ignoreCase = true) || msg.contains("密码"))) {
+                passwordInput = container.appState.folderPassword(server.id, currentPath)
+                passwordVerifyError = null
+                passwordPromptPath = currentPath
+                passwordPromptMessage = msg.ifBlank { "该目录需要访问密码" }
+                errorMessage = passwordPromptMessage
+            } else {
+                errorMessage = msg.takeIf { it.isNotBlank() } ?: "加载目录失败 (${e.code})"
+            }
         } catch (e: Exception) {
             errorMessage = e.message?.takeIf { it.isNotBlank() } ?: "加载目录失败"
         } finally {
@@ -554,29 +696,39 @@ fun BrowserScreen(
     val offlinePathSet = remember(offlineRecords, server.id) {
         offlineRecords.filter { it.serverId == server.id }.map { it.path }.toSet()
     }
-    val activeDownloadIdSet = remember(activeDownloads) {
-        activeDownloads.map { it.id }.toSet()
+    val activeDownloadMap = remember(activeDownloads) {
+        activeDownloads.associateBy { it.id }
     }
 
     val isCurrentDirFavorite = remember(favoriteKeySet, server.id, currentPath) {
-        com.openlist.android.core.model.FavoriteItem.makeId(server.id, true, currentPath) in favoriteKeySet
+        FavoriteItem.makeId(server.id, true, currentPath) in favoriteKeySet
     }
 
-    // Upload media picker
-    val mediaUploadLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(10),
-    ) { uris: List<Uri> ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+    // Unified upload executor guarding canWrite & raw crypt remote write safety
+    fun uploadUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (!canWrite) {
+            scope.launch { snackbarHostState.showSnackbar("当前目录没有写入权限") }
+            return
+        }
+        if (isRawCryptRemoteDir) {
+            scope.launch {
+                snackbarHostState.showSnackbar("禁止向原始加密远端直接上传明文，请切换到 Crypt 挂载目录后再上传")
+            }
+            return
+        }
+        val targetDir = currentPath
         scope.launch {
-            val api = container.appState.api(server)
             var successCount = 0
             var failCount = 0
             for ((idx, uri) in uris.withIndex()) {
                 val displayName = resolveUriDisplayName(context, uri)
+                    ?.replace('/', '_')
+                    ?.replace('\\', '_')
                     ?: "upload_${System.currentTimeMillis()}_${idx + 1}.bin"
                 uploadStatusText = "正在上传 (${idx + 1}/${uris.size})：$displayName"
                 uploadProgress = 0f
-                val remotePath = PathUtils.join(currentPath, displayName)
+                val remotePath = PathUtils.join(targetDir, displayName)
                 val tempFile = File(context.cacheDir, "upload_${UUID.randomUUID()}_$displayName")
                 try {
                     withContext(Dispatchers.IO) {
@@ -584,20 +736,33 @@ fun BrowserScreen(
                             FileOutputStream(tempFile).use { output ->
                                 input.copyTo(output)
                             }
-                        } ?: error("无法读取所选媒体文件")
+                        } ?: error("无法读取所选文件")
                     }
-                    api.uploadFile(
-                        remotePath = remotePath,
-                        file = tempFile,
-                        overwrite = true,
-                        onProgress = { uploaded, total ->
-                            if (total > 0L) {
-                                uploadProgress = (uploaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                            }
-                        },
-                    )
+                    suspend fun doUpload() {
+                        container.appState.api(server).uploadFile(
+                            remotePath = remotePath,
+                            file = tempFile,
+                            overwrite = true,
+                            onProgress = { uploaded, total ->
+                                if (total > 0L) {
+                                    uploadProgress = (uploaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                }
+                            },
+                        )
+                    }
+                    try {
+                        doUpload()
+                    } catch (e: OpenListApiError.Unauthorized) {
+                        if (container.appState.reauthenticateIfNeeded(server)) {
+                            doUpload()
+                        } else {
+                            throw e
+                        }
+                    }
                     successCount++
-                } catch (e: Exception) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
                     failCount++
                 } finally {
                     withContext(Dispatchers.IO) { runCatching { tempFile.delete() } }
@@ -616,7 +781,66 @@ fun BrowserScreen(
         }
     }
 
-    // Audio queue builder: [idx-20..idx+20]
+    // Document picker (any file type) + Media picker
+    val documentUploadLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris: List<Uri> ->
+        uploadUris(uris)
+    }
+
+    val mediaUploadLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(10),
+    ) { uris: List<Uri> ->
+        uploadUris(uris)
+    }
+
+    fun launchExternalPlayer(
+        path: String,
+        obj: OpenListObject,
+        app: ExternalPlayerApp,
+        fallbackToBuiltIn: (() -> Unit)? = null,
+    ) {
+        scope.launch {
+            if (container.appState.cryptContext(server, path) != null) {
+                if (fallbackToBuiltIn != null) {
+                    fallbackToBuiltIn()
+                } else {
+                    snackbarHostState.showSnackbar("加密文件仅支持内置播放器播放")
+                }
+                return@launch
+            }
+            val api = container.appState.api(server)
+            val pwd = container.appState.folderPassword(server.id, PathUtils.parentPath(path))
+            val url = runCatching {
+                val info = api.getFile(path, password = pwd)
+                val raw = info.rawUrl.trim()
+                if (raw.isNotEmpty()) {
+                    PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                } else {
+                    PathUtils.directFileUrl(server.baseUrlString, path, info.sign.ifEmpty { obj.sign })
+                }
+            }.getOrNull() ?: PathUtils.directFileUrl(server.baseUrlString, path, obj.sign)
+
+            if (url.isNullOrBlank()) {
+                if (fallbackToBuiltIn != null) {
+                    fallbackToBuiltIn()
+                } else {
+                    snackbarHostState.showSnackbar("无法获取视频播放链接")
+                }
+                return@launch
+            }
+            val result = ExternalPlayerLauncher.launch(context, app, url, obj.name)
+            result.onFailure { err ->
+                if (fallbackToBuiltIn != null) {
+                    fallbackToBuiltIn()
+                } else {
+                    snackbarHostState.showSnackbar(err.message ?: "启动外部播放器失败")
+                }
+            }
+        }
+    }
+
+    // Audio queue builder: [idx-20..idx+20], resolving tapped track via api.getFile for signed/password URLs
     fun openAudioFile(tappedObj: OpenListObject) {
         val audioList = displayedObjects.filter { it.isAudio }
         val tappedIndex = audioList.indexOfFirst { it.id == tappedObj.id }
@@ -625,11 +849,12 @@ fun BrowserScreen(
         val endInclusive = minOf(audioList.lastIndex, tappedIndex + 20)
         val slice = audioList.subList(start, endInclusive + 1)
         val relativeStart = tappedIndex - start
+        val pwd = container.appState.folderPassword(server.id, currentPath)
 
         scope.launch {
             val api = container.appState.api(server)
             val tracks = withContext(Dispatchers.IO) {
-                slice.mapNotNull { audioObj ->
+                slice.mapIndexedNotNull { idx, audioObj ->
                     val fullPath = PathUtils.join(currentPath, audioObj.wireName)
                     val localFile = container.offlineManager.localFileFast(server.id, fullPath)
                     if (localFile != null && localFile.exists()) {
@@ -664,20 +889,37 @@ fun BrowserScreen(
                                 )
                             }
                         } else {
-                            val directUrl = PathUtils.directFileUrl(
+                            // Resolve via api.getFile for the tapped track or password-protected folders
+                            val resolvedUrl = if (idx == relativeStart || pwd.isNotEmpty() || audioObj.sign.isEmpty()) {
+                                runCatching {
+                                    val info = api.getFile(fullPath, password = pwd)
+                                    val raw = info.rawUrl.trim()
+                                    if (raw.isNotEmpty()) {
+                                        PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                                    } else {
+                                        PathUtils.directFileUrl(
+                                            serverBase = server.normalizedBaseUrl ?: server.baseUrlString,
+                                            path = fullPath,
+                                            sign = info.sign.ifEmpty { audioObj.sign },
+                                        )
+                                    }
+                                }.getOrNull()
+                            } else {
+                                null
+                            } ?: PathUtils.directFileUrl(
                                 serverBase = server.normalizedBaseUrl ?: server.baseUrlString,
                                 path = fullPath,
                                 sign = audioObj.sign,
                             )
-                            if (directUrl.isNotBlank()) {
+                            if (resolvedUrl.isNotBlank()) {
                                 AudioTrackItem(
                                     id = "${server.id}|$fullPath",
                                     serverId = server.id,
                                     serverName = server.displayName,
                                     path = fullPath,
                                     title = audioObj.name,
-                                    url = directUrl,
-                                    headers = api.authHeadersForUrl(directUrl),
+                                    url = resolvedUrl,
+                                    headers = api.authHeadersForUrl(resolvedUrl),
                                     isEncrypted = false,
                                 )
                             } else {
@@ -699,9 +941,7 @@ fun BrowserScreen(
     fun openObject(obj: OpenListObject) {
         val fullPath = PathUtils.join(currentPath, obj.wireName)
         if (obj.isFolder) {
-            currentPath = fullPath
-            filterQuery = ""
-            selectedFilter = BrowserFilter.ALL
+            navigateToPath(fullPath)
             return
         }
         val localFile = container.offlineManager.localFileFast(server.id, fullPath)
@@ -710,7 +950,22 @@ fun BrowserScreen(
                 val playlist = displayedObjects
                     .filter { it.isVideo }
                     .map { PathUtils.join(currentPath, it.wireName) to it }
-                onOpenVideo(fullPath, obj, playlist, localFile)
+                val preferred = settings.preferredPlayer
+                val isTargetCrypt = container.appState.cryptContext(server, fullPath) != null
+                if (localFile == null &&
+                    !isTargetCrypt &&
+                    preferred != ExternalPlayerApp.SYSTEM &&
+                    ExternalPlayerLauncher.isInstalled(context, preferred)
+                ) {
+                    launchExternalPlayer(
+                        path = fullPath,
+                        obj = obj,
+                        app = preferred,
+                        fallbackToBuiltIn = { onOpenVideo(fullPath, obj, playlist, null) },
+                    )
+                } else {
+                    onOpenVideo(fullPath, obj, playlist, localFile)
+                }
             }
             obj.isImage -> {
                 val imageList = displayedObjects
@@ -725,7 +980,7 @@ fun BrowserScreen(
         }
     }
 
-    fun enqueueOfflineDownload(obj: OpenListObject) {
+    fun enqueueOfflineDownload(obj: OpenListObject, showToast: Boolean = true) {
         if (obj.isFolder) return
         val fullPath = PathUtils.join(currentPath, obj.wireName)
         val cryptCtx = container.appState.cryptContext(server, fullPath)
@@ -735,8 +990,10 @@ fun BrowserScreen(
             val pwd = container.appState.folderPassword(server.id, currentPath)
             container.offlineManager.enqueue(server, fullPath, obj, folderPassword = pwd)
         }
-        scope.launch {
-            snackbarHostState.showSnackbar("已加入离线下载：${obj.name}")
+        if (showToast) {
+            scope.launch {
+                snackbarHostState.showSnackbar("已加入离线下载：${obj.name}")
+            }
         }
     }
 
@@ -778,37 +1035,11 @@ fun BrowserScreen(
         }
     }
 
-    fun launchExternalPlayer(path: String, obj: OpenListObject, app: ExternalPlayerApp) {
-        scope.launch {
-            if (container.appState.cryptContext(server, path) != null) {
-                snackbarHostState.showSnackbar("加密文件仅支持内置播放器播放")
-                return@launch
-            }
-            val api = container.appState.api(server)
-            val pwd = container.appState.folderPassword(server.id, PathUtils.parentPath(path))
-            val url = runCatching {
-                val info = api.getFile(path, password = pwd)
-                val raw = info.rawUrl.trim()
-                if (raw.isNotEmpty()) {
-                    PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
-                } else {
-                    PathUtils.directFileUrl(server.baseUrlString, path, info.sign.ifEmpty { obj.sign })
-                }
-            }.getOrNull() ?: PathUtils.directFileUrl(server.baseUrlString, path, obj.sign)
-
-            if (url.isNullOrBlank()) {
-                snackbarHostState.showSnackbar("无法获取视频播放链接")
-                return@launch
-            }
-            val result = ExternalPlayerLauncher.launch(context, app, url, obj.name)
-            result.onFailure { err ->
-                snackbarHostState.showSnackbar(err.message ?: "启动外部播放器失败")
-            }
-        }
-    }
-
     // Pinch gesture accumulator for grid column switching (2 <-> 3 <-> 4)
     var pinchAccumulator by remember { mutableFloatStateOf(1f) }
+    val rimBrush = Brush.linearGradient(
+        colors = listOf(colors.glassBorder, colors.glassBorderTrailing),
+    )
 
     Box(modifier = Modifier.fillMaxSize()) {
         AmbientGlassBackground()
@@ -818,294 +1049,421 @@ fun BrowserScreen(
             snackbarHost = {
                 SnackbarHost(
                     hostState = snackbarHostState,
-                    modifier = Modifier.padding(bottom = bottomContentPadding),
+                    modifier = Modifier.padding(bottom = effectiveBottomPadding + if (isSelecting) 64.dp else 0.dp),
                 )
             },
             topBar = {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = colors.cardBackground.copy(alpha = 0.88f),
-                        titleContentColor = colors.label,
-                    ),
-                    navigationIcon = {
+                // Apple iOS 26 / iPadOS 26 Translucent Liquid Glass Floating Header
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.glassCapsuleSurface)
+                        .statusBarsPadding(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                horizontal = layoutInfo.contentHorizontalPadding,
+                                vertical = 8.dp,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         when {
                             isSelecting -> {
-                                TextButton(
+                                GlassPillButton(
                                     onClick = {
                                         isSelecting = false
                                         selectedIds = emptySet()
                                     },
                                 ) {
-                                    Text("取消", color = colors.accent, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        text = "取消",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        color = colors.accent,
+                                    )
+                                }
+                                Text(
+                                    text = "已选 ${selectedIds.size} 项",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                GlassPillButton(
+                                    onClick = {
+                                        val allIds = displayedObjects.map { it.id }.toSet()
+                                        selectedIds = if (selectedIds.size == allIds.size && allIds.isNotEmpty()) {
+                                            emptySet()
+                                        } else {
+                                            allIds
+                                        }
+                                    },
+                                ) {
+                                    Text(
+                                        text = if (selectedIds.size == displayedObjects.size && displayedObjects.isNotEmpty()) "全不选" else "全选",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                        color = colors.accent,
+                                    )
                                 }
                             }
-                            canGoUp -> {
-                                IconButton(onClick = { navigateUp() }) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+
+                            else -> {
+                                if (canGoUp) {
+                                    GlassIconCircleButton(
+                                        icon = Icons.AutoMirrored.Rounded.ArrowBack,
                                         contentDescription = "返回上级",
                                         tint = colors.accent,
+                                        onClick = { navigateUp() },
                                     )
                                 }
-                            }
-                        }
-                    },
-                    title = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(
-                                start = if (layoutInfo.isTabletOrWide && !canGoUp && !isSelecting) 8.dp else 0.dp,
-                            ),
-                        ) {
-                            if (isCryptDir && !isSelecting) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Lock,
-                                    contentDescription = "加密目录",
-                                    tint = colors.success,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                            Text(
-                                text = if (isSelecting) "已选 ${selectedIds.size} 项" else currentFolderTitle,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            )
-                        }
-                    },
-                    actions = {
-                        if (isSelecting) {
-                            TextButton(
-                                onClick = {
-                                    val allIds = displayedObjects.map { it.id }.toSet()
-                                    selectedIds = if (selectedIds.size == allIds.size && allIds.isNotEmpty()) {
-                                        emptySet()
-                                    } else {
-                                        allIds
+
+                                // Server / current folder frosted pill (clickable at root to switch servers)
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(CircleShape)
+                                        .then(
+                                            if (!canGoUp) {
+                                                Modifier
+                                                    .background(colors.glassSurface)
+                                                    .border(0.6.dp, rimBrush, CircleShape)
+                                                    .clickable { showServerSwitcherDialog = true }
+                                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                                            } else {
+                                                Modifier.padding(horizontal = 2.dp, vertical = 4.dp)
+                                            },
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (isCryptDir) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Lock,
+                                            contentDescription = "加密目录",
+                                            tint = colors.success,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    } else if (!canGoUp) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Dns,
+                                            contentDescription = null,
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(15.dp),
+                                        )
                                     }
-                                },
-                            ) {
-                                Text(
-                                    text = if (selectedIds.size == displayedObjects.size && displayedObjects.isNotEmpty()) "全不选" else "全选",
-                                    color = colors.accent,
-                                )
-                            }
-                        } else {
-                            if (server.allowMediaLibrary) {
-                                IconButton(onClick = onOpenMediaLibrary) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.VideoLibrary,
+                                    Text(
+                                        text = currentFolderTitle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 16.sp,
+                                        ),
+                                        color = colors.label,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (!canGoUp) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.UnfoldMore,
+                                            contentDescription = "切换服务器",
+                                            tint = colors.secondaryLabel,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    }
+                                }
+
+                                // Compact glass action buttons matching iOS BrowserView toolbar
+                                if (server.allowMediaLibrary) {
+                                    GlassIconCircleButton(
+                                        icon = Icons.Rounded.VideoLibrary,
                                         contentDescription = "媒体库",
                                         tint = colors.accent,
+                                        onClick = onOpenMediaLibrary,
                                     )
                                 }
-                            }
-                            IconButton(onClick = { onOpenSearch(currentPath) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
+
+                                GlassIconCircleButton(
+                                    icon = Icons.Rounded.Search,
                                     contentDescription = "全局搜索",
                                     tint = colors.accent,
+                                    onClick = { onOpenSearch(currentPath) },
                                 )
-                            }
-                            IconButton(
-                                onClick = {
-                                    val nextMode = if (settings.layoutMode == BrowserLayoutMode.GRID) {
-                                        BrowserLayoutMode.LIST
-                                    } else {
-                                        BrowserLayoutMode.GRID
-                                    }
-                                    container.appState.updateSettings { it.copy(layoutMode = nextMode) }
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = if (settings.layoutMode == BrowserLayoutMode.GRID) {
+
+                                GlassIconCircleButton(
+                                    icon = if (settings.layoutMode == BrowserLayoutMode.GRID) {
                                         Icons.AutoMirrored.Rounded.ViewList
                                     } else {
                                         Icons.Rounded.GridView
                                     },
                                     contentDescription = "切换视图",
                                     tint = colors.accent,
+                                    onClick = {
+                                        val nextMode = if (settings.layoutMode == BrowserLayoutMode.GRID) {
+                                            BrowserLayoutMode.LIST
+                                        } else {
+                                            BrowserLayoutMode.GRID
+                                        }
+                                        container.appState.updateSettings { it.copy(layoutMode = nextMode) }
+                                    },
                                 )
-                            }
-                            Box {
-                                IconButton(onClick = { showOverflowMenu = true }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MoreVert,
-                                        contentDescription = "更多操作",
+
+                                // Quick sort menu button
+                                Box {
+                                    GlassIconCircleButton(
+                                        icon = Icons.AutoMirrored.Rounded.Sort,
+                                        contentDescription = "排序",
                                         tint = colors.accent,
+                                        onClick = { showSortMenu = true },
                                     )
-                                }
-                                DropdownMenu(
-                                    expanded = showOverflowMenu,
-                                    onDismissRequest = { showOverflowMenu = false },
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text(if (showInlineFilter) "隐藏目录筛选" else "筛选当前目录") },
-                                        leadingIcon = { Icon(Icons.Rounded.FilterList, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            showInlineFilter = !showInlineFilter
-                                            if (!showInlineFilter) filterQuery = ""
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("新建文件夹") },
-                                        leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            newFolderName = ""
-                                            showCreateFolderDialog = true
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("上传媒体") },
-                                        leadingIcon = { Icon(Icons.Rounded.CloudUpload, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            mediaUploadLauncher.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                                    DropdownMenu(
+                                        expanded = showSortMenu,
+                                        onDismissRequest = { showSortMenu = false },
+                                    ) {
+                                        for (field in SortField.entries) {
+                                            DropdownMenuItem(
+                                                text = {
+                                                    val mark = if (settings.sortField == field) "✓ " else ""
+                                                    Text("${mark}按${field.label}排序")
+                                                },
+                                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = null) },
+                                                onClick = {
+                                                    showSortMenu = false
+                                                    container.appState.updateSettings { it.copy(sortField = field) }
+                                                },
                                             )
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                if (settings.pairSiblingVideoCovers) "✓ 同名封面配对" else "同名封面配对",
-                                            )
-                                        },
-                                        leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            container.appState.updateSettings {
-                                                it.copy(pairSiblingVideoCovers = !it.pairSiblingVideoCovers)
-                                            }
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("多选批量操作") },
-                                        leadingIcon = { Icon(Icons.Rounded.SelectAll, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            isSelecting = true
-                                            selectedIds = emptySet()
-                                        },
-                                    )
-                                    HorizontalDivider()
-                                    for (cols in listOf(2, 3, 4)) {
+                                        }
+                                        HorizontalDivider()
                                         DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    if (settings.gridColumnCount == cols) "✓ 网格列数：$cols 列" else "网格列数：$cols 列",
+                                            text = { Text(if (settings.sortAscending) "当前：升序 ↑" else "当前：降序 ↓") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    if (settings.sortAscending) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
+                                                    contentDescription = null,
                                                 )
                                             },
-                                            leadingIcon = { Icon(Icons.Rounded.GridView, contentDescription = null) },
+                                            onClick = {
+                                                showSortMenu = false
+                                                container.appState.updateSettings { it.copy(sortAscending = !it.sortAscending) }
+                                            },
+                                        )
+                                    }
+                                }
+
+                                // Quick Add (Upload File / Upload Media / New Folder) when directory is writable
+                                if (canWrite && !isRawCryptRemoteDir) {
+                                    Box {
+                                        GlassIconCircleButton(
+                                            icon = Icons.Rounded.Add,
+                                            contentDescription = "上传与新建",
+                                            tint = colors.accent,
+                                            onClick = { showAddMenu = true },
+                                        )
+                                        DropdownMenu(
+                                            expanded = showAddMenu,
+                                            onDismissRequest = { showAddMenu = false },
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("上传文件") },
+                                                leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
+                                                onClick = {
+                                                    showAddMenu = false
+                                                    documentUploadLauncher.launch(arrayOf("*/*"))
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("上传照片/视频") },
+                                                leadingIcon = { Icon(Icons.Rounded.CloudUpload, contentDescription = null) },
+                                                onClick = {
+                                                    showAddMenu = false
+                                                    mediaUploadLauncher.launch(
+                                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                                                    )
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("新建文件夹") },
+                                                leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
+                                                onClick = {
+                                                    showAddMenu = false
+                                                    newFolderName = ""
+                                                    newFolderError = null
+                                                    showCreateFolderDialog = true
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // More menu
+                                Box {
+                                    GlassIconCircleButton(
+                                        icon = Icons.Rounded.MoreHoriz,
+                                        contentDescription = "更多操作",
+                                        tint = colors.accent,
+                                        onClick = { showOverflowMenu = true },
+                                    )
+                                    DropdownMenu(
+                                        expanded = showOverflowMenu,
+                                        onDismissRequest = { showOverflowMenu = false },
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text(if (showInlineFilter) "隐藏目录筛选" else "筛选当前目录") },
+                                            leadingIcon = { Icon(Icons.Rounded.FilterList, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                showInlineFilter = !showInlineFilter
+                                                if (!showInlineFilter) filterQuery = ""
+                                            },
+                                        )
+                                        if (canWrite) {
+                                            DropdownMenuItem(
+                                                text = { Text("新建文件夹") },
+                                                leadingIcon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
+                                                onClick = {
+                                                    showOverflowMenu = false
+                                                    newFolderName = ""
+                                                    newFolderError = null
+                                                    showCreateFolderDialog = true
+                                                },
+                                            )
+                                            if (!isRawCryptRemoteDir) {
+                                                DropdownMenuItem(
+                                                    text = { Text("上传文件") },
+                                                    leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
+                                                    onClick = {
+                                                        showOverflowMenu = false
+                                                        documentUploadLauncher.launch(arrayOf("*/*"))
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("上传照片/视频") },
+                                                    leadingIcon = { Icon(Icons.Rounded.CloudUpload, contentDescription = null) },
+                                                    onClick = {
+                                                        showOverflowMenu = false
+                                                        mediaUploadLauncher.launch(
+                                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                                                        )
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(if (settings.pairSiblingVideoCovers) "✓ 同名封面配对" else "同名封面配对")
+                                            },
+                                            leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                container.appState.updateSettings {
+                                                    it.copy(pairSiblingVideoCovers = !it.pairSiblingVideoCovers)
+                                                }
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("多选批量操作") },
+                                            leadingIcon = { Icon(Icons.Rounded.SelectAll, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                isSelecting = true
+                                                selectedIds = emptySet()
+                                            },
+                                        )
+                                        HorizontalDivider()
+                                        for (cols in listOf(2, 3, 4)) {
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        if (settings.gridColumnCount == cols) "✓ 网格列数：$cols 列" else "网格列数：$cols 列",
+                                                    )
+                                                },
+                                                leadingIcon = { Icon(Icons.Rounded.GridView, contentDescription = null) },
+                                                onClick = {
+                                                    showOverflowMenu = false
+                                                    container.appState.updateSettings {
+                                                        it.copy(
+                                                            layoutMode = BrowserLayoutMode.GRID,
+                                                            gridColumnCount = cols,
+                                                        )
+                                                    }
+                                                },
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(if (settings.compactMediaWall) "✓ 紧凑媒体墙" else "紧凑媒体墙")
+                                            },
+                                            leadingIcon = { Icon(Icons.Rounded.ViewModule, contentDescription = null) },
                                             onClick = {
                                                 showOverflowMenu = false
                                                 container.appState.updateSettings {
                                                     it.copy(
                                                         layoutMode = BrowserLayoutMode.GRID,
-                                                        gridColumnCount = cols,
+                                                        compactMediaWall = !it.compactMediaWall,
                                                     )
                                                 }
                                             },
                                         )
-                                    }
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(if (settings.compactMediaWall) "✓ 紧凑媒体墙" else "紧凑媒体墙")
-                                        },
-                                        leadingIcon = { Icon(Icons.Rounded.ViewModule, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            container.appState.updateSettings {
-                                                it.copy(
-                                                    layoutMode = BrowserLayoutMode.GRID,
-                                                    compactMediaWall = !it.compactMediaWall,
-                                                )
-                                            }
-                                        },
-                                    )
-                                    HorizontalDivider()
-                                    DropdownMenuItem(
-                                        text = { Text(if (isCurrentDirFavorite) "取消收藏当前目录" else "收藏当前目录") },
-                                        leadingIcon = {
-                                            Icon(
-                                                if (isCurrentDirFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                                contentDescription = null,
-                                                tint = colors.warning,
-                                            )
-                                        },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            scope.launch {
-                                                val folderObj = OpenListObject(
-                                                    name = currentFolderTitle,
-                                                    isDir = true,
-                                                    type = 1,
-                                                )
-                                                val nowFav = container.appState.toggleFavorite(server, currentPath, folderObj)
-                                                snackbarHostState.showSnackbar(if (nowFav) "已收藏目录" else "已取消收藏目录")
-                                            }
-                                        },
-                                    )
-                                    for (field in SortField.entries) {
+                                        HorizontalDivider()
                                         DropdownMenuItem(
-                                            text = {
-                                                val mark = if (settings.sortField == field) "✓ " else ""
-                                                Text("${mark}按${field.label}排序")
+                                            text = { Text(if (isCurrentDirFavorite) "取消收藏当前目录" else "收藏当前目录") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    if (isCurrentDirFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                                    contentDescription = null,
+                                                    tint = colors.warning,
+                                                )
                                             },
-                                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = null) },
                                             onClick = {
                                                 showOverflowMenu = false
-                                                container.appState.updateSettings { it.copy(sortField = field) }
+                                                scope.launch {
+                                                    val folderObj = OpenListObject(
+                                                        name = currentFolderTitle,
+                                                        isDir = true,
+                                                        type = 1,
+                                                    )
+                                                    val nowFav = container.appState.toggleFavorite(server, currentPath, folderObj)
+                                                    snackbarHostState.showSnackbar(if (nowFav) "已收藏目录" else "已取消收藏目录")
+                                                }
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("刷新并重建封面缓存") },
+                                            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                for (obj in rawObjects) {
+                                                    val p = PathUtils.join(currentPath, obj.wireName)
+                                                    container.thumbnailLoader.evict(server.id, p, obj)
+                                                }
+                                                thumbRefreshNonce++
+                                                forceServerRefresh = true
+                                                reloadNonce++
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("切换服务器") },
+                                            leadingIcon = { Icon(Icons.Rounded.Dns, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                showServerSwitcherDialog = true
                                             },
                                         )
                                     }
-                                    DropdownMenuItem(
-                                        text = { Text(if (settings.sortAscending) "排序方向：升序 ↑" else "排序方向：降序 ↓") },
-                                        leadingIcon = {
-                                            Icon(
-                                                if (settings.sortAscending) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
-                                                contentDescription = null,
-                                            )
-                                        },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            container.appState.updateSettings { it.copy(sortAscending = !it.sortAscending) }
-                                        },
-                                    )
-                                    HorizontalDivider()
-                                    DropdownMenuItem(
-                                        text = { Text("刷新并重建封面缓存") },
-                                        leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            for (obj in rawObjects) {
-                                                val p = PathUtils.join(currentPath, obj.wireName)
-                                                container.thumbnailLoader.evict(server.id, p, obj)
-                                            }
-                                            thumbRefreshNonce++
-                                            forceServerRefresh = true
-                                            reloadNonce++
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("切换服务器") },
-                                        leadingIcon = { Icon(Icons.Rounded.Dns, contentDescription = null) },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            showServerSwitcherDialog = true
-                                        },
-                                    )
                                 }
                             }
                         }
-                        if (layoutInfo.isTabletOrWide) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                        }
-                    },
-                )
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
+                }
             },
         ) { innerPadding ->
             Column(
@@ -1113,7 +1471,7 @@ fun BrowserScreen(
                     .fillMaxSize()
                     .padding(top = innerPadding.calculateTopPadding()),
             ) {
-                // Breadcrumb bar (when navigated below root or inside Crypt)
+                // Liquid Glass Breadcrumb capsule bar (when navigated below root or inside Crypt)
                 if (breadcrumbs.size > 1 || isCryptDir) {
                     Row(
                         modifier = Modifier
@@ -1121,42 +1479,80 @@ fun BrowserScreen(
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
+                        if (isCryptDir) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(colors.success.copy(alpha = if (colors.isDark) 0.22f else 0.14f))
+                                    .border(0.6.dp, colors.success.copy(alpha = 0.42f), CircleShape)
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = null,
+                                    tint = colors.success,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = if (isRawCryptRemoteDir) "Crypt 已解密" else "Crypt 挂载",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.success,
+                                )
+                            }
+                        }
+
                         breadcrumbs.forEachIndexed { idx, crumb ->
                             val isLast = idx == breadcrumbs.lastIndex
-                            Surface(
-                                shape = CircleShape,
-                                color = if (isLast) colors.accent.copy(alpha = 0.14f) else colors.glassSurface,
-                                modifier = Modifier.clickable(enabled = !isLast) {
-                                    currentPath = crumb.path
-                                    filterQuery = ""
-                                    isSelecting = false
-                                    selectedIds = emptySet()
-                                },
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isLast) {
+                                            colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.14f)
+                                        } else {
+                                            colors.glassSurface
+                                        },
+                                    )
+                                    .border(
+                                        width = 0.6.dp,
+                                        brush = if (isLast) {
+                                            Brush.linearGradient(
+                                                listOf(
+                                                    colors.accent.copy(alpha = 0.55f),
+                                                    colors.accent.copy(alpha = 0.22f),
+                                                ),
+                                            )
+                                        } else {
+                                            rimBrush
+                                        },
+                                        shape = CircleShape,
+                                    )
+                                    .clickable(enabled = !isLast) { navigateToPath(crumb.path) }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    if (idx == 0) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Home,
-                                            contentDescription = null,
-                                            tint = if (isLast) colors.accent else colors.secondaryLabel,
-                                            modifier = Modifier.size(13.dp),
-                                        )
-                                    }
-                                    Text(
-                                        text = crumb.label,
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                                        ),
-                                        color = if (isLast) colors.accent else colors.secondaryLabel,
-                                        maxLines = 1,
+                                if (idx == 0) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Home,
+                                        contentDescription = null,
+                                        tint = if (isLast) colors.accent else colors.secondaryLabel,
+                                        modifier = Modifier.size(13.dp),
                                     )
                                 }
+                                Text(
+                                    text = crumb.label,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Medium,
+                                    ),
+                                    color = if (isLast) colors.accent else colors.secondaryLabel,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                             if (!isLast) {
                                 Icon(
@@ -1170,23 +1566,35 @@ fun BrowserScreen(
                     }
                 }
 
-                // Upload progress banner
+                // Upload progress glass banner
                 AnimatedVisibility(visible = uploadStatusText != null) {
                     GlassCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp),
-                        cornerRadius = 12.dp,
+                        cornerRadius = 14.dp,
                         tint = colors.accent,
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
-                            Text(
-                                text = uploadStatusText.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                                color = colors.label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = uploadStatusText.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = colors.label,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "${(uploadProgress * 100).toInt()}%",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.accent,
+                                )
+                            }
                             Spacer(modifier = Modifier.height(6.dp))
                             LinearProgressIndicator(
                                 progress = { uploadProgress },
@@ -1195,12 +1603,13 @@ fun BrowserScreen(
                                     .height(4.dp)
                                     .clip(CircleShape),
                                 color = colors.accent,
+                                trackColor = colors.separator,
                             )
                         }
                     }
                 }
 
-                // Collapsible inline filter bar
+                // Collapsible inline Liquid Glass filter capsule
                 AnimatedVisibility(
                     visible = showInlineFilter,
                     enter = expandVertically() + fadeIn(),
@@ -1210,16 +1619,16 @@ fun BrowserScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = layoutInfo.contentHorizontalPadding, vertical = 4.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.cardBackground)
-                            .border(0.5.dp, colors.separator, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .clip(CircleShape)
+                            .background(colors.glassCapsuleSurface)
+                            .border(0.7.dp, rimBrush, CircleShape)
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.FilterList,
                             contentDescription = null,
-                            tint = colors.secondaryLabel,
+                            tint = colors.accent,
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(modifier = Modifier.width(8.dp))
@@ -1233,7 +1642,7 @@ fun BrowserScreen(
                             decorationBox = { inner ->
                                 if (filterQuery.isEmpty()) {
                                     Text(
-                                        text = "筛选当前目录",
+                                        text = "筛选当前目录文件名…",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = colors.tertiaryLabel,
                                     )
@@ -1254,7 +1663,7 @@ fun BrowserScreen(
                     }
                 }
 
-                // Filter chips row with counts
+                // Liquid Glass category filter pills with icons & counts
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
                     contentPadding = PaddingValues(horizontal = layoutInfo.contentHorizontalPadding, vertical = 6.dp),
@@ -1264,25 +1673,39 @@ fun BrowserScreen(
                         val count = filterCounts[filter] ?: 0
                         val selected = selectedFilter == filter
                         if (filter == BrowserFilter.ALL || count > 0 || selected) {
-                            Surface(
-                                shape = CircleShape,
-                                color = if (selected) colors.accent else colors.cardBackground,
+                            Row(
                                 modifier = Modifier
                                     .clip(CircleShape)
+                                    .background(if (selected) colors.accent else colors.glassSurface)
                                     .border(
-                                        width = 0.5.dp,
-                                        color = if (selected) colors.accent else colors.separator,
+                                        width = 0.65.dp,
+                                        brush = if (selected) {
+                                            Brush.linearGradient(
+                                                listOf(Color.White.copy(alpha = 0.45f), colors.accent),
+                                            )
+                                        } else {
+                                            rimBrush
+                                        },
                                         shape = CircleShape,
                                     )
-                                    .clickable { selectedFilter = filter },
+                                    .clickable { selectedFilter = filter }
+                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
+                                Icon(
+                                    imageVector = filterIcon(filter),
+                                    contentDescription = null,
+                                    tint = if (selected) Color.White else colors.accent,
+                                    modifier = Modifier.size(14.dp),
+                                )
                                 Text(
-                                    text = "${filter.label} ($count)",
+                                    text = "${filter.label} $count",
                                     style = MaterialTheme.typography.labelMedium.copy(
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                     ),
                                     color = if (selected) Color.White else colors.label,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    maxLines = 1,
                                 )
                             }
                         }
@@ -1309,14 +1732,23 @@ fun BrowserScreen(
                                     modifier = Modifier.fillMaxSize(),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        CircularProgressIndicator(color = colors.accent)
-                                        Spacer(modifier = Modifier.height(10.dp))
-                                        Text(
-                                            text = "正在加载目录...",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = colors.secondaryLabel,
-                                        )
+                                    GlassCard(cornerRadius = 18.dp) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 28.dp, vertical = 22.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(28.dp),
+                                                strokeWidth = 2.5.dp,
+                                                color = colors.accent,
+                                            )
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            Text(
+                                                text = "正在加载目录...",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = colors.secondaryLabel,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1331,9 +1763,10 @@ fun BrowserScreen(
                                         modifier = Modifier
                                             .widthIn(max = 480.dp)
                                             .fillMaxWidth(),
+                                        cornerRadius = 20.dp,
                                     ) {
                                         Column(
-                                            modifier = Modifier.padding(20.dp),
+                                            modifier = Modifier.padding(22.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                         ) {
                                             Text(
@@ -1346,6 +1779,7 @@ fun BrowserScreen(
                                                 text = errorMessage.orEmpty(),
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = colors.secondaryLabel,
+                                                textAlign = TextAlign.Center,
                                             )
                                             Spacer(modifier = Modifier.height(14.dp))
                                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1356,6 +1790,17 @@ fun BrowserScreen(
                                                     },
                                                 ) {
                                                     Text("重试", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                                                }
+                                                if (errorMessage?.contains("密码") == true) {
+                                                    TextButton(
+                                                        onClick = {
+                                                            passwordInput = container.appState.folderPassword(server.id, currentPath)
+                                                            passwordVerifyError = null
+                                                            passwordPromptPath = currentPath
+                                                        },
+                                                    ) {
+                                                        Text("输入密码", color = colors.accent, fontWeight = FontWeight.SemiBold)
+                                                    }
                                                 }
                                                 if (canGoUp) {
                                                     TextButton(onClick = { navigateUp() }) {
@@ -1372,21 +1817,26 @@ fun BrowserScreen(
                                     modifier = Modifier.fillMaxSize(),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text(
-                                            text = if (rawObjects.isEmpty()) "此目录为空" else "没有符合筛选条件的项目",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = colors.secondaryLabel,
-                                        )
-                                        if (selectedFilter != BrowserFilter.ALL || filterQuery.isNotEmpty()) {
-                                            Spacer(modifier = Modifier.height(8.dp))
-                                            TextButton(
-                                                onClick = {
-                                                    selectedFilter = BrowserFilter.ALL
-                                                    filterQuery = ""
-                                                },
-                                            ) {
-                                                Text("重置筛选", color = colors.accent)
+                                    GlassCard(cornerRadius = 20.dp) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 28.dp, vertical = 22.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            Text(
+                                                text = if (rawObjects.isEmpty()) "此目录为空" else "没有符合筛选条件的项目",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = colors.secondaryLabel,
+                                            )
+                                            if (selectedFilter != BrowserFilter.ALL || filterQuery.isNotEmpty()) {
+                                                Spacer(modifier = Modifier.height(8.dp))
+                                                TextButton(
+                                                    onClick = {
+                                                        selectedFilter = BrowserFilter.ALL
+                                                        filterQuery = ""
+                                                    },
+                                                ) {
+                                                    Text("重置筛选", color = colors.accent)
+                                                }
                                             }
                                         }
                                     }
@@ -1408,7 +1858,7 @@ fun BrowserScreen(
                                         start = horizontalPad,
                                         end = horizontalPad,
                                         top = 6.dp,
-                                        bottom = bottomContentPadding + if (isSelecting) 72.dp else 0.dp,
+                                        bottom = effectiveBottomPadding + if (isSelecting) 76.dp else 0.dp,
                                     ),
                                     horizontalArrangement = Arrangement.spacedBy(gridSpacing),
                                     verticalArrangement = Arrangement.spacedBy(gridSpacing),
@@ -1456,12 +1906,10 @@ fun BrowserScreen(
                                     items(items = displayedObjects, key = { it.id }) { obj ->
                                         val fullPath = PathUtils.join(currentPath, obj.wireName)
                                         val hist = historyMap[fullPath]
-                                        val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
-                                            server.id,
-                                            obj.isFolder,
-                                            fullPath,
-                                        ) in favoriteKeySet
+                                        val isFav = FavoriteItem.makeId(server.id, obj.isFolder, fullPath) in favoriteKeySet
                                         val isOffline = fullPath in offlinePathSet
+                                        val downloadId = OfflineFileRecord.makeId(server.id, fullPath)
+                                        val activeTask = activeDownloadMap[downloadId]
                                         val isSelected = obj.id in selectedIds
                                         val siblingCover = coverPairing.videoToCoverPath[obj.id]
 
@@ -1473,6 +1921,7 @@ fun BrowserScreen(
                                             history = hist,
                                             isFavorite = isFav,
                                             isOffline = isOffline,
+                                            downloadProgress = activeTask?.progress?.toFloat(),
                                             isSelecting = isSelecting,
                                             isSelected = isSelected,
                                             isCompactWall = compact,
@@ -1506,9 +1955,19 @@ fun BrowserScreen(
                                             )
                                         }
                                     }
+
+                                    item(span = { GridItemSpan(maxLineSpan) }, key = "footer_summary") {
+                                        DirectoryFooterPill(
+                                            shownCount = displayedObjects.size,
+                                            totalCount = serverTotalCount,
+                                            provider = providerName,
+                                            canWrite = canWrite,
+                                        )
+                                    }
                                 }
                             }
                             else -> {
+                                // iOS Inset-Grouped Translucent Liquid Glass List
                                 val listHorizontalPad = if (availableWidthDp >= 720) {
                                     layoutInfo.contentHorizontalPadding
                                 } else {
@@ -1521,9 +1980,8 @@ fun BrowserScreen(
                                         start = listHorizontalPad,
                                         end = listHorizontalPad,
                                         top = 6.dp,
-                                        bottom = bottomContentPadding + if (isSelecting) 72.dp else 0.dp,
+                                        bottom = effectiveBottomPadding + if (isSelecting) 76.dp else 0.dp,
                                     ),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.fillMaxSize(),
                                 ) {
                                     if (headerText.isNotEmpty()) {
@@ -1535,6 +1993,7 @@ fun BrowserScreen(
                                                 body = headerText,
                                                 expanded = headerExpanded,
                                                 onToggle = { headerExpanded = !headerExpanded },
+                                                modifier = Modifier.padding(bottom = 10.dp),
                                             )
                                         }
                                     }
@@ -1544,14 +2003,14 @@ fun BrowserScreen(
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                                                    .padding(horizontal = 14.dp, vertical = 4.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                             ) {
                                                 if (isSelecting) {
                                                     Spacer(modifier = Modifier.width(22.dp))
                                                 }
-                                                Spacer(modifier = Modifier.width(80.dp))
+                                                Spacer(modifier = Modifier.width(72.dp))
                                                 Text(
                                                     text = "名称",
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
@@ -1566,7 +2025,7 @@ fun BrowserScreen(
                                                     modifier = Modifier.width(88.dp),
                                                 )
                                                 Text(
-                                                    text = "修改日期",
+                                                    text = "修改时间",
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                                                     color = colors.tertiaryLabel,
                                                     textAlign = TextAlign.End,
@@ -1577,19 +2036,19 @@ fun BrowserScreen(
                                         }
                                     }
 
-                                    items(items = displayedObjects, key = { it.id }) { obj ->
+                                    itemsIndexed(items = displayedObjects, key = { _, it -> it.id }) { idx, obj ->
                                         val fullPath = PathUtils.join(currentPath, obj.wireName)
                                         val hist = historyMap[fullPath]
-                                        val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
-                                            server.id,
-                                            obj.isFolder,
-                                            fullPath,
-                                        ) in favoriteKeySet
+                                        val isFav = FavoriteItem.makeId(server.id, obj.isFolder, fullPath) in favoriteKeySet
                                         val isOffline = fullPath in offlinePathSet
+                                        val downloadId = OfflineFileRecord.makeId(server.id, fullPath)
+                                        val activeTask = activeDownloadMap[downloadId]
                                         val isSelected = obj.id in selectedIds
                                         val siblingCover = coverPairing.videoToCoverPath[obj.id]
+                                        val isFirst = idx == 0
+                                        val isLast = idx == displayedObjects.lastIndex
 
-                                        BrowserListRow(
+                                        BrowserGroupedListRow(
                                             container = container,
                                             server = server,
                                             fullPath = fullPath,
@@ -1597,11 +2056,14 @@ fun BrowserScreen(
                                             history = hist,
                                             isFavorite = isFav,
                                             isOffline = isOffline,
+                                            downloadProgress = activeTask?.progress?.toFloat(),
                                             isSelecting = isSelecting,
                                             isSelected = isSelected,
                                             siblingCoverPath = siblingCover,
                                             thumbRefreshNonce = thumbRefreshNonce,
                                             showWideColumns = showWideColumns,
+                                            isFirst = isFirst,
+                                            isLast = isLast,
                                             onClick = {
                                                 if (isSelecting) {
                                                     selectedIds = if (isSelected) selectedIds - obj.id else selectedIds + obj.id
@@ -1626,8 +2088,18 @@ fun BrowserScreen(
                                                 body = readmeText,
                                                 expanded = readmeExpanded,
                                                 onToggle = { readmeExpanded = !readmeExpanded },
+                                                modifier = Modifier.padding(top = 12.dp),
                                             )
                                         }
+                                    }
+
+                                    item(key = "footer_summary") {
+                                        DirectoryFooterPill(
+                                            shownCount = displayedObjects.size,
+                                            totalCount = serverTotalCount,
+                                            provider = providerName,
+                                            canWrite = canWrite,
+                                        )
                                     }
                                 }
                             }
@@ -1637,7 +2109,7 @@ fun BrowserScreen(
             }
         }
 
-        // Batch selection floating glass bar
+        // Floating Liquid Glass multi-select action capsule
         AnimatedVisibility(
             visible = isSelecting,
             enter = fadeIn() + expandVertically(),
@@ -1645,7 +2117,7 @@ fun BrowserScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(
-                    bottom = bottomContentPadding + 10.dp,
+                    bottom = effectiveBottomPadding - 2.dp,
                     start = layoutInfo.contentHorizontalPadding,
                     end = layoutInfo.contentHorizontalPadding,
                 ),
@@ -1653,25 +2125,70 @@ fun BrowserScreen(
             val selectedObjects = remember(displayedObjects, selectedIds) {
                 displayedObjects.filter { it.id in selectedIds }
             }
+            val hasFiles = remember(selectedObjects) { selectedObjects.any { !it.isFolder } }
             FloatingGlassCapsule(
-                modifier = Modifier.widthIn(max = 560.dp),
+                modifier = Modifier
+                    .widthIn(max = 600.dp)
+                    .horizontalScroll(rememberScrollState()),
             ) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.14f))
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                ) {
+                    if (isBatchBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.accent,
+                        )
+                    } else {
+                        Text(
+                            text = "已选 ${selectedObjects.size}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.accent,
+                        )
+                    }
+                }
                 BatchBarAction(
                     icon = Icons.Rounded.Star,
                     label = "收藏",
                     tint = colors.warning,
-                    enabled = selectedObjects.isNotEmpty(),
+                    enabled = !isBatchBusy && selectedObjects.isNotEmpty(),
                     onClick = {
                         scope.launch {
-                            for (obj in selectedObjects) {
-                                val p = PathUtils.join(currentPath, obj.wireName)
-                                if (!container.appState.isFavorite(server.id, obj.isFolder, p)) {
-                                    container.appState.toggleFavorite(server, p, obj)
+                            isBatchBusy = true
+                            try {
+                                for (obj in selectedObjects) {
+                                    val p = PathUtils.join(currentPath, obj.wireName)
+                                    if (!container.appState.isFavorite(server.id, obj.isFolder, p)) {
+                                        container.appState.toggleFavorite(server, p, obj)
+                                    }
                                 }
+                                isSelecting = false
+                                selectedIds = emptySet()
+                                snackbarHostState.showSnackbar("已收藏所选 ${selectedObjects.size} 项")
+                            } finally {
+                                isBatchBusy = false
                             }
-                            isSelecting = false
-                            selectedIds = emptySet()
-                            snackbarHostState.showSnackbar("已收藏所选 ${selectedObjects.size} 项")
+                        }
+                    },
+                )
+                BatchBarAction(
+                    icon = Icons.Rounded.Download,
+                    label = "离线",
+                    tint = colors.teal,
+                    enabled = !isBatchBusy && hasFiles,
+                    onClick = {
+                        val files = selectedObjects.filter { !it.isFolder }
+                        for (fileObj in files) {
+                            enqueueOfflineDownload(fileObj, showToast = false)
+                        }
+                        isSelecting = false
+                        selectedIds = emptySet()
+                        scope.launch {
+                            snackbarHostState.showSnackbar("已加入 ${files.size} 个离线下载任务")
                         }
                     },
                 )
@@ -1679,30 +2196,32 @@ fun BrowserScreen(
                     icon = Icons.Rounded.Link,
                     label = "直链",
                     tint = colors.accent,
-                    enabled = selectedObjects.any { !it.isFolder },
+                    enabled = !isBatchBusy && hasFiles,
                     onClick = {
                         copyDirectLinks(selectedObjects)
                         isSelecting = false
                         selectedIds = emptySet()
                     },
                 )
-                BatchBarAction(
-                    icon = Icons.AutoMirrored.Rounded.DriveFileMove,
-                    label = "移动",
-                    tint = colors.teal,
-                    enabled = selectedObjects.isNotEmpty(),
-                    onClick = { moveTargets = selectedObjects },
-                )
-                BatchBarAction(
-                    icon = Icons.Rounded.Delete,
-                    label = "删除",
-                    tint = colors.danger,
-                    enabled = selectedObjects.isNotEmpty(),
-                    onClick = {
-                        alsoDeleteSiblingCover = true
-                        deleteTargets = selectedObjects
-                    },
-                )
+                if (canWrite) {
+                    BatchBarAction(
+                        icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                        label = "移动",
+                        tint = colors.brandAccent,
+                        enabled = !isBatchBusy && selectedObjects.isNotEmpty(),
+                        onClick = { moveTargets = selectedObjects },
+                    )
+                    BatchBarAction(
+                        icon = Icons.Rounded.Delete,
+                        label = "删除",
+                        tint = colors.danger,
+                        enabled = !isBatchBusy && selectedObjects.isNotEmpty(),
+                        onClick = {
+                            alsoDeleteSiblingCover = true
+                            deleteTargets = selectedObjects
+                        },
+                    )
+                }
             }
         }
     }
@@ -1710,24 +2229,20 @@ fun BrowserScreen(
     // Long-press context menu bottom sheet
     contextMenuTarget?.let { target ->
         val fullPath = PathUtils.join(currentPath, target.wireName)
-        val isFav = com.openlist.android.core.model.FavoriteItem.makeId(
-            server.id,
-            target.isFolder,
-            fullPath,
-        ) in favoriteKeySet
+        val isFav = FavoriteItem.makeId(server.id, target.isFolder, fullPath) in favoriteKeySet
         val isOffline = fullPath in offlinePathSet
-        val offlineId = com.openlist.android.core.model.OfflineFileRecord.makeId(server.id, fullPath)
-        val isDownloading = offlineId in activeDownloadIdSet
+        val offlineId = OfflineFileRecord.makeId(server.id, fullPath)
+        val isDownloading = offlineId in activeDownloadMap
         val isTargetCrypt = container.appState.cryptContext(server, fullPath) != null
 
         ModalBottomSheet(
             onDismissRequest = { contextMenuTarget = null },
-            containerColor = colors.cardBackground,
+            containerColor = colors.glassCapsuleSurface,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 24.dp),
+                    .padding(bottom = 28.dp),
             ) {
                 Row(
                     modifier = Modifier
@@ -1736,7 +2251,7 @@ fun BrowserScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    FileFormatIconBadge(obj = target, size = 38.dp)
+                    FileFormatIconBadge(obj = target, size = 40.dp)
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = target.name,
@@ -1843,39 +2358,42 @@ fun BrowserScreen(
                     )
                 }
 
-                IosHairlineDivider(startIndent = 16.dp)
+                if (canWrite) {
+                    IosHairlineDivider(startIndent = 16.dp)
 
-                ContextSheetAction(
-                    icon = Icons.Rounded.Edit,
-                    tint = colors.label,
-                    label = "重命名",
-                    onClick = {
-                        contextMenuTarget = null
-                        renameInput = target.name
-                        renameTarget = target
-                    },
-                )
+                    ContextSheetAction(
+                        icon = Icons.Rounded.Edit,
+                        tint = colors.label,
+                        label = "重命名",
+                        onClick = {
+                            contextMenuTarget = null
+                            renameInput = target.name
+                            renameError = null
+                            renameTarget = target
+                        },
+                    )
 
-                ContextSheetAction(
-                    icon = Icons.AutoMirrored.Rounded.DriveFileMove,
-                    tint = colors.label,
-                    label = "移动到...",
-                    onClick = {
-                        contextMenuTarget = null
-                        moveTargets = listOf(target)
-                    },
-                )
+                    ContextSheetAction(
+                        icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                        tint = colors.label,
+                        label = "移动到...",
+                        onClick = {
+                            contextMenuTarget = null
+                            moveTargets = listOf(target)
+                        },
+                    )
 
-                ContextSheetAction(
-                    icon = Icons.Rounded.Delete,
-                    tint = colors.danger,
-                    label = "删除",
-                    onClick = {
-                        contextMenuTarget = null
-                        alsoDeleteSiblingCover = true
-                        deleteTargets = listOf(target)
-                    },
-                )
+                    ContextSheetAction(
+                        icon = Icons.Rounded.Delete,
+                        tint = colors.danger,
+                        label = "删除",
+                        onClick = {
+                            contextMenuTarget = null
+                            alsoDeleteSiblingCover = true
+                            deleteTargets = listOf(target)
+                        },
+                    )
+                }
             }
         }
     }
@@ -1884,12 +2402,12 @@ fun BrowserScreen(
     showExternalPlayerSheet?.let { (videoPath, videoObj) ->
         ModalBottomSheet(
             onDismissRequest = { showExternalPlayerSheet = null },
-            containerColor = colors.cardBackground,
+            containerColor = colors.glassCapsuleSurface,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 24.dp),
+                    .padding(bottom = 28.dp),
             ) {
                 Text(
                     text = "选择外部播放器",
@@ -1922,88 +2440,164 @@ fun BrowserScreen(
         }
     }
 
-    // Password prompt dialog
+    // Password prompt dialog with live API verification & rollback protection (matches PasswordPromptSheet.swift)
     passwordPromptPath?.let { lockedPath ->
         AlertDialog(
-            onDismissRequest = { passwordPromptPath = null },
+            onDismissRequest = {
+                if (!isVerifyingPassword) {
+                    passwordPromptPath = null
+                    passwordVerifyError = null
+                }
+            },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = colors.accent,
+                )
+            },
             title = { Text("需要目录密码") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = passwordPromptMessage.ifBlank { "请输入 $lockedPath 的访问密码" },
-                        style = MaterialTheme.typography.bodySmall,
+                        text = lockedPath,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         color = colors.secondaryLabel,
                     )
+                    if (passwordPromptMessage.isNotBlank()) {
+                        Text(
+                            text = passwordPromptMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.secondaryLabel,
+                        )
+                    }
                     OutlinedTextField(
                         value = passwordInput,
-                        onValueChange = { passwordInput = it },
+                        onValueChange = {
+                            passwordInput = it
+                            passwordVerifyError = null
+                        },
                         label = { Text("访问密码") },
                         singleLine = true,
+                        enabled = !isVerifyingPassword,
                         visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    passwordVerifyError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.danger,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
+                    enabled = !isVerifyingPassword && passwordInput.isNotEmpty(),
                     onClick = {
-                        container.appState.setFolderPassword(server.id, lockedPath, passwordInput)
-                        passwordInput = ""
-                        passwordPromptPath = null
-                        forceServerRefresh = true
-                        reloadNonce++
+                        val candidate = passwordInput
+                        scope.launch {
+                            isVerifyingPassword = true
+                            passwordVerifyError = null
+                            try {
+                                val api = container.appState.api(server)
+                                api.listDirectory(path = lockedPath, password = candidate, refresh = true)
+                                container.appState.setFolderPassword(server.id, lockedPath, candidate)
+                                passwordInput = ""
+                                passwordPromptPath = null
+                                forceServerRefresh = true
+                                reloadNonce++
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                passwordVerifyError = e.message?.takeIf { it.isNotBlank() } ?: "密码错误或验证失败"
+                            } finally {
+                                isVerifyingPassword = false
+                            }
+                        }
                     },
                 ) {
-                    Text("确定", color = colors.accent)
+                    Text(
+                        text = if (isVerifyingPassword) "验证中…" else "确认",
+                        color = colors.accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             },
             dismissButton = {
-                TextButton(onClick = { passwordPromptPath = null }) {
+                TextButton(
+                    enabled = !isVerifyingPassword,
+                    onClick = {
+                        passwordPromptPath = null
+                        passwordVerifyError = null
+                    },
+                ) {
                     Text("取消")
                 }
             },
         )
     }
 
-    // Create Folder dialog
+    // Create Folder dialog with entry-name validation & crypt write-safety
     if (showCreateFolderDialog) {
         AlertDialog(
             onDismissRequest = { showCreateFolderDialog = false },
             title = { Text("新建文件夹") },
             text = {
-                OutlinedTextField(
-                    value = newFolderName,
-                    onValueChange = { newFolderName = it },
-                    label = { Text("文件夹名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = newFolderName,
+                        onValueChange = {
+                            newFolderName = it
+                            newFolderError = null
+                        },
+                        label = { Text("文件夹名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    newFolderError?.let { err ->
+                        Text(text = err, style = MaterialTheme.typography.bodySmall, color = colors.danger)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
                     enabled = newFolderName.trim().isNotEmpty(),
                     onClick = {
                         val name = newFolderName.trim()
+                        val validationErr = isValidEntryName(name)
+                        if (validationErr != null) {
+                            newFolderError = validationErr
+                            return@TextButton
+                        }
+                        val wireFolderName = encodeNameIfRawCrypt(
+                            container = container,
+                            remoteProfile = activeRemoteCryptProfile,
+                            plainName = name,
+                            isDir = true,
+                        )
+                        if (wireFolderName == null) {
+                            newFolderError = "当前加密远端不支持此文件名编码模式，请通过 Crypt 挂载点操作"
+                            return@TextButton
+                        }
                         showCreateFolderDialog = false
                         scope.launch {
                             try {
-                                val wireFolderName = encodeNameIfRawCrypt(
-                                    container,
-                                    activeRemoteCryptProfile,
-                                    name,
-                                    isDir = true,
-                                )
                                 container.appState.api(server).mkdir(PathUtils.join(currentPath, wireFolderName))
                                 forceServerRefresh = true
                                 reloadNonce++
                                 snackbarHostState.showSnackbar("已创建文件夹：$name")
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 snackbarHostState.showSnackbar("创建失败：${e.message ?: "未知错误"}")
                             }
                         }
                     },
                 ) {
-                    Text("创建", color = colors.accent)
+                    Text("创建", color = colors.accent, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -2014,46 +2608,87 @@ fun BrowserScreen(
         )
     }
 
-    // Rename dialog
+    // Rename dialog with entry-name validation, crypt safety, and exclusive sibling cover rename
     renameTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
             title = { Text("重命名") },
             text = {
-                OutlinedTextField(
-                    value = renameInput,
-                    onValueChange = { renameInput = it },
-                    label = { Text("新名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = renameInput,
+                        onValueChange = {
+                            renameInput = it
+                            renameError = null
+                        },
+                        label = { Text("新名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    renameError?.let { err ->
+                        Text(text = err, style = MaterialTheme.typography.bodySmall, color = colors.danger)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
                     enabled = renameInput.trim().isNotEmpty() && renameInput.trim() != target.name,
                     onClick = {
                         val newPlainName = renameInput.trim()
+                        val validationErr = isValidEntryName(newPlainName)
+                        if (validationErr != null) {
+                            renameError = validationErr
+                            return@TextButton
+                        }
+                        val wireNewName = encodeNameIfRawCrypt(
+                            container = container,
+                            remoteProfile = activeRemoteCryptProfile,
+                            plainName = newPlainName,
+                            isDir = target.isFolder,
+                        )
+                        if (wireNewName == null) {
+                            renameError = "当前加密远端不支持此文件名编码模式，请通过 Crypt 挂载点操作"
+                            return@TextButton
+                        }
+                        val exclusiveCover = exclusiveSiblingCovers(listOf(target), rawObjects, coverPairing).firstOrNull()
                         renameTarget = null
                         scope.launch {
                             try {
-                                val wireNewName = encodeNameIfRawCrypt(
-                                    container,
-                                    activeRemoteCryptProfile,
-                                    newPlainName,
-                                    isDir = target.isFolder,
-                                )
+                                val api = container.appState.api(server)
                                 val srcPath = PathUtils.join(currentPath, target.wireName)
-                                container.appState.api(server).rename(srcPath, wireNewName)
+                                api.rename(srcPath, wireNewName)
+
+                                // Also rename exclusive paired cover sidecar if renaming a video
+                                if (exclusiveCover != null && settings.pairSiblingVideoCovers) {
+                                    val newStem = PathUtils.fileStem(newPlainName)
+                                    val coverExt = exclusiveCover.extension
+                                    if (newStem.isNotEmpty() && coverExt.isNotEmpty()) {
+                                        val newCoverPlain = "$newStem.$coverExt"
+                                        val newCoverWire = encodeNameIfRawCrypt(
+                                            container = container,
+                                            remoteProfile = activeRemoteCryptProfile,
+                                            plainName = newCoverPlain,
+                                            isDir = false,
+                                        )
+                                        if (newCoverWire != null && newCoverWire != exclusiveCover.wireName) {
+                                            runCatching {
+                                                api.rename(PathUtils.join(currentPath, exclusiveCover.wireName), newCoverWire)
+                                            }
+                                        }
+                                    }
+                                }
                                 forceServerRefresh = true
                                 reloadNonce++
                                 snackbarHostState.showSnackbar("已重命名为 $newPlainName")
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 snackbarHostState.showSnackbar("重命名失败：${e.message ?: "未知错误"}")
                             }
                         }
                     },
                 ) {
-                    Text("保存", color = colors.accent)
+                    Text("保存", color = colors.accent, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -2064,12 +2699,10 @@ fun BrowserScreen(
         )
     }
 
-    // Delete confirmation dialog (with sibling cover option)
+    // Delete confirmation dialog (only exclusive sibling covers offered)
     if (deleteTargets.isNotEmpty()) {
-        val pairedCoverNames = remember(deleteTargets, coverPairing) {
-            deleteTargets.mapNotNull { obj ->
-                coverPairing.videoToCoverPath[obj.id]?.let { PathUtils.lastPathComponent(it) }
-            }.distinct()
+        val pairedCoverNames = remember(deleteTargets, rawObjects, coverPairing) {
+            exclusiveSiblingCovers(deleteTargets, rawObjects, coverPairing).map { it.wireName }
         }
         AlertDialog(
             onDismissRequest = { deleteTargets = emptyList() },
@@ -2094,7 +2727,7 @@ fun BrowserScreen(
                                 onCheckedChange = { alsoDeleteSiblingCover = it },
                             )
                             Text(
-                                text = "同时删除 ${pairedCoverNames.size} 个同名配对封面",
+                                text = "同时删除 ${pairedCoverNames.size} 个独占配对封面",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.secondaryLabel,
                             )
@@ -2122,6 +2755,8 @@ fun BrowserScreen(
                                 forceServerRefresh = true
                                 reloadNonce++
                                 snackbarHostState.showSnackbar("已删除 ${namesToDelete.size} 项")
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 snackbarHostState.showSnackbar("删除失败：${e.message ?: "未知错误"}")
                             }
@@ -2139,10 +2774,17 @@ fun BrowserScreen(
         )
     }
 
-    // Move dialog via DirectoryPickerDialog
+    // Move dialog via DirectoryPickerDialog (moves exclusive paired sibling covers together & guards same-dir/crypt)
     if (moveTargets.isNotEmpty()) {
         val excludedPaths = remember(moveTargets, currentPath) {
             moveTargets.filter { it.isFolder }.map { PathUtils.join(currentPath, it.wireName) }.toSet()
+        }
+        val exclusiveCoversToMove = remember(moveTargets, rawObjects, coverPairing, settings.pairSiblingVideoCovers) {
+            if (settings.pairSiblingVideoCovers) {
+                exclusiveSiblingCovers(moveTargets, rawObjects, coverPairing).map { it.wireName }
+            } else {
+                emptyList()
+            }
         }
         DirectoryPickerDialog(
             container = container,
@@ -2152,20 +2794,32 @@ fun BrowserScreen(
             excludedPaths = excludedPaths,
             sourceCryptRemoteId = activeRemoteCryptProfile?.id,
             onSelect = { dstDir ->
+                val normDst = PathUtils.normalizePath(dstDir)
                 val targets = moveTargets
                 moveTargets = emptyList()
+                if (normDst == currentPath) return@DirectoryPickerDialog
+                val dstCryptId = findMatchingCryptRemoteProfile(cryptProfiles, server.id, normDst)?.id
+                if (dstCryptId != activeRemoteCryptProfile?.id) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar("禁止跨越加密远端与明文边界移动")
+                    }
+                    return@DirectoryPickerDialog
+                }
                 scope.launch {
                     try {
+                        val namesToMove = (targets.map { it.wireName } + exclusiveCoversToMove).distinct()
                         container.appState.api(server).move(
                             srcDir = currentPath,
-                            dstDir = dstDir,
-                            names = targets.map { it.wireName },
+                            dstDir = normDst,
+                            names = namesToMove,
                         )
                         isSelecting = false
                         selectedIds = emptySet()
                         forceServerRefresh = true
                         reloadNonce++
-                        snackbarHostState.showSnackbar("已移动到 $dstDir")
+                        snackbarHostState.showSnackbar("已移动 ${namesToMove.size} 项到 $normDst")
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         snackbarHostState.showSnackbar("移动失败：${e.message ?: "未知错误"}")
                     }
@@ -2187,8 +2841,8 @@ fun BrowserScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (isActive) colors.accent.copy(alpha = 0.12f) else Color.Transparent)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isActive) colors.accent.copy(alpha = 0.14f) else Color.Transparent)
                                 .clickable {
                                     showServerSwitcherDialog = false
                                     if (!isActive) {
@@ -2245,6 +2899,87 @@ fun BrowserScreen(
     }
 }
 
+@Composable
+private fun GlassIconCircleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val rimBrush = Brush.linearGradient(listOf(colors.glassBorder, colors.glassBorderTrailing))
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(colors.glassSurface)
+            .border(0.6.dp, rimBrush, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun GlassPillButton(
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val colors = LocalOpenListColors.current
+    val rimBrush = Brush.linearGradient(listOf(colors.glassBorder, colors.glassBorderTrailing))
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(colors.glassSurface)
+            .border(0.6.dp, rimBrush, CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun DirectoryFooterPill(
+    shownCount: Int,
+    totalCount: Long,
+    provider: String,
+    canWrite: Boolean,
+) {
+    val colors = LocalOpenListColors.current
+    val rimBrush = Brush.linearGradient(listOf(colors.glassBorder, colors.glassBorderTrailing))
+    val summary = buildString {
+        append("共 $shownCount 项")
+        if (totalCount > shownCount) append(" / 总计 $totalCount 项")
+        if (provider.isNotEmpty()) append(" · $provider")
+        if (!canWrite) append(" · 只读")
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 14.dp, bottom = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = summary,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+            color = colors.secondaryLabel,
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(colors.glassSurface.copy(alpha = 0.72f))
+                .border(0.5.dp, rimBrush, CircleShape)
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BrowserGridCell(
@@ -2255,6 +2990,7 @@ private fun BrowserGridCell(
     history: WatchHistoryItem?,
     isFavorite: Boolean,
     isOffline: Boolean,
+    downloadProgress: Float?,
     isSelecting: Boolean,
     isSelected: Boolean,
     isCompactWall: Boolean,
@@ -2265,13 +3001,23 @@ private fun BrowserGridCell(
 ) {
     val colors = LocalOpenListColors.current
     val progress = history?.progressRatio ?: 0.0
+    val selectionBorderMod = if (isSelected) {
+        Modifier.border(
+            width = 2.dp,
+            brush = Brush.linearGradient(listOf(colors.accent, colors.teal)),
+            shape = RoundedCornerShape(if (isCompactWall) 8.dp else 16.dp),
+        )
+    } else {
+        Modifier
+    }
 
     if (isCompactWall) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(8.dp))
+                .then(selectionBorderMod)
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         ) {
             FileThumbnailCard(
@@ -2279,7 +3025,7 @@ private fun BrowserGridCell(
                 server = server,
                 path = fullPath,
                 obj = obj,
-                cornerRadius = 6.dp,
+                cornerRadius = 8.dp,
                 showBadges = true,
                 progressRatio = progress,
                 siblingCoverPath = siblingCoverPath,
@@ -2287,7 +3033,7 @@ private fun BrowserGridCell(
                 refreshNonce = thumbRefreshNonce,
                 modifier = Modifier.fillMaxSize(),
             )
-            if (isFavorite || isOffline) {
+            if (isFavorite || isOffline || downloadProgress != null) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -2299,6 +3045,8 @@ private fun BrowserGridCell(
                     }
                     if (isOffline) {
                         SmallOverlayBadgeIcon(Icons.Rounded.CloudDone, colors.success)
+                    } else if (downloadProgress != null) {
+                        SmallDownloadProgressBadge(downloadProgress)
                     }
                 }
             }
@@ -2313,9 +3061,16 @@ private fun BrowserGridCell(
         }
     } else {
         GlassCard(
-            cornerRadius = 14.dp,
+            cornerRadius = 16.dp,
             modifier = Modifier
                 .fillMaxWidth()
+                .shadow(
+                    elevation = if (colors.isDark) 6.dp else 3.dp,
+                    shape = RoundedCornerShape(16.dp),
+                    ambientColor = Color.Black.copy(alpha = if (colors.isDark) 0.28f else 0.07f),
+                    spotColor = Color.Black.copy(alpha = if (colors.isDark) 0.28f else 0.07f),
+                )
+                .then(selectionBorderMod)
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         ) {
             Box(
@@ -2336,7 +3091,7 @@ private fun BrowserGridCell(
                     refreshNonce = thumbRefreshNonce,
                     modifier = Modifier.fillMaxSize(),
                 )
-                if (isFavorite || isOffline) {
+                if (isFavorite || isOffline || downloadProgress != null) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopStart)
@@ -2348,6 +3103,8 @@ private fun BrowserGridCell(
                         }
                         if (isOffline) {
                             SmallOverlayBadgeIcon(Icons.Rounded.CloudDone, colors.success)
+                        } else if (downloadProgress != null) {
+                            SmallDownloadProgressBadge(downloadProgress)
                         }
                     }
                 }
@@ -2399,7 +3156,7 @@ private fun BrowserGridCell(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BrowserListRow(
+private fun BrowserGroupedListRow(
     container: AppContainer,
     server: ServerConfig,
     fullPath: String,
@@ -2407,27 +3164,49 @@ private fun BrowserListRow(
     history: WatchHistoryItem?,
     isFavorite: Boolean,
     isOffline: Boolean,
+    downloadProgress: Float?,
     isSelecting: Boolean,
     isSelected: Boolean,
     siblingCoverPath: String?,
     thumbRefreshNonce: Int,
     showWideColumns: Boolean = false,
+    isFirst: Boolean,
+    isLast: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
     val progress = history?.progressRatio ?: 0.0
+    val rowShape = RoundedCornerShape(
+        topStart = if (isFirst) 18.dp else 0.dp,
+        topEnd = if (isFirst) 18.dp else 0.dp,
+        bottomStart = if (isLast) 18.dp else 0.dp,
+        bottomEnd = if (isLast) 18.dp else 0.dp,
+    )
+    val rimBrush = Brush.linearGradient(listOf(colors.glassBorder, colors.glassBorderTrailing))
 
-    GlassCard(
-        cornerRadius = 14.dp,
+    Column(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(rowShape)
+            .background(
+                if (isSelected) {
+                    colors.accent.copy(alpha = if (colors.isDark) 0.20f else 0.10f)
+                } else {
+                    colors.glassSurface
+                },
+            )
+            .border(
+                width = 0.5.dp,
+                brush = rimBrush,
+                shape = rowShape,
+            )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = if (showWideColumns) 12.dp else 10.dp, vertical = 9.dp),
+                .padding(horizontal = if (showWideColumns) 14.dp else 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -2440,18 +3219,19 @@ private fun BrowserListRow(
                 )
             }
 
+            // Clean thumbnail without cluttered overlays on compact list row
             FileThumbnailCard(
                 container = container,
                 server = server,
                 path = fullPath,
                 obj = obj,
                 cornerRadius = 10.dp,
-                showBadges = true,
+                showBadges = false,
                 progressRatio = progress,
                 siblingCoverPath = siblingCoverPath,
-                isCompactTile = false,
+                isCompactTile = true,
                 refreshNonce = thumbRefreshNonce,
-                modifier = Modifier.size(width = 80.dp, height = 48.dp),
+                modifier = Modifier.size(width = 72.dp, height = 44.dp),
             )
 
             Column(
@@ -2460,7 +3240,10 @@ private fun BrowserListRow(
             ) {
                 Text(
                     text = obj.name,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp,
+                    ),
                     color = colors.label,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -2470,19 +3253,11 @@ private fun BrowserListRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (!obj.isFolder) {
-                            Text(
-                                text = Formatters.formatBytes(obj.size),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.secondaryLabel,
-                            )
-                        } else {
-                            Text(
-                                text = "文件夹",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.secondaryLabel,
-                            )
-                        }
+                        Text(
+                            text = if (obj.isFolder) "文件夹" else Formatters.formatBytes(obj.size),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.secondaryLabel,
+                        )
                         if (obj.modifiedEpochMs > 0L) {
                             Text(
                                 text = "· ${Formatters.formatDate(obj.modifiedEpochMs)}",
@@ -2552,6 +3327,13 @@ private fun BrowserListRow(
                         tint = colors.success,
                         modifier = Modifier.size(16.dp),
                     )
+                } else if (downloadProgress != null) {
+                    CircularProgressIndicator(
+                        progress = { downloadProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.accent,
+                    )
                 }
                 if (obj.isFolder) {
                     Icon(
@@ -2563,19 +3345,24 @@ private fun BrowserListRow(
                 }
             }
         }
+
+        if (!isLast) {
+            IosHairlineDivider(startIndent = if (isSelecting) 118.dp else 96.dp)
+        }
     }
 }
 
 @Composable
 private fun SmallOverlayBadgeIcon(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     tint: Color,
 ) {
     Box(
         modifier = Modifier
-            .size(20.dp)
+            .size(21.dp)
             .clip(CircleShape)
-            .background(Color.Black.copy(alpha = 0.56f)),
+            .background(Color.Black.copy(alpha = 0.56f))
+            .border(0.5.dp, Color.White.copy(alpha = 0.24f), CircleShape),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -2583,6 +3370,26 @@ private fun SmallOverlayBadgeIcon(
             contentDescription = null,
             tint = tint,
             modifier = Modifier.size(12.dp),
+        )
+    }
+}
+
+@Composable
+private fun SmallDownloadProgressBadge(progress: Float) {
+    val colors = LocalOpenListColors.current
+    Box(
+        modifier = Modifier
+            .size(21.dp)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.62f))
+            .border(0.5.dp, Color.White.copy(alpha = 0.24f), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        CircularProgressIndicator(
+            progress = { progress.coerceIn(0f, 1f) },
+            modifier = Modifier.size(13.dp),
+            strokeWidth = 1.8.dp,
+            color = colors.teal,
         )
     }
 }
@@ -2615,7 +3422,7 @@ private fun SelectionCheckboxOverlay(
 @Composable
 private fun CollapsibleMarkdownNoticeCard(
     title: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     tint: Color,
     body: String,
     expanded: Boolean,
@@ -2625,7 +3432,7 @@ private fun CollapsibleMarkdownNoticeCard(
     val colors = LocalOpenListColors.current
     GlassCard(
         modifier = modifier.fillMaxWidth(),
-        cornerRadius = 14.dp,
+        cornerRadius = 16.dp,
         tint = tint,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -2633,7 +3440,7 @@ private fun CollapsibleMarkdownNoticeCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(onClick = onToggle)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -2661,7 +3468,7 @@ private fun CollapsibleMarkdownNoticeCard(
                     text = body,
                     style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
                     color = colors.secondaryLabel,
-                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
                 )
             }
         }
@@ -2670,7 +3477,7 @@ private fun CollapsibleMarkdownNoticeCard(
 
 @Composable
 private fun BatchBarAction(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     label: String,
     tint: Color,
     enabled: Boolean,
@@ -2682,7 +3489,7 @@ private fun BatchBarAction(
         modifier = Modifier
             .clip(CircleShape)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -2690,19 +3497,20 @@ private fun BatchBarAction(
             imageVector = icon,
             contentDescription = label,
             tint = effectiveTint,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(17.dp),
         )
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
             color = effectiveTint,
+            maxLines = 1,
         )
     }
 }
 
 @Composable
 private fun ContextSheetAction(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     tint: Color,
     label: String,
     enabled: Boolean = true,
@@ -2731,25 +3539,30 @@ private fun ContextSheetAction(
     }
 }
 
+/**
+ * Encodes a plaintext entry name when operating inside a raw encrypted remote directory.
+ * Returns `null` if the profile's key is unavailable or filename encryption mode cannot be
+ * safely encoded on-device (preventing plaintext corruption in raw crypt remotes).
+ */
 private fun encodeNameIfRawCrypt(
     container: AppContainer,
     remoteProfile: CryptProfile?,
     plainName: String,
     isDir: Boolean,
-): String {
+): String? {
     if (remoteProfile == null) return plainName
     val pwd = container.appState.cryptPassword(remoteProfile.id)
-    if (pwd.isEmpty()) return plainName
+    if (pwd.isEmpty()) return null
     val salt = container.appState.cryptSalt(remoteProfile.id)
-    val engine = RcloneCryptEngine.engine(remoteProfile, pwd, salt) ?: return plainName
+    val engine = RcloneCryptEngine.engine(remoteProfile, pwd, salt) ?: return null
     val mode = remoteProfile.filenameEncryption.trim().lowercase(Locale.ROOT)
     return when (mode) {
         "off" -> if (isDir) plainName else plainName + engine.effectiveEncryptedSuffix
         "standard" -> {
             if (isDir && !remoteProfile.directoryNameEncryption) plainName
-            else engine.encryptSegment(plainName) ?: plainName
+            else engine.encryptSegment(plainName)
         }
-        else -> plainName
+        else -> null
     }
 }
 

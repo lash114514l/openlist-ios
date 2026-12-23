@@ -81,6 +81,36 @@ data class BlockBitmask(
     }
 
     /**
+     * Returns a new [BlockBitmask] with every valid index in [indices] marked present in a
+     * single Base64 decode/encode pass.
+     */
+    fun setAll(indices: Collection<Long>): BlockBitmask {
+        if (totalBlocks <= 0L || indices.isEmpty()) return this
+        val bytes = normalizedBytes()
+        var mutated = false
+        for (blockIndex in indices) {
+            if (blockIndex < 0L || blockIndex >= totalBlocks) continue
+            val byteIndex64 = blockIndex ushr 3
+            if (byteIndex64 >= Int.MAX_VALUE.toLong()) continue
+            val byteIndex = byteIndex64.toInt()
+            if (byteIndex >= bytes.size) continue
+            val mask = 1 shl (blockIndex and 7L).toInt()
+            val prev = bytes[byteIndex].toInt() and 0xFF
+            val next = prev or mask
+            if (next != prev) {
+                bytes[byteIndex] = next.toByte()
+                mutated = true
+            }
+        }
+        if (!mutated) return this
+        maskTrailingUnusedBits(bytes, totalBlocks)
+        return BlockBitmask(
+            bytesBase64 = Base64.getEncoder().encodeToString(bytes),
+            totalBlocks = totalBlocks,
+        )
+    }
+
+    /**
      * Counts how many valid blocks in `[0 until totalBlocks]` are marked present.
      */
     fun presentCount(): Long {

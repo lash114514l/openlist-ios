@@ -1,7 +1,9 @@
 package com.openlist.android.ui.settings
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,13 +17,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -60,6 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -79,6 +82,9 @@ import com.openlist.android.data.network.OpenListApi
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassCard
+import com.openlist.android.ui.theme.GlassCircle
+import com.openlist.android.ui.theme.GlassPill
+import com.openlist.android.ui.theme.GlassTopBar
 import com.openlist.android.ui.theme.IosGroupedSection
 import com.openlist.android.ui.theme.IosHairlineDivider
 import com.openlist.android.ui.theme.IosSegmentedControl
@@ -86,6 +92,8 @@ import com.openlist.android.ui.theme.IosSettingsRow
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import com.openlist.android.ui.theme.ReadableContentContainer
+import com.openlist.android.ui.theme.rememberGlassSheenBrush
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -117,6 +125,7 @@ fun CryptSettingsScreen(
     val activeServer by container.appState.activeServer.collectAsState()
     val settings by container.appState.settings.collectAsState()
     val cryptProfiles by container.appState.cryptProfiles.collectAsState()
+    val currentAudioTrack by container.audioPlayerManager.currentTrack.collectAsState()
 
     var isImporting by remember { mutableStateOf(false) }
     var testingProfileId by remember { mutableStateOf<String?>(null) }
@@ -131,6 +140,10 @@ fun CryptSettingsScreen(
     var pinnedFiles by remember { mutableIntStateOf(0) }
     var indexEntryCount by remember { mutableIntStateOf(0) }
     var indexDiskBytes by remember { mutableLongStateOf(0L) }
+
+    BackHandler(enabled = editorState != null) {
+        editorState = null
+    }
 
     suspend fun refreshTelemetry() {
         val (storeStats, vaultStats) = withContext(Dispatchers.IO) {
@@ -183,7 +196,8 @@ fun CryptSettingsScreen(
                     ?: true
                 val fnEncoding = ((obj["filename_encoding"] as? JsonPrimitive)?.contentOrNull ?: "base32")
                     .trim().lowercase(Locale.ROOT)
-                val suffix = (obj["encrypted_suffix"] as? JsonPrimitive)?.contentOrNull ?: ".bin"
+                val suffix = (obj["encrypted_suffix"] as? JsonPrimitive)?.contentOrNull?.trim()
+                    ?.ifEmpty { ".bin" } ?: ".bin"
                 val rawPw = (obj["password"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val rawSalt = (obj["salt"] as? JsonPrimitive)?.contentOrNull.orEmpty()
 
@@ -195,6 +209,12 @@ fun CryptSettingsScreen(
                 }
 
                 val normalizedMount = PathUtils.normalizePath(storage.mountPath)
+                val normalizedRemote = PathUtils.normalizePath(remotePath)
+                if (normalizedMount == normalizedRemote) {
+                    warnings.add("${storage.mountPath}：挂载路径与底层密文路径相同，已跳过导入")
+                    continue
+                }
+
                 val existing = container.appState.cryptProfiles.value.firstOrNull {
                     it.serverId == server.id && it.normalizedMountPath() == normalizedMount
                 }
@@ -225,7 +245,7 @@ fun CryptSettingsScreen(
                     id = existing?.id ?: UUID.randomUUID().toString(),
                     serverId = server.id,
                     mountPath = normalizedMount,
-                    remotePath = PathUtils.normalizePath(remotePath),
+                    remotePath = normalizedRemote,
                     filenameEncryption = fnEnc,
                     directoryNameEncryption = dirEnc,
                     filenameEncoding = fnEncoding,
@@ -246,6 +266,8 @@ fun CryptSettingsScreen(
             } else {
                 "已只读导入 $imported 个加密盘配置。\n\n注意：\n" + warnings.joinToString("\n")
             }
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             AppLogger.e("Crypt", "Import failed: ${ex.message}")
             alertMessage = "导入失败（需要管理员账号）：${ex.message ?: "未知错误"}"
@@ -258,6 +280,20 @@ fun CryptSettingsScreen(
         val server = servers.firstOrNull { it.id == profile.serverId }
         if (server == null) {
             alertMessage = "找不到该配置关联的服务器。"
+            return
+        }
+        val mode = profile.filenameEncryption.lowercase(Locale.ROOT)
+        if (mode != "standard" && mode != "off") {
+            alertMessage = "不支持的 filename_encryption 模式「${profile.filenameEncryption}」，仅支持 standard 或 off。"
+            return
+        }
+        val enc = profile.filenameEncoding.lowercase(Locale.ROOT)
+        if (mode == "standard" && enc != "base32" && enc != "base64") {
+            alertMessage = "不支持的 filename_encoding 编码「${profile.filenameEncoding}」，仅支持 base32 或 base64。"
+            return
+        }
+        if (profile.normalizedMountPath() == profile.normalizedRemotePath()) {
+            alertMessage = "挂载路径与底层密文路径相同，请点击「编辑」修正后再测试。"
             return
         }
         val pw = container.appState.cryptPassword(profile.id)
@@ -301,6 +337,9 @@ fun CryptSettingsScreen(
             val (headBytes, plaintextSize) = try {
                 val meta = session.ensureMetadata()
                 val head = session.fetchDecryptedHeadBytes(64L)
+                if (head.isEmpty() && meta.plaintextSize > 0L) {
+                    throw IllegalStateException("首块解密返回空数据，请检查密码、盐值或底层路径。")
+                }
                 head to meta.plaintextSize
             } finally {
                 session.invalidate()
@@ -315,6 +354,8 @@ fun CryptSettingsScreen(
                 appendLine("明文总大小：${Formatters.formatBytes(plaintextSize)}")
                 append("耗时：$elapsedMs ms")
             }
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             AppLogger.e("Crypt", "Test failed mount=${profile.mountPath}: ${ex.message}")
             alertMessage = "测试失败：${ex.message ?: "未知错误"}"
@@ -329,6 +370,8 @@ fun CryptSettingsScreen(
 
     val horizontalPad = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 16.dp
     val readableMaxWidth = if (layoutInfo.isTabletOrWide) 740.dp else Dp.Unspecified
+    val bottomClearance = if (!showBackButton && currentAudioTrack != null) 96.dp else 32.dp
+    val barSheen = rememberGlassSheenBrush(colors)
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (showBackButton) {
@@ -336,42 +379,78 @@ fun CryptSettingsScreen(
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.cardBackground.copy(alpha = 0.92f))
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .height(52.dp)
-                    .padding(horizontal = if (showBackButton) 6.dp else 20.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (showBackButton) {
-                    IconButton(onClick = onBack) {
+            // Liquid Glass Top bar
+            if (showBackButton) {
+                GlassTopBar(
+                    title = "加密直连解密 & UCDP",
+                    leading = {
+                        GlassCircle(
+                            size = 36.dp,
+                            clear = true,
+                            onClick = onBack,
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "返回",
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    },
+                    trailing = {
+                        IconButton(onClick = { scope.launch { refreshTelemetry() } }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "刷新遥测",
+                                tint = colors.accent,
+                            )
+                        }
+                    },
+                )
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.glassBarSurface)
+                        .background(barSheen)
+                        .statusBarsPadding()
+                        .padding(horizontal = 24.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Rclone Crypt 加密直链",
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = colors.label,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    IconButton(onClick = { scope.launch { refreshTelemetry() } }) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "返回",
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "刷新遥测",
                             tint = colors.accent,
                         )
                     }
                 }
-                Text(
-                    text = "加密直连解密 & UCDP",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.label,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(0.6.dp)
+                        .background(
+                            Brush.horizontalGradient(
+                                colors = listOf(
+                                    colors.separator.copy(alpha = 0.25f),
+                                    colors.glassBorder.copy(alpha = if (colors.isDark) 0.28f else 0.65f),
+                                    colors.separator.copy(alpha = 0.25f),
+                                ),
+                            ),
+                        ),
                 )
-                IconButton(onClick = { scope.launch { refreshTelemetry() } }) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "刷新遥测",
-                        tint = colors.accent,
-                    )
-                }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = colors.separator)
 
             LazyColumn(
                 modifier = Modifier
@@ -381,7 +460,7 @@ fun CryptSettingsScreen(
                     start = horizontalPad,
                     end = horizontalPad,
                     top = 16.dp,
-                    bottom = 32.dp,
+                    bottom = bottomClearance,
                 ),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
@@ -623,7 +702,7 @@ fun CryptSettingsScreen(
                 if (cryptProfiles.isEmpty()) {
                     item(key = "profiles_empty") {
                         ReadableContentContainer(maxWidth = readableMaxWidth) {
-                            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                            GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
                                 Text(
                                     text = "尚未配置任何本地解密挂载点。可点击上方「从服务端自动导入」或「手动添加」。",
                                     style = MaterialTheme.typography.bodySmall,
@@ -637,6 +716,7 @@ fun CryptSettingsScreen(
                     items(cryptProfiles, key = { it.id }) { profile ->
                         val serverName = servers.firstOrNull { it.id == profile.serverId }?.displayName ?: "未知服务器"
                         val hasPassword = container.appState.cryptPassword(profile.id).isNotEmpty()
+                        val hasSalt = container.appState.cryptSalt(profile.id).isNotEmpty()
                         val isTesting = testingProfileId == profile.id
 
                         ReadableContentContainer(maxWidth = readableMaxWidth) {
@@ -644,6 +724,7 @@ fun CryptSettingsScreen(
                                 profile = profile,
                                 serverName = serverName,
                                 hasPassword = hasPassword,
+                                hasSalt = hasSalt,
                                 isTesting = isTesting,
                                 anyTesting = testingProfileId != null,
                                 onToggle = { enabled ->
@@ -737,6 +818,7 @@ private fun CryptProfileCard(
     profile: CryptProfile,
     serverName: String,
     hasPassword: Boolean,
+    hasSalt: Boolean,
     isTesting: Boolean,
     anyTesting: Boolean,
     onToggle: (Boolean) -> Unit,
@@ -745,9 +827,13 @@ private fun CryptProfileCard(
     onDelete: () -> Unit,
 ) {
     val colors = LocalOpenListColors.current
+    val modeUnsupported = profile.filenameEncryption.lowercase(Locale.ROOT) !in setOf("standard", "off") ||
+        (profile.filenameEncryption.equals("standard", ignoreCase = true) &&
+            profile.filenameEncoding.lowercase(Locale.ROOT) !in setOf("base32", "base64"))
+
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
-        cornerRadius = 16.dp,
+        cornerRadius = 18.dp,
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -776,10 +862,20 @@ private fun CryptProfileCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${profile.filenameEncryption} · ${profile.filenameEncoding} · 目录加密:${if (profile.directoryNameEncryption) "开" else "关"}" +
-                            if (!hasPassword) " · 缺密码" else "",
+                        text = buildString {
+                            append(profile.filenameEncryption)
+                            if (profile.filenameEncryption.equals("off", ignoreCase = true)) {
+                                append(" · 后缀:${profile.encryptedSuffix}")
+                            } else {
+                                append(" · ${profile.filenameEncoding}")
+                                append(" · 目录加密:${if (profile.directoryNameEncryption) "开" else "关"}")
+                            }
+                            if (hasSalt) append(" · 含盐")
+                            if (!hasPassword) append(" · 缺密码")
+                            if (modeUnsupported) append(" · 不支持的模式")
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (hasPassword) colors.tertiaryLabel else colors.warning,
+                        color = if (!hasPassword || modeUnsupported) colors.warning else colors.tertiaryLabel,
                     )
                 }
                 Spacer(modifier = Modifier.width(8.dp))
@@ -803,10 +899,10 @@ private fun CryptProfileCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TextButton(
-                    onClick = onTest,
-                    enabled = !anyTesting,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                GlassPill(
+                    tint = colors.accent,
+                    onClick = if (!anyTesting) onTest else null,
+                    contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
                 ) {
                     if (isTesting) {
                         CircularProgressIndicator(
@@ -819,46 +915,44 @@ private fun CryptProfileCard(
                             imageVector = Icons.Rounded.Bolt,
                             contentDescription = null,
                             tint = colors.accent,
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                         )
                     }
-                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = if (isTesting) "测试中…" else "测试直连解密",
                         color = colors.accent,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                TextButton(
+                GlassPill(
                     onClick = onEdit,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Edit,
                         contentDescription = null,
                         tint = colors.secondaryLabel,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(14.dp),
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("编辑", color = colors.label, fontSize = 13.sp)
+                    Text("编辑", color = colors.label, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
 
-                TextButton(
+                GlassPill(
+                    tint = colors.danger,
                     onClick = onDelete,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Delete,
                         contentDescription = null,
                         tint = colors.danger,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(14.dp),
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("删除", color = colors.danger, fontSize = 13.sp)
+                    Text("删除", color = colors.danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }
@@ -891,9 +985,16 @@ private fun CryptProfileEditorDialog(
         )
     }
     var encryptedSuffix by remember(editing) { mutableStateOf(editing?.encryptedSuffix ?: ".bin") }
+    var isEnabled by remember(editing) { mutableStateOf(editing?.isEnabled ?: true) }
     var password by remember(editing) { mutableStateOf("") }
     var salt by remember(editing) { mutableStateOf("") }
+    var clearExistingSalt by remember(editing) { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
+
+    val trimmedMount = mountPath.trim()
+    val trimmedRemote = remotePath.trim()
+    val pathsConflict = trimmedMount.isNotEmpty() && trimmedRemote.isNotEmpty() &&
+        PathUtils.normalizePath(trimmedMount) == PathUtils.normalizePath(trimmedRemote)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -919,6 +1020,7 @@ private fun CryptProfileEditorDialog(
                     },
                     label = { Text("Crypt 挂载路径（如 /crypt）") },
                     singleLine = true,
+                    isError = pathsConflict,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -930,8 +1032,17 @@ private fun CryptProfileEditorDialog(
                     },
                     label = { Text("底层密文路径（remote_path）") },
                     singleLine = true,
+                    isError = pathsConflict,
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                if (pathsConflict) {
+                    Text(
+                        text = "挂载路径与底层密文路径不能相同。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.danger,
+                    )
+                }
 
                 Text("文件名加密模式", style = MaterialTheme.typography.labelSmall, color = colors.secondaryLabel)
                 IosSegmentedControl(
@@ -956,6 +1067,13 @@ private fun CryptProfileEditorDialog(
                         Switch(
                             checked = dirNameEncryption,
                             onCheckedChange = { dirNameEncryption = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = colors.success,
+                                uncheckedThumbColor = Color.White,
+                                uncheckedTrackColor = colors.separator,
+                                uncheckedBorderColor = Color.Transparent,
+                            ),
                         )
                     }
                 } else {
@@ -965,6 +1083,25 @@ private fun CryptProfileEditorDialog(
                         label = { Text("密文后缀（默认 .bin，无后缀填 none）") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("启用直连本地解密", style = MaterialTheme.typography.bodyMedium, color = colors.label)
+                    Switch(
+                        checked = isEnabled,
+                        onCheckedChange = { isEnabled = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = colors.success,
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = colors.separator,
+                            uncheckedBorderColor = Color.Transparent,
+                        ),
                     )
                 }
 
@@ -984,14 +1121,53 @@ private fun CryptProfileEditorDialog(
 
                 OutlinedTextField(
                     value = salt,
-                    onValueChange = { salt = it },
+                    onValueChange = {
+                        salt = it
+                        if (it.isNotEmpty()) clearExistingSalt = false
+                    },
+                    enabled = !clearExistingSalt,
                     label = {
-                        Text(if (hasExistingSalt) "盐值（password2，留空则保留现有）" else "盐值（password2，可选）")
+                        Text(
+                            when {
+                                clearExistingSalt -> "将清除已保存盐值（使用 rclone 默认盐）"
+                                hasExistingSalt -> "盐值（password2，留空则保留现有）"
+                                else -> "盐值（password2，可选）"
+                            },
+                        )
                     },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                if (hasExistingSalt && salt.isEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(CircleShape)
+                            .clickable { clearExistingSalt = !clearExistingSalt }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "清除已保存盐值（改用 rclone 默认盐）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (clearExistingSalt) colors.danger else colors.secondaryLabel,
+                        )
+                        Switch(
+                            checked = clearExistingSalt,
+                            onCheckedChange = { clearExistingSalt = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = colors.danger,
+                                uncheckedThumbColor = Color.White,
+                                uncheckedTrackColor = colors.separator,
+                                uncheckedBorderColor = Color.Transparent,
+                            ),
+                        )
+                    }
+                }
 
                 if (!validationError.isNullOrBlank()) {
                     Text(
@@ -1005,14 +1181,18 @@ private fun CryptProfileEditorDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    val normMount = PathUtils.normalizePath(mountPath)
-                    val normRemote = PathUtils.normalizePath(remotePath)
-                    if (mountPath.trim().isEmpty()) {
+                    val normMount = PathUtils.normalizePath(trimmedMount)
+                    val normRemote = PathUtils.normalizePath(trimmedRemote)
+                    if (trimmedMount.isEmpty()) {
                         validationError = "请输入有效的 Crypt 挂载路径"
                         return@TextButton
                     }
-                    if (remotePath.trim().isEmpty()) {
+                    if (trimmedRemote.isEmpty()) {
                         validationError = "请输入底层密文路径（remote_path）"
+                        return@TextButton
+                    }
+                    if (normMount == normRemote) {
+                        validationError = "挂载路径与底层密文路径不能相同。"
                         return@TextButton
                     }
                     if (password.isEmpty() && !hasExistingPassword) {
@@ -1029,6 +1209,7 @@ private fun CryptProfileEditorDialog(
                         return@TextButton
                     }
 
+                    val normalizedSuffix = encryptedSuffix.trim().ifEmpty { ".bin" }
                     val profile = CryptProfile(
                         id = editing?.id ?: UUID.randomUUID().toString(),
                         serverId = server.id,
@@ -1037,11 +1218,15 @@ private fun CryptProfileEditorDialog(
                         filenameEncryption = filenameEncryption,
                         directoryNameEncryption = dirNameEncryption,
                         filenameEncoding = filenameEncoding,
-                        encryptedSuffix = encryptedSuffix.ifBlank { ".bin" },
-                        isEnabled = editing?.isEnabled ?: true,
+                        encryptedSuffix = normalizedSuffix,
+                        isEnabled = isEnabled,
                     )
                     val pwArg: String? = if (password.isEmpty() && hasExistingPassword) null else password
-                    val saltArg: String? = if (salt.isEmpty() && hasExistingSalt) null else salt
+                    val saltArg: String? = when {
+                        clearExistingSalt -> ""
+                        salt.isEmpty() && hasExistingSalt -> null
+                        else -> salt
+                    }
                     onSave(profile, pwArg, saltArg)
                 },
             ) {

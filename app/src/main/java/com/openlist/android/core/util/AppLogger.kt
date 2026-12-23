@@ -41,11 +41,13 @@ object AppLogger {
         DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.US)
 
     private val sensitiveQueryKeys: Set<String> = setOf(
-        "sign", "pass", "password", "token", "authorization",
-        "access_token", "x-amz-signature", "x-amz-security-token",
-        "x-oss-signature", "sig", "signature", "apikey", "api_key",
+        "sign", "pass", "password", "archive_pass", "otp_code", "token", "authorization",
+        "access_token", "x-amz-signature", "x-amz-security-token", "x-amz-credential",
+        "x-oss-signature", "x-cos-signature", "sig", "signature", "apikey", "api_key",
         "auth_key", "secret", "pwd",
     )
+
+    private val basicAuthPasswordRegex = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*://[^/?#:@]+:)[^/?#@]+@")
 
     fun formatTimestamp(timestampMs: Long): String =
         Instant.ofEpochMilli(timestampMs)
@@ -60,7 +62,8 @@ object AppLogger {
         val uri = try {
             URI(rawUrl)
         } catch (_: Exception) {
-            return rawUrl.substringBefore('?')
+            val withoutQueryOrFragment = rawUrl.substringBefore('?').substringBefore('#')
+            return basicAuthPasswordRegex.replace(withoutQueryOrFragment, "$1***@")
         }
         val scheme = uri.scheme?.let { "$it://" }.orEmpty()
         val userInfo = uri.rawUserInfo?.let { ui ->

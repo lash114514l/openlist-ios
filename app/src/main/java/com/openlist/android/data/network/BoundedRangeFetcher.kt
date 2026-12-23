@@ -62,6 +62,7 @@ object BoundedRangeFetcher {
     private const val CHUNK_SIZE_BYTES: Int = 16 * 1024
     private const val MIN_HARD_LIMIT_BYTES: Long = 65_536L
     private const val REJECT_LARGE_200_THRESHOLD_BYTES: Long = 512L * 1024L
+    private const val MAX_IN_MEMORY_BYTES: Long = Int.MAX_VALUE.toLong() - 8L
 
     suspend fun fetchRange(
         client: OkHttpClient,
@@ -72,7 +73,7 @@ object BoundedRangeFetcher {
     ): BoundedFetchResult {
         currentCoroutineContext().ensureActive()
 
-        val hardLimit = maxOf(expectedMaxBytes, MIN_HARD_LIMIT_BYTES)
+        val hardLimit = expectedMaxBytes.coerceIn(MIN_HARD_LIMIT_BYTES, MAX_IN_MEMORY_BYTES)
         val rejectLarge200 = expectedMaxBytes <= REJECT_LARGE_200_THRESHOLD_BYTES
         val request = buildGetRequest(url, headers)
 
@@ -98,6 +99,9 @@ object BoundedRangeFetcher {
             if (statusCode == 200) {
                 val loweredType = contentType?.lowercase(Locale.ROOT).orEmpty()
                 if (loweredType.contains("text/html") || loweredType.contains("application/json")) {
+                    if (contentLength == null || contentLength > CHUNK_SIZE_BYTES) {
+                        call.cancel()
+                    }
                     return@executeBounded BoundedFetchResult(
                         data = ByteArray(0),
                         statusCode = 200,
@@ -109,12 +113,14 @@ object BoundedRangeFetcher {
                     )
                 }
                 if (rejectFull200) {
+                    call.cancel()
                     throw BoundedFetchException(
                         code = BoundedFetchException.CODE_REJECTED_FULL_200,
                         message = "Unexpected HTTP 200 when 206 Range required",
                     )
                 }
                 if (rejectLarge200 && contentLength != null && contentLength > hardLimit) {
+                    call.cancel()
                     throw BoundedFetchException(
                         code = BoundedFetchException.CODE_REJECTED_FULL_200,
                         message = "HTTP 200 Content-Length ($contentLength) exceeds hard limit ($hardLimit)",
@@ -149,7 +155,7 @@ object BoundedRangeFetcher {
     ): BoundedFetchResult {
         currentCoroutineContext().ensureActive()
 
-        val limit = maxOf(maxBytes, 0L)
+        val limit = maxBytes.coerceIn(0L, MAX_IN_MEMORY_BYTES)
         val request = buildGetRequest(url, headers)
 
         return executeBounded(client, request) { response, call ->
@@ -191,7 +197,11 @@ object BoundedRangeFetcher {
     }
 
     private fun buildGetRequest(url: String, headers: Map<String, String>): Request {
-        val builder = Request.Builder().url(url).get()
+        val builder = try {
+            Request.Builder().url(url).get()
+        } catch (e: IllegalArgumentException) {
+            throw IOException("Invalid request URL: ${e.message}", e)
+        }
         for ((key, value) in headers) {
             builder.header(key, value)
         }

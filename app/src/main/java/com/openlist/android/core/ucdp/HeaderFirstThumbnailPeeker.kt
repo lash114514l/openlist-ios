@@ -672,16 +672,27 @@ object HeaderFirstThumbnailPeeker {
         val hasExtHeader = (flags and 0x40) != 0
 
         val tagSize = readSynchsafeInt32(bytes, 6) ?: return null
-        val tagEnd = minOf(bytes.size.toLong(), 10L + tagSize.toLong()).toInt()
-        var pos = 10
+        val rawTagEnd = minOf(bytes.size.toLong(), 10L + tagSize.toLong()).toInt()
+        val working: ByteArray
+        var pos: Int
+        val tagEnd: Int
+        if (tagUnsync && majorVersion <= 3) {
+            working = deUnsynchronize(bytes.copyOfRange(10, rawTagEnd))
+            pos = 0
+            tagEnd = working.size
+        } else {
+            working = bytes
+            pos = 10
+            tagEnd = rawTagEnd
+        }
 
         if (hasExtHeader && majorVersion >= 3 && pos + 4 <= tagEnd) {
             if (majorVersion == 3) {
-                val extSize = readUInt32BE(bytes, pos)
+                val extSize = readUInt32BE(working, pos)
                 if (extSize > tagEnd.toLong() - pos.toLong() - 4L) return null
                 pos += 4 + extSize.toInt()
             } else {
-                val extSize = readSynchsafeInt32(bytes, pos) ?: return null
+                val extSize = readSynchsafeInt32(working, pos) ?: return null
                 if (extSize < 6 || extSize > tagEnd - pos) return null
                 pos += extSize
             }
@@ -690,17 +701,16 @@ object HeaderFirstThumbnailPeeker {
         if (majorVersion == 2) {
             // ID3v2.2: 3-byte frame ID + 3-byte big-endian size
             while (pos + 6 <= tagEnd) {
-                if (bytes[pos] == 0.toByte() && bytes[pos + 1] == 0.toByte() && bytes[pos + 2] == 0.toByte()) {
+                if (working[pos] == 0.toByte() && working[pos + 1] == 0.toByte() && working[pos + 2] == 0.toByte()) {
                     break
                 }
-                val frameId = readAscii(bytes, pos, 3)
-                val frameSize = readUInt24BE(bytes, pos + 3)
+                val frameId = readAscii(working, pos, 3)
+                val frameSize = readUInt24BE(working, pos + 3)
                 val bodyStart = pos + 6
                 if (frameSize <= 0 || frameSize > tagEnd - bodyStart) break
                 val bodyEnd = bodyStart + frameSize
                 if (frameId == "PIC") {
-                    val rawFrame = bytes.copyOfRange(bodyStart, bodyEnd)
-                    val payload = if (tagUnsync) deUnsynchronize(rawFrame) else rawFrame
+                    val payload = working.copyOfRange(bodyStart, bodyEnd)
                     parseId3v22PicPayload(payload)?.let { return it }
                 }
                 pos = bodyEnd
@@ -708,29 +718,29 @@ object HeaderFirstThumbnailPeeker {
         } else {
             // ID3v2.3 / ID3v2.4: 4-byte frame ID + 4-byte size + 2-byte flags
             while (pos + 10 <= tagEnd) {
-                if (bytes[pos] == 0.toByte() &&
-                    bytes[pos + 1] == 0.toByte() &&
-                    bytes[pos + 2] == 0.toByte() &&
-                    bytes[pos + 3] == 0.toByte()
+                if (working[pos] == 0.toByte() &&
+                    working[pos + 1] == 0.toByte() &&
+                    working[pos + 2] == 0.toByte() &&
+                    working[pos + 3] == 0.toByte()
                 ) {
                     break
                 }
-                val frameId = readAscii(bytes, pos, 4)
+                val frameId = readAscii(working, pos, 4)
                 val frameSizeLong = if (majorVersion == 4) {
-                    readSynchsafeInt32(bytes, pos + 4)?.toLong() ?: readUInt32BE(bytes, pos + 4)
+                    readSynchsafeInt32(working, pos + 4)?.toLong() ?: readUInt32BE(working, pos + 4)
                 } else {
-                    readUInt32BE(bytes, pos + 4)
+                    readUInt32BE(working, pos + 4)
                 }
-                val frameFlags = readUInt16BE(bytes, pos + 8)
+                val frameFlags = readUInt16BE(working, pos + 8)
                 val bodyStart = pos + 10
                 if (frameSizeLong <= 0L || frameSizeLong > (tagEnd - bodyStart).toLong()) break
                 val bodyEnd = bodyStart + frameSizeLong.toInt()
 
                 if (frameId == "APIC") {
-                    var rawFrame = bytes.copyOfRange(bodyStart, bodyEnd)
+                    var rawFrame = working.copyOfRange(bodyStart, bodyEnd)
                     val frameUnsync = majorVersion == 4 && (frameFlags and 0x0002) != 0
                     val hasDataLenIndicator = majorVersion == 4 && (frameFlags and 0x0001) != 0
-                    if (tagUnsync || frameUnsync) {
+                    if (majorVersion == 4 && (tagUnsync || frameUnsync)) {
                         rawFrame = deUnsynchronize(rawFrame)
                     }
                     val offset = if (hasDataLenIndicator && rawFrame.size > 4) 4 else 0
@@ -1117,7 +1127,7 @@ object HeaderFirstThumbnailPeeker {
 
                 val srcW = decoded.width
                 val srcH = decoded.height
-                if (srcW < MIN_QUICK_THUMBNAIL_DIMENSION || srcH < MIN_QUICK_THUMBNAIL_DIMENSION) {
+                if (srcW <= 0 || srcH <= 0) {
                     return@synchronized TranscodeOutcome.Rejected
                 }
 

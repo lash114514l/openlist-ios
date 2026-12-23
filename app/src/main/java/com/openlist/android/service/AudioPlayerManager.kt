@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.Future
 
 data class AudioTrackItem(
     val id: String,
@@ -77,9 +78,18 @@ class AudioPlayerManager(
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+    private val _shuffleModeEnabled = MutableStateFlow(false)
+    val shuffleModeEnabled: StateFlow<Boolean> = _shuffleModeEnabled.asStateFlow()
+
+    private val _repeatMode = MutableStateFlow(Player.REPEAT_MODE_OFF)
+    val repeatMode: StateFlow<Int> = _repeatMode.asStateFlow()
+
     private var mediaController: MediaController? = null
+    private var controllerFuture: Future<MediaController>? = null
     private var fallbackPlayer: ExoPlayer? = null
     private var isConnectingController: Boolean = false
+    @Volatile
+    private var isReleased: Boolean = false
     private var positionTickerJob: Job? = null
 
     private val playerListener = object : Player.Listener {
@@ -104,6 +114,14 @@ class AudioPlayerManager(
             syncProgressFromActivePlayer()
         }
 
+        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+            _shuffleModeEnabled.value = shuffleModeEnabled
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            _repeatMode.value = repeatMode
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_READY) {
                 _errorMessage.value = null
@@ -124,34 +142,63 @@ class AudioPlayerManager(
     }
 
     fun playQueue(tracks: List<AudioTrackItem>, startIndex: Int) {
-        if (tracks.isEmpty()) return
-        val safeIndex = startIndex.coerceIn(0, tracks.lastIndex)
-        _queue.value = tracks
-        _currentIndex.value = safeIndex
-        _currentTrack.value = tracks[safeIndex]
-        _positionSeconds.value = 0.0
-        _durationSeconds.value = 0.0
-        _errorMessage.value = null
-
-        for (track in tracks) {
-            OpenListAudioService.registerHeaders(track.url, track.headers)
-        }
+        if (tracks.isEmpty() || isReleased) return
+        val snapshot = tracks.toList()
+        val safeIndex = startIndex.coerceIn(0, snapshot.lastIndex)
 
         runOnMain {
+            if (isReleased) return@runOnMain
+            _queue.value = snapshot
+            _currentIndex.value = safeIndex
+            _currentTrack.value = snapshot[safeIndex]
+            _positionSeconds.value = 0.0
+            _durationSeconds.value = 0.0
+            _errorMessage.value = null
+
+            for (track in snapshot) {
+                OpenListAudioService.registerHeaders(track.url, track.headers)
+            }
+
             ensureControllerConnecting()
             val player = activePlayer() ?: obtainFallbackPlayer()
-            val items = tracks.map { buildMediaItem(it) }
+            val items = snapshot.map { buildMediaItem(it) }
+            player.shuffleModeEnabled = _shuffleModeEnabled.value
+            player.repeatMode = _repeatMode.value
             player.setMediaItems(items, safeIndex, 0L)
             player.prepare()
             player.play()
             _isPlaying.value = true
             startPositionTicker()
-            AppLogger.i("Audio", "Playing queue size=${tracks.size} index=$safeIndex")
+            AppLogger.i("Audio", "Playing queue size=${snapshot.size} index=$safeIndex")
+        }
+    }
+
+    fun playIndex(index: Int) {
+        runOnMain {
+            if (isReleased) return@runOnMain
+            val tracks = _queue.value
+            if (index !in tracks.indices) return@runOnMain
+            val player = activePlayer()
+            if (player == null || index >= player.mediaItemCount) {
+                playQueue(tracks, index)
+                return@runOnMain
+            }
+            _currentIndex.value = index
+            _currentTrack.value = tracks[index]
+            _positionSeconds.value = 0.0
+            _errorMessage.value = null
+            if (player.playbackState == Player.STATE_IDLE) {
+                player.prepare()
+            }
+            player.seekTo(index, 0L)
+            player.play()
+            startPositionTicker()
         }
     }
 
     fun togglePlayPause() {
         runOnMain {
+            if (isReleased) return@runOnMain
             val player = activePlayer()
             if (player == null) {
                 val tracks = _queue.value
@@ -180,65 +227,142 @@ class AudioPlayerManager(
 
     fun seekTo(seconds: Double) {
         val safeSec = if (seconds.isFinite() && seconds >= 0.0) seconds else 0.0
-        val dur = _durationSeconds.value
-        val clamped = if (dur > 0.0) safeSec.coerceAtMost(dur) else safeSec
-        _positionSeconds.value = clamped
         runOnMain {
+            if (isReleased) return@runOnMain
+            val dur = _durationSeconds.value
+            val clamped = if (dur > 0.0) safeSec.coerceAtMost(dur) else safeSec
+            _positionSeconds.value = clamped
             activePlayer()?.seekTo((clamped * 1000.0).toLong())
         }
     }
 
     fun next() {
-        val tracks = _queue.value
-        if (tracks.isEmpty()) return
-        val nextIdx = _currentIndex.value + 1
-        if (nextIdx >= tracks.size) return
-        _currentIndex.value = nextIdx
-        _currentTrack.value = tracks[nextIdx]
-        _positionSeconds.value = 0.0
-        _errorMessage.value = null
         runOnMain {
+            if (isReleased) return@runOnMain
+            val tracks = _queue.value
+            if (tracks.isEmpty()) return@runOnMain
             val player = activePlayer() ?: return@runOnMain
-            if (nextIdx < player.mediaItemCount) {
-                player.seekTo(nextIdx, 0L)
+            if (player.mediaItemCount == 0) return@runOnMain
+
+            _errorMessage.value = null
+            if (player.playbackState == Player.STATE_IDLE) {
+                player.prepare()
+            }
+
+            if (player.hasNextMediaItem()) {
+                player.seekToNextMediaItem()
                 player.play()
+                val idx = player.currentMediaItemIndex
+                if (idx in tracks.indices) {
+                    _currentIndex.value = idx
+                    _currentTrack.value = tracks[idx]
+                }
+                _positionSeconds.value = 0.0
+                startPositionTicker()
+            } else {
+                val nextIdx = _currentIndex.value + 1
+                if (nextIdx in tracks.indices && nextIdx < player.mediaItemCount) {
+                    _currentIndex.value = nextIdx
+                    _currentTrack.value = tracks[nextIdx]
+                    _positionSeconds.value = 0.0
+                    player.seekTo(nextIdx, 0L)
+                    player.play()
+                    startPositionTicker()
+                }
             }
         }
     }
 
     fun previous() {
-        if (_positionSeconds.value > 3.0) {
-            seekTo(0.0)
-            return
-        }
-        val tracks = _queue.value
-        if (tracks.isEmpty()) return
-        val prevIdx = _currentIndex.value - 1
-        if (prevIdx < 0) return
-        _currentIndex.value = prevIdx
-        _currentTrack.value = tracks[prevIdx]
-        _positionSeconds.value = 0.0
-        _errorMessage.value = null
         runOnMain {
-            val player = activePlayer() ?: return@runOnMain
-            if (prevIdx < player.mediaItemCount) {
-                player.seekTo(prevIdx, 0L)
+            if (isReleased) return@runOnMain
+            val player = activePlayer()
+            val currentPosMs = player?.currentPosition?.coerceAtLeast(0L)
+                ?: (_positionSeconds.value * 1000.0).toLong()
+            if (currentPosMs > 3000L) {
+                _positionSeconds.value = 0.0
+                player?.seekTo(0L)
+                return@runOnMain
+            }
+
+            val tracks = _queue.value
+            if (tracks.isEmpty() || player == null || player.mediaItemCount == 0) return@runOnMain
+
+            _errorMessage.value = null
+            if (player.playbackState == Player.STATE_IDLE) {
+                player.prepare()
+            }
+
+            if (player.hasPreviousMediaItem()) {
+                player.seekToPreviousMediaItem()
                 player.play()
+                val idx = player.currentMediaItemIndex
+                if (idx in tracks.indices) {
+                    _currentIndex.value = idx
+                    _currentTrack.value = tracks[idx]
+                }
+                _positionSeconds.value = 0.0
+                startPositionTicker()
+            } else {
+                val prevIdx = _currentIndex.value - 1
+                if (prevIdx in tracks.indices && prevIdx < player.mediaItemCount) {
+                    _currentIndex.value = prevIdx
+                    _currentTrack.value = tracks[prevIdx]
+                    _positionSeconds.value = 0.0
+                    player.seekTo(prevIdx, 0L)
+                    player.play()
+                    startPositionTicker()
+                }
             }
         }
     }
 
-    fun stop() {
-        stopPositionTicker()
-        _queue.value = emptyList()
-        _currentIndex.value = 0
-        _currentTrack.value = null
-        _isPlaying.value = false
-        _positionSeconds.value = 0.0
-        _durationSeconds.value = 0.0
-        _errorMessage.value = null
-        OpenListAudioService.clearHeaders()
+    fun toggleShuffle() {
+        setShuffleModeEnabled(!_shuffleModeEnabled.value)
+    }
+
+    fun setShuffleModeEnabled(enabled: Boolean) {
         runOnMain {
+            if (isReleased) return@runOnMain
+            _shuffleModeEnabled.value = enabled
+            activePlayer()?.shuffleModeEnabled = enabled
+        }
+    }
+
+    fun cycleRepeatMode() {
+        val nextMode = when (_repeatMode.value) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+        setRepeatMode(nextMode)
+    }
+
+    fun setRepeatMode(mode: Int) {
+        val safeMode = when (mode) {
+            Player.REPEAT_MODE_ONE,
+            Player.REPEAT_MODE_ALL,
+            -> mode
+            else -> Player.REPEAT_MODE_OFF
+        }
+        runOnMain {
+            if (isReleased) return@runOnMain
+            _repeatMode.value = safeMode
+            activePlayer()?.repeatMode = safeMode
+        }
+    }
+
+    fun stop() {
+        runOnMain {
+            stopPositionTicker()
+            _queue.value = emptyList()
+            _currentIndex.value = 0
+            _currentTrack.value = null
+            _isPlaying.value = false
+            _positionSeconds.value = 0.0
+            _durationSeconds.value = 0.0
+            _errorMessage.value = null
+            OpenListAudioService.clearHeaders()
             activePlayer()?.let { player ->
                 player.stop()
                 player.clearMediaItems()
@@ -247,31 +371,46 @@ class AudioPlayerManager(
     }
 
     fun suspendForExternalPlayback() {
-        stopPositionTicker()
-        _isPlaying.value = false
         runOnMain {
+            stopPositionTicker()
+            _isPlaying.value = false
             activePlayer()?.pause()
         }
     }
 
     fun refreshNowPlayingPrivacy() {
-        val tracks = _queue.value
-        if (tracks.isEmpty()) return
         runOnMain {
+            if (isReleased) return@runOnMain
+            val tracks = _queue.value
+            if (tracks.isEmpty()) return@runOnMain
             val player = activePlayer() ?: return@runOnMain
             val count = minOf(tracks.size, player.mediaItemCount)
             for (idx in 0 until count) {
                 val track = tracks[idx]
                 if (!track.isEncrypted) continue
                 val updated = buildMediaItem(track)
+                val existing = runCatching { player.getMediaItemAt(idx) }.getOrNull()
+                if (existing != null &&
+                    existing.mediaMetadata.title == updated.mediaMetadata.title &&
+                    existing.mediaMetadata.artist == updated.mediaMetadata.artist
+                ) {
+                    continue
+                }
                 runCatching { player.replaceMediaItem(idx, updated) }
             }
         }
     }
 
     fun release() {
-        stopPositionTicker()
+        isReleased = true
         runOnMain {
+            stopPositionTicker()
+            OpenListAudioService.clearHeaders()
+            isConnectingController = false
+            controllerFuture?.let { future ->
+                runCatching { MediaController.releaseFuture(future) }
+            }
+            controllerFuture = null
             mediaController?.let { controller ->
                 controller.removeListener(playerListener)
                 controller.release()
@@ -315,13 +454,15 @@ class AudioPlayerManager(
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
+        created.shuffleModeEnabled = _shuffleModeEnabled.value
+        created.repeatMode = _repeatMode.value
         created.addListener(playerListener)
         fallbackPlayer = created
         return created
     }
 
     private fun ensureControllerConnecting() {
-        if (mediaController != null || isConnectingController) return
+        if (isReleased || mediaController != null || isConnectingController) return
         isConnectingController = true
         try {
             val sessionToken = SessionToken(
@@ -329,24 +470,39 @@ class AudioPlayerManager(
                 ComponentName(appContext, OpenListAudioService::class.java),
             )
             val future = MediaController.Builder(appContext, sessionToken).buildAsync()
+            controllerFuture = future
             future.addListener(
                 {
                     isConnectingController = false
+                    if (controllerFuture === future) {
+                        controllerFuture = null
+                    }
                     val controller = runCatching { future.get() }.getOrNull() ?: return@addListener
+                    if (isReleased) {
+                        runCatching { controller.release() }
+                        return@addListener
+                    }
                     adoptMediaController(controller)
                 },
                 ContextCompat.getMainExecutor(appContext),
             )
         } catch (ex: Exception) {
             isConnectingController = false
+            controllerFuture = null
             AppLogger.w("Audio", "MediaController connection setup failed: ${ex.message}")
         }
     }
 
     private fun adoptMediaController(controller: MediaController) {
+        if (isReleased) {
+            runCatching { controller.release() }
+            return
+        }
         val oldFallback = fallbackPlayer
         mediaController = controller
         controller.addListener(playerListener)
+        controller.shuffleModeEnabled = _shuffleModeEnabled.value
+        controller.repeatMode = _repeatMode.value
 
         if (oldFallback != null) {
             val tracks = _queue.value
@@ -372,9 +528,9 @@ class AudioPlayerManager(
     }
 
     private fun startPositionTicker() {
-        if (positionTickerJob?.isActive == true) return
+        if (isReleased || positionTickerJob?.isActive == true) return
         positionTickerJob = scope.launch(Dispatchers.Main.immediate) {
-            while (isActive) {
+            while (isActive && !isReleased) {
                 syncProgressFromActivePlayer()
                 delay(500L)
             }

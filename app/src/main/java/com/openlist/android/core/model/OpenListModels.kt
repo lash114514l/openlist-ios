@@ -2,9 +2,21 @@ package com.openlist.android.core.model
 
 import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.PathUtils
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 @Serializable
 data class ApiEnvelope<T>(
@@ -117,7 +129,7 @@ data class OpenListObject(
         get() = !isFolder && PathUtils.isSubtitle(name)
 
     fun withDecryptedName(decrypted: String): OpenListObject =
-        copy(name = decrypted, rawName = wireName)
+        if (decrypted == name) this else copy(name = decrypted, rawName = wireName)
 }
 
 @Serializable
@@ -243,7 +255,7 @@ data class AdminStorageListResponse(
 @Serializable
 data class DirectLinkResponse(
     val url: String = "",
-    val header: Map<String, List<String>>? = null,
+    val header: @Serializable(with = FlexibleHeaderMapSerializer::class) Map<String, List<String>>? = null,
 ) {
     val flatHeaders: Map<String, String>
         get() = buildMap {
@@ -254,4 +266,41 @@ data class DirectLinkResponse(
                 }
             }
         }
+}
+
+/**
+ * Resiliently decodes OpenList `link.header` maps where values may be arrays of strings,
+ * single string primitives, or null entries across storage drivers.
+ */
+object FlexibleHeaderMapSerializer : KSerializer<Map<String, List<String>>> {
+    private val delegate = MapSerializer(String.serializer(), ListSerializer(String.serializer()))
+    override val descriptor: SerialDescriptor = delegate.descriptor
+
+    override fun serialize(encoder: Encoder, value: Map<String, List<String>>) {
+        delegate.serialize(encoder, value)
+    }
+
+    override fun deserialize(decoder: Decoder): Map<String, List<String>> {
+        if (decoder !is JsonDecoder) {
+            return delegate.deserialize(decoder)
+        }
+        val element = decoder.decodeJsonElement()
+        if (element !is JsonObject) return emptyMap()
+        return buildMap {
+            for ((key, rawVal) in element) {
+                when (rawVal) {
+                    is JsonArray -> {
+                        val list = rawVal.mapNotNull { item ->
+                            if (item is JsonPrimitive && item !is JsonNull) item.content else null
+                        }
+                        if (list.isNotEmpty()) put(key, list)
+                    }
+                    is JsonPrimitive -> {
+                        if (rawVal !is JsonNull) put(key, listOf(rawVal.content))
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
 }

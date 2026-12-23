@@ -127,6 +127,12 @@ object SubtitleParser {
         }
         flushCurrentCue()
 
+        if (rawCues.isEmpty()) {
+            parseAssOrSsaCues(lines, rawCues)
+        }
+        if (rawCues.isEmpty()) {
+            parseLrcCues(lines, rawCues)
+        }
         if (rawCues.isEmpty()) return SubtitleTrack.EMPTY
 
         val sorted = rawCues.sortedBy { it.startSeconds }
@@ -173,6 +179,86 @@ object SubtitleParser {
         return matches.asReversed().joinToString("\n")
     }
 
+    private fun parseAssOrSsaCues(lines: List<String>, out: MutableList<SubtitleCue>) {
+        var inEvents = false
+        var startIdx = 1
+        var endIdx = 2
+        var textIdx = 9
+        var columnCount = 10
+
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                inEvents = trimmed.equals("[Events]", ignoreCase = true)
+                continue
+            }
+            if (inEvents && trimmed.startsWith("Format:", ignoreCase = true)) {
+                val cols = trimmed.substringAfter(':').split(',').map { it.trim().lowercase(Locale.ROOT) }
+                val s = cols.indexOf("start")
+                val e = cols.indexOf("end")
+                val t = cols.indexOf("text")
+                if (s >= 0 && e >= 0 && t >= 0) {
+                    startIdx = s
+                    endIdx = e
+                    textIdx = t
+                    columnCount = cols.size
+                }
+                continue
+            }
+            if (!trimmed.startsWith("Dialogue:", ignoreCase = true)) continue
+            val payload = trimmed.substringAfter(':').trimStart()
+            val fields = payload.split(',', limit = columnCount)
+            if (fields.size <= maxOf(startIdx, endIdx, textIdx)) continue
+            val start = parseTimestamp(fields[startIdx]) ?: continue
+            val end = parseTimestamp(fields[endIdx]) ?: continue
+            if (!start.isFinite() || !end.isFinite() || end <= start) continue
+            val text = fields[textIdx]
+                .replace("\\N", "\n")
+                .replace("\\n", "\n")
+                .replace("\\h", " ")
+                .split('\n')
+                .map { stripTags(it) }
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
+            if (text.isNotEmpty()) {
+                out.add(SubtitleCue(startSeconds = start, endSeconds = end, text = text))
+            }
+        }
+    }
+
+    private val lrcTagRegex = Regex("\\[(\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?)]")
+
+    private fun parseLrcCues(lines: List<String>, out: MutableList<SubtitleCue>) {
+        val timed = ArrayList<Pair<Double, String>>()
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val matches = lrcTagRegex.findAll(trimmed).toList()
+            if (matches.isEmpty()) continue
+            val text = stripTags(lrcTagRegex.replace(trimmed, ""))
+            if (text.isEmpty()) continue
+            for (match in matches) {
+                val ts = parseTimestamp(match.groupValues[1]) ?: continue
+                if (ts.isFinite() && ts >= 0.0) {
+                    timed.add(ts to text)
+                }
+            }
+        }
+        if (timed.isEmpty()) return
+        val sorted = timed.sortedBy { it.first }
+        for (i in sorted.indices) {
+            val start = sorted[i].first
+            val nextStart = sorted.getOrNull(i + 1)?.first
+            val end = if (nextStart != null && nextStart > start) {
+                minOf(nextStart, start + 10.0)
+            } else {
+                start + 5.0
+            }
+            out.add(SubtitleCue(startSeconds = start, endSeconds = end, text = sorted[i].second))
+        }
+    }
+
     private fun parseTimeRange(line: String): Pair<Double, Double>? {
         val arrowIdx = line.indexOf("-->")
         if (arrowIdx < 0) return null
@@ -195,11 +281,17 @@ object SubtitleParser {
                 val h = parts[0].toDoubleOrNull() ?: return null
                 val m = parts[1].toDoubleOrNull() ?: return null
                 val s = parts[2].toDoubleOrNull() ?: return null
+                if (!h.isFinite() || !m.isFinite() || !s.isFinite() || h < 0.0 || m < 0.0 || s < 0.0) {
+                    return null
+                }
                 h * 3600.0 + m * 60.0 + s
             }
             2 -> {
                 val m = parts[0].toDoubleOrNull() ?: return null
                 val s = parts[1].toDoubleOrNull() ?: return null
+                if (!m.isFinite() || !s.isFinite() || m < 0.0 || s < 0.0) {
+                    return null
+                }
                 m * 60.0 + s
             }
             else -> null
