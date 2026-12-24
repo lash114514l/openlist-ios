@@ -780,7 +780,7 @@ private val unauthenticatedSubresourceClient by lazy {
 }
 
 private fun fetchBoundedUnauthenticatedSubresource(initialUrl: String): WebResourceResponse {
-    return try {
+    try {
         var currentUrl = initialUrl
         var redirects = 0
         while (true) {
@@ -852,7 +852,7 @@ private fun fetchBoundedUnauthenticatedSubresource(initialUrl: String): WebResou
         }
     } catch (ex: Exception) {
         AppLogger.d("WebPreview", "Sandboxed subresource fetch blocked: ${ex.message}")
-        forbiddenWebResponse()
+        return forbiddenWebResponse()
     }
 }
 

@@ -292,7 +292,7 @@ fun GlobalSearchScreen(
             coroutineScope {
                 val skipRemoteForCrypt = isActiveScopeCrypt ||
                     container.appState.cryptContext(server, activeSearchParent) != null
-                val remoteDeferred = if (skipRemoteForCrypt) {
+                val remoteDeferred: kotlinx.coroutines.Deferred<Result<SearchPageResponse>>? = if (skipRemoteForCrypt) {
                     null
                 } else {
                     async(Dispatchers.IO) {
