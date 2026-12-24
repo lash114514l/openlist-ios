@@ -1490,23 +1490,23 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         }
     }
 
-    private func processRequest(_ rawHeaders: String, on connection: NWConnection, connID: UUID) async {
-        defer { removeTrackedConnection(connID) }
+    enum ProxyRequestHeadResult: Equatable {
+        case valid(method: String, target: String, rangeHeader: String?)
+        case rejected(status: String, reason: String)
+    }
 
+    static func parseAndValidateRequestHead(_ rawHeaders: String, expectedPort: UInt16) -> ProxyRequestHeadResult {
         let lines = rawHeaders.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else {
-            sendSimple(connection, status: "400 Bad Request")
-            return
+            return .rejected(status: "400 Bad Request", reason: "empty request line")
         }
         let parts = requestLine.split(separator: " ")
         guard parts.count >= 2 else {
-            sendSimple(connection, status: "400 Bad Request")
-            return
+            return .rejected(status: "400 Bad Request", reason: "malformed request line")
         }
         let method = String(parts[0]).uppercased()
         guard method == "GET" || method == "HEAD" else {
-            sendSimple(connection, status: "405 Method Not Allowed")
-            return
+            return .rejected(status: "405 Method Not Allowed", reason: "disallowed method \(method)")
         }
 
         var hostHeaders: [String] = []
@@ -1523,20 +1523,41 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             }
         }
 
-        let activePort = lock.withLock { self.port }
         if hostHeaders.count > 1 {
-            AppLogger.shared.warn("Crypt", "Rejected proxy request with duplicate Host headers")
-            sendSimple(connection, status: "403 Forbidden")
-            return
+            return .rejected(status: "403 Forbidden", reason: "duplicate Host headers")
         }
         if let hostHeader = hostHeaders.first,
-           !Self.isAllowedLoopbackHost(hostHeader, expectedPort: activePort) {
-            AppLogger.shared.warn("Crypt", "Rejected proxy request with disallowed Host header: \(hostHeader)")
-            sendSimple(connection, status: "403 Forbidden")
+           !Self.isAllowedLoopbackHost(hostHeader, expectedPort: expectedPort) {
+            return .rejected(status: "403 Forbidden", reason: "disallowed Host header: \(hostHeader)")
+        }
+
+        return .valid(method: method, target: String(parts[1]), rangeHeader: rangeHeader)
+    }
+
+    static func makeSimpleHTTPResponse(status: String) -> String {
+        "HTTP/1.1 \(status)\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    }
+
+    private func processRequest(_ rawHeaders: String, on connection: NWConnection, connID: UUID) async {
+        defer { removeTrackedConnection(connID) }
+
+        let activePort = lock.withLock { self.port }
+        let method: String
+        let rawTarget: String
+        let rangeHeader: String?
+        switch Self.parseAndValidateRequestHead(rawHeaders, expectedPort: activePort) {
+        case .valid(let parsedMethod, let parsedTarget, let parsedRange):
+            method = parsedMethod
+            rawTarget = parsedTarget
+            rangeHeader = parsedRange
+        case .rejected(let status, let reason):
+            if status.hasPrefix("403") {
+                AppLogger.shared.warn("Crypt", "Rejected proxy request: \(reason)")
+            }
+            sendSimple(connection, status: status)
             return
         }
 
-        let rawTarget = String(parts[1])
         let pathOnly = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
         let pathParts = pathOnly.split(separator: "/")
         guard pathParts.count >= 2, pathParts[0] == "crypt" else {
@@ -1598,7 +1619,9 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             }
 
             if method == "HEAD" || contentLength == 0 {
-                connection.cancel()
+                connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
                 return
             }
 
@@ -1628,7 +1651,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         }
     }
 
-    private static func isAllowedLoopbackHost(_ rawHost: String, expectedPort: UInt16) -> Bool {
+    static func isAllowedLoopbackHost(_ rawHost: String, expectedPort: UInt16) -> Bool {
         let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return false }
 
@@ -1648,15 +1671,15 @@ final class CryptLocalProxyServer: @unchecked Sendable {
     }
 
     private func sendSimple(_ connection: NWConnection, status: String) {
-        let resp = "HTTP/1.1 \(status)\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
+        let resp = Self.makeSimpleHTTPResponse(status: status)
+        connection.send(content: Data(resp.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
             connection.cancel()
         })
     }
 
     private func sendRangeNotSatisfiable(_ connection: NWConnection, total: Int64) {
         let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nCache-Control: no-store\r\nContent-Range: bytes */\((max(0, total)))\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
+        connection.send(content: Data(resp.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
             connection.cancel()
         })
     }
