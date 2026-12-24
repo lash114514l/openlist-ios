@@ -15,6 +15,10 @@ static void secure_zero(void *p, size_t n) {
     }
 }
 
+void rclone_crypt_secure_zero(void *p, size_t n) {
+    secure_zero(p, n);
+}
+
 static uint32_t load32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }

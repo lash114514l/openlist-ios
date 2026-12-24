@@ -20,9 +20,7 @@ final class AppLockManager: ObservableObject {
         didSet {
             syncLockWindow()
             if isLocked && !oldValue {
-                Task {
-                    await EncryptedVaultIndex.shared.lockMemoryCache()
-                }
+                performLockScrub()
             }
         }
     }
@@ -45,6 +43,10 @@ final class AppLockManager: ObservableObject {
     }
     private var activeEncryptedViewTokens: Set<UUID> = []
 
+    /// Optional callback invoked on `@MainActor` during every AppLock lock scrub pass.
+    var onLockScrub: (() -> Void)?
+    private var lockScrubObservers: [UUID: () -> Void] = [:]
+
     var isViewingEncryptedContent: Bool {
         !activeEncryptedViewTokens.isEmpty
     }
@@ -54,6 +56,32 @@ final class AppLockManager: ObservableObject {
             activeEncryptedViewTokens.insert(token)
         } else {
             activeEncryptedViewTokens.remove(token)
+        }
+    }
+
+    @discardableResult
+    func addLockScrubObserver(_ observer: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        lockScrubObservers[id] = observer
+        return id
+    }
+
+    func removeLockScrubObserver(_ id: UUID) {
+        lockScrubObservers.removeValue(forKey: id)
+    }
+
+    /// Executes full Zero-VPS memory & ephemeral temp scrub on AppLock lock transition (IOS-CORE-04).
+    func performLockScrub() {
+        RcloneCryptEngine.clearCache()
+        CryptLocalProxyServer.shared.scrubForAppLock()
+        DiskImageCache.shared.clearMemoryCache()
+        PreviewFileCache.shared.purgeCryptTempFiles()
+        onLockScrub?()
+        for observer in lockScrubObservers.values {
+            observer()
+        }
+        Task {
+            await EncryptedVaultIndex.shared.lockMemoryCache()
         }
     }
 
@@ -119,9 +147,7 @@ final class AppLockManager: ObservableObject {
             authError = nil
             syncLockWindow()
             if wasLocked {
-                Task {
-                    await EncryptedVaultIndex.shared.lockMemoryCache()
-                }
+                performLockScrub()
             }
         }
     }

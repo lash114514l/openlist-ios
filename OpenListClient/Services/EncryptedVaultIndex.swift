@@ -28,9 +28,12 @@ struct VaultIndexStats: Sendable, Equatable {
 actor EncryptedVaultIndex {
     static let shared = EncryptedVaultIndex()
 
-    private static let keyDomainSeparator = "openlist.vault.index.v1"
-    private static let fingerprintDomainSeparator = "openlist.vault.index.fp.v1"
-    private static let payloadVersion = 1
+    private static let legacyV1KeyDomainSeparator = "openlist.vault.index.v1"
+    private static let v2KeySalt = "OpenList.VaultIndex.v2"
+    private static let v2KeyInfo = "vidx-aes256-gcm-key"
+    private static let v2FingerprintInfo = "vidx-fingerprint"
+    private static let v2FileMagic = Data("OLVIDX\0\u{02}".utf8) // 8-byte v2 header magic
+    private static let payloadVersion = 2
     private static let maxEntriesPerProfile = 50_000
     private static let debounceNanoseconds: UInt64 = 1_500_000_000
     private static let directoryName = "OpenListVaultIndex"
@@ -99,12 +102,20 @@ actor EncryptedVaultIndex {
     ) {
         guard Self.isIndexingEnabled() else { return }
 
-        let (key, fingerprint) = Self.deriveKeyAndFingerprint(
-            profileID: profile.id,
+        guard let (key, fingerprint) = Self.deriveKeyAndFingerprint(
+            profile: profile,
             password: password,
             salt: salt
+        ) else {
+            return
+        }
+        ensureProfileLoaded(
+            profileID: profile.id,
+            password: password,
+            salt: salt,
+            key: key,
+            fingerprint: fingerprint
         )
-        ensureProfileLoaded(profileID: profile.id, key: key, fingerprint: fingerprint)
 
         let normalizedDir = PathUtils.normalizePath(directoryPath)
         var entries = loadedProfiles[profile.id] ?? [:]
@@ -200,12 +211,20 @@ actor EncryptedVaultIndex {
 
         for profile in profiles where profile.isEnabled && profile.serverID == serverID {
             guard let credential = credentials[profile.id] else { continue }
-            let (key, fingerprint) = Self.deriveKeyAndFingerprint(
-                profileID: profile.id,
+            guard let (key, fingerprint) = Self.deriveKeyAndFingerprint(
+                profile: profile,
                 password: credential.password,
                 salt: credential.salt
+            ) else {
+                continue
+            }
+            ensureProfileLoaded(
+                profileID: profile.id,
+                password: credential.password,
+                salt: credential.salt,
+                key: key,
+                fingerprint: fingerprint
             )
-            ensureProfileLoaded(profileID: profile.id, key: key, fingerprint: fingerprint)
 
             guard let entries = loadedProfiles[profile.id], !entries.isEmpty else { continue }
 
@@ -417,7 +436,8 @@ actor EncryptedVaultIndex {
     // MARK: - Private Helpers
 
     private static func appendLengthPrefixed(_ string: String, to data: inout Data) {
-        let utf8 = Array(string.utf8)
+        var utf8 = Array(string.utf8)
+        defer { RcloneCryptEngine.zeroBytes(&utf8) }
         var countLE = UInt64(utf8.count).littleEndian
         withUnsafeBytes(of: &countLE) { data.append(contentsOf: $0) }
         if !utf8.isEmpty {
@@ -426,37 +446,69 @@ actor EncryptedVaultIndex {
     }
 
     private static func deriveKeyAndFingerprint(
+        profile: CryptProfile,
+        password: String,
+        salt: String
+    ) -> (SymmetricKey, String)? {
+        var scryptKeyMaterial: Data
+        if let engine = RcloneCryptEngine.engine(for: profile, password: password, salt: salt) {
+            scryptKeyMaterial = engine.vaultIndexKeyMaterial()
+        } else if let derived = try? RcloneCryptEngine.deriveVaultIndexKeyMaterial(password: password, salt: salt) {
+            scryptKeyMaterial = derived
+        } else {
+            AppLogger.shared.error("VaultIndex", "scrypt key derivation failed for profile \(profile.id.uuidString)")
+            return nil
+        }
+        defer { RcloneCryptEngine.zeroData(&scryptKeyMaterial) }
+
+        let ikm = SymmetricKey(data: scryptKeyMaterial)
+        var saltData = Data(v2KeySalt.utf8)
+        appendLengthPrefixed(profile.id.uuidString, to: &saltData)
+
+        let derivedKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: ikm,
+            salt: saltData,
+            info: Data(v2KeyInfo.utf8),
+            outputByteCount: 32
+        )
+
+        let fingerprintKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: ikm,
+            salt: saltData,
+            info: Data(v2FingerprintInfo.utf8),
+            outputByteCount: 32
+        )
+        let fingerprint = fingerprintKey.withUnsafeBytes { rawBuffer in
+            rawBuffer.map { String(format: "%02x", $0) }.joined()
+        }
+        return (derivedKey, fingerprint)
+    }
+
+    /// Read-only legacy v1 key derivation used exclusively to migrate pre-existing v1 `.vidx` files to v2.
+    private static func deriveLegacyV1Key(
         profileID: UUID,
         password: String,
         salt: String
-    ) -> (SymmetricKey, String) {
+    ) -> SymmetricKey {
         let revealedPassword = RcloneCryptEngine.revealIfNeeded(password)
         let revealedSalt = RcloneCryptEngine.revealIfNeeded(salt)
 
         var ikmData = Data()
         appendLengthPrefixed(revealedPassword, to: &ikmData)
         appendLengthPrefixed(revealedSalt, to: &ikmData)
+        defer { RcloneCryptEngine.zeroData(&ikmData) }
 
         var saltData = Data()
         appendLengthPrefixed(profileID.uuidString, to: &saltData)
         appendLengthPrefixed(revealedSalt, to: &saltData)
+        defer { RcloneCryptEngine.zeroData(&saltData) }
 
-        let infoData = Data(keyDomainSeparator.utf8)
-        let derivedKey = HKDF<SHA256>.deriveKey(
+        return HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: ikmData),
             salt: saltData,
-            info: infoData,
+            info: Data(legacyV1KeyDomainSeparator.utf8),
             outputByteCount: 32
         )
-
-        var hasher = SHA256()
-        hasher.update(data: Data(fingerprintDomainSeparator.utf8))
-        derivedKey.withUnsafeBytes { rawBuffer in
-            hasher.update(bufferPointer: rawBuffer)
-        }
-        let digest = hasher.finalize()
-        let fingerprint = digest.map { String(format: "%02x", $0) }.joined()
-        return (derivedKey, fingerprint)
     }
 
     private static func containsAllTokens(_ text: String, tokens: [String]) -> Bool {
@@ -529,7 +581,13 @@ actor EncryptedVaultIndex {
         }
     }
 
-    private func ensureProfileLoaded(profileID: UUID, key: SymmetricKey, fingerprint: String) {
+    private func ensureProfileLoaded(
+        profileID: UUID,
+        password: String,
+        salt: String,
+        key: SymmetricKey,
+        fingerprint: String
+    ) {
         if loadedProfiles[profileID] != nil, loadedKeyFingerprints[profileID] == fingerprint {
             loadedKeys[profileID] = key
             return
@@ -551,45 +609,91 @@ actor EncryptedVaultIndex {
         }
 
         do {
-            let ciphertext = try Data(contentsOf: fileURL)
-            let sealedBox = try AES.GCM.SealedBox(combined: ciphertext)
-            let plaintext = try AES.GCM.open(sealedBox, using: key)
-            let payload = try decoder.decode(DiskPayload.self, from: plaintext)
+            let fileData = try Data(contentsOf: fileURL)
 
-            guard payload.profileID == profileID else {
-                AppLogger.shared.warn("VaultIndex", "Profile ID mismatch while loading vault index \(profileID.uuidString)")
-                loadedProfiles[profileID] = [:]
-                loadedKeyFingerprints[profileID] = fingerprint
-                loadedKeys[profileID] = key
+            if fileData.starts(with: Self.v2FileMagic) {
+                let ciphertext = fileData.dropFirst(Self.v2FileMagic.count)
+                let sealedBox = try AES.GCM.SealedBox(combined: ciphertext)
+                var plaintext = try AES.GCM.open(sealedBox, using: key, authenticating: Self.v2FileMagic)
+                defer { RcloneCryptEngine.zeroData(&plaintext) }
+                let payload = try decoder.decode(DiskPayload.self, from: plaintext)
+
+                guard payload.version == Self.payloadVersion, payload.profileID == profileID else {
+                    AppLogger.shared.warn("VaultIndex", "Profile ID or version mismatch while loading v2 vault index \(profileID.uuidString)")
+                    loadedProfiles[profileID] = [:]
+                    loadedKeyFingerprints[profileID] = fingerprint
+                    loadedKeys[profileID] = key
+                    return
+                }
+
+                installLoadedPayload(payload, profileID: profileID, key: key, fingerprint: fingerprint)
                 return
             }
 
-            var map: [String: VaultIndexEntry] = [:]
-            map.reserveCapacity(payload.entries.count)
-            for entry in payload.entries {
-                let normalizedParent = PathUtils.normalizePath(entry.parent)
-                let fullPath = PathUtils.join(directory: normalizedParent, name: entry.name)
-                map[fullPath] = entry
-            }
+            // Legacy v1 file (no v2 magic prefix): attempt one-way migration to scrypt-backed v2,
+            // or delete the weak/unreadable v1 file so no weak v1 `.vidx` persists on disk.
+            do {
+                let legacyKey = Self.deriveLegacyV1Key(profileID: profileID, password: password, salt: salt)
+                let sealedBox = try AES.GCM.SealedBox(combined: fileData)
+                var plaintext = try AES.GCM.open(sealedBox, using: legacyKey)
+                defer { RcloneCryptEngine.zeroData(&plaintext) }
+                let payload = try decoder.decode(DiskPayload.self, from: plaintext)
 
-            loadedProfiles[profileID] = map
-            loadedKeyFingerprints[profileID] = fingerprint
-            loadedKeys[profileID] = key
+                guard payload.version == 1, payload.profileID == profileID else {
+                    try? FileManager.default.removeItem(at: fileURL)
+                    AppLogger.shared.warn("VaultIndex", "Removed invalid legacy v1 vault index for profile \(profileID.uuidString)")
+                    loadedProfiles[profileID] = [:]
+                    loadedKeyFingerprints[profileID] = fingerprint
+                    loadedKeys[profileID] = key
+                    return
+                }
 
-            var meta = loadMetaIfNeeded()
-            if meta.profiles[profileID.uuidString] == nil {
-                meta.profiles[profileID.uuidString] = ProfileMeta(
-                    entryCount: map.count,
-                    lastUpdated: payload.updatedAt
-                )
-                metaCache = meta
+                installLoadedPayload(payload, profileID: profileID, key: key, fingerprint: fingerprint)
+                dirtyProfiles.insert(profileID)
+                flushProfileToDisk(profileID: profileID)
+                AppLogger.shared.info("VaultIndex", "Migrated legacy v1 vault index to scrypt-backed v2 for profile \(profileID.uuidString)")
+            } catch {
+                try? FileManager.default.removeItem(at: fileURL)
+                AppLogger.shared.warn("VaultIndex", "Removed unreadable legacy v1 vault index for profile \(profileID.uuidString)")
+                loadedProfiles[profileID] = [:]
+                loadedKeyFingerprints[profileID] = fingerprint
+                loadedKeys[profileID] = key
             }
         } catch {
-            // Credential rotation or corrupt index file: start fresh rather than serving stale entries.
+            // Credential rotation or corrupt v2 index file: start fresh in memory without deleting v2 file
+            // (preserving disk state when an incorrect credential is tested transiently).
             AppLogger.shared.warn("VaultIndex", "Unable to decrypt vault index for profile \(profileID.uuidString); re-initializing in memory")
             loadedProfiles[profileID] = [:]
             loadedKeyFingerprints[profileID] = fingerprint
             loadedKeys[profileID] = key
+        }
+    }
+
+    private func installLoadedPayload(
+        _ payload: DiskPayload,
+        profileID: UUID,
+        key: SymmetricKey,
+        fingerprint: String
+    ) {
+        var map: [String: VaultIndexEntry] = [:]
+        map.reserveCapacity(payload.entries.count)
+        for entry in payload.entries {
+            let normalizedParent = PathUtils.normalizePath(entry.parent)
+            let fullPath = PathUtils.join(directory: normalizedParent, name: entry.name)
+            map[fullPath] = entry
+        }
+
+        loadedProfiles[profileID] = map
+        loadedKeyFingerprints[profileID] = fingerprint
+        loadedKeys[profileID] = key
+
+        var meta = loadMetaIfNeeded()
+        if meta.profiles[profileID.uuidString] == nil {
+            meta.profiles[profileID.uuidString] = ProfileMeta(
+                entryCount: map.count,
+                lastUpdated: payload.updatedAt
+            )
+            metaCache = meta
         }
     }
 
@@ -631,15 +735,21 @@ actor EncryptedVaultIndex {
         )
 
         do {
-            let encodedJSON = try encoder.encode(payload)
-            let sealedBox = try AES.GCM.seal(encodedJSON, using: key)
+            var encodedJSON = try encoder.encode(payload)
+            defer { RcloneCryptEngine.zeroData(&encodedJSON) }
+            let sealedBox = try AES.GCM.seal(encodedJSON, using: key, authenticating: Self.v2FileMagic)
             guard let combined = sealedBox.combined else {
                 AppLogger.shared.error("VaultIndex", "AES-GCM combined output unexpectedly nil for profile \(profileID.uuidString)")
                 return
             }
 
+            var fileData = Data()
+            fileData.reserveCapacity(Self.v2FileMagic.count + combined.count)
+            fileData.append(Self.v2FileMagic)
+            fileData.append(combined)
+
             var targetURL = profileFileURL(for: profileID)
-            try combined.write(
+            try fileData.write(
                 to: targetURL,
                 options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
             )

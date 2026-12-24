@@ -20,6 +20,7 @@ struct QuickLookPreviewSheet: View {
     @State private var cryptProgress: Double = 0
     @State private var cryptBytesWritten: Int64 = 0
     @State private var cryptTotalBytes: Int64 = 0
+    @State private var ephemeralCryptURL: URL?
 
     init(
         server: ServerConfig,
@@ -121,38 +122,45 @@ struct QuickLookPreviewSheet: View {
         loadTask = nil
         isDecryptingCrypt = false
         downloader.cancel()
+        cleanupEphemeralCryptFile()
+    }
+
+    private func cleanupEphemeralCryptFile() {
+        if let url = ephemeralCryptURL {
+            PreviewFileCache.shared.removeEphemeralFile(at: url)
+            ephemeralCryptURL = nil
+        }
     }
 
     private func startLoading() async {
         errorMessage = nil
         if let provided = localFileURL ?? OfflineManager.shared.localURL(serverID: server.id, path: filePath) {
+            cleanupEphemeralCryptFile()
             localURL = provided
             return
         }
 
+        let safeFilename = PreviewFileCache.sanitizeFilename(object.name)
         let cacheKey = "\(server.id.uuidString)|\(filePath)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
 
-        // Direct rclone Crypt decryption into PreviewFileCache when inside a Crypt drive.
+        // Direct rclone Crypt decryption into an ephemeral crypt-tmp file (never persistent PreviewFileCache).
         if directURLOverride == nil, let ctx = appState.cryptContext(for: server, path: filePath) {
-            if let cached = PreviewFileCache.shared.cachedFileURL(key: cacheKey, originalFilename: object.name) {
-                localURL = cached
-                return
-            }
+            cleanupEphemeralCryptFile()
             isDecryptingCrypt = true
             cryptProgress = 0
             cryptBytesWritten = 0
             cryptTotalBytes = max(0, object.size)
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("ol_crypt_ql_\(UUID().uuidString)_\(object.name)")
-            let filename = object.name
             let throttle = ProgressThrottle(minInterval: 0.12)
+            var tempURL: URL?
             do {
+                let ephemeralURL = try PreviewFileCache.shared.makeEphemeralCryptURL(fileName: safeFilename)
+                tempURL = ephemeralURL
                 _ = try await CryptLocalProxyServer.shared.downloadDecryptedToFile(
                     server: ctx.server,
                     adminToken: ctx.adminToken,
                     virtualPath: filePath,
-                    filename: filename,
-                    destinationURL: tempURL,
+                    filename: safeFilename,
+                    destinationURL: ephemeralURL,
                     profile: ctx.profile,
                     password: ctx.password,
                     salt: ctx.salt,
@@ -169,21 +177,19 @@ struct QuickLookPreviewSheet: View {
                     }
                 )
                 guard !Task.isCancelled else {
-                    try? FileManager.default.removeItem(at: tempURL)
+                    PreviewFileCache.shared.removeEphemeralFile(at: ephemeralURL)
                     isDecryptingCrypt = false
                     return
                 }
-                let stored = try await Task.detached(priority: .utility) {
-                    try PreviewFileCache.shared.storeDownloadedTempFile(tempURL, key: cacheKey, originalFilename: filename)
-                }.value
                 isDecryptingCrypt = false
-                guard !Task.isCancelled else { return }
-                localURL = stored
+                cleanupEphemeralCryptFile()
+                ephemeralCryptURL = ephemeralURL
+                localURL = ephemeralURL
             } catch is CancellationError {
-                try? FileManager.default.removeItem(at: tempURL)
+                PreviewFileCache.shared.removeEphemeralFile(at: tempURL)
                 isDecryptingCrypt = false
             } catch {
-                try? FileManager.default.removeItem(at: tempURL)
+                PreviewFileCache.shared.removeEphemeralFile(at: tempURL)
                 isDecryptingCrypt = false
                 if !Task.isCancelled {
                     errorMessage = "解密下载失败：\(error.localizedDescription)"
@@ -214,7 +220,7 @@ struct QuickLookPreviewSheet: View {
         }
         downloader.fetch(
             key: cacheKey,
-            originalFilename: object.name,
+            originalFilename: safeFilename,
             url: url,
             serverBase: baseURL,
             token: appState.token(for: server)

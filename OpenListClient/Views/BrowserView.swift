@@ -1140,16 +1140,19 @@ struct BrowserView: View {
 
     @ViewBuilder
     private func itemContextMenu(for item: OpenListObject, itemPath: String) -> some View {
+        let isCryptItem = appState.cryptContext(for: server, path: itemPath) != nil
         if item.isVideo {
             Button {
                 openVideoInBuiltInPlayer(item)
             } label: {
                 Label("内置播放器播放", systemImage: "play.fill")
             }
-            Menu("外部播放器打开") {
-                ForEach(ExternalPlayerApp.allCases.filter { $0 != .system }) { playerApp in
-                    Button(playerApp.displayName) {
-                        Task { await openInExternalPlayer(item: item, itemPath: itemPath, app: playerApp) }
+            if !isCryptItem {
+                Menu("外部播放器打开") {
+                    ForEach(ExternalPlayerApp.allCases.filter { $0 != .system }) { playerApp in
+                        Button(playerApp.displayName) {
+                            Task { await openInExternalPlayer(item: item, itemPath: itemPath, app: playerApp) }
+                        }
                     }
                 }
             }
@@ -1214,10 +1217,12 @@ struct BrowserView: View {
                 Label("重新生成封面", systemImage: "arrow.triangle.2.circlepath")
             }
         }
-        Button {
-            Task { await copyDirectLink(item: item, itemPath: itemPath) }
-        } label: {
-            Label("复制直链", systemImage: "doc.on.doc")
+        if !isCryptItem {
+            Button {
+                Task { await copyDirectLink(item: item, itemPath: itemPath) }
+            } label: {
+                Label("复制直链", systemImage: "doc.on.doc")
+            }
         }
         if canWrite {
             Divider()
@@ -1249,7 +1254,7 @@ struct BrowserView: View {
         if item.isImage {
             openImageInGallery(item)
         } else if item.isVideo {
-            if appState.preferredPlayer == .system {
+            if appState.preferredPlayer == .system || appState.cryptContext(for: server, path: itemPath) != nil {
                 openVideoInBuiltInPlayer(item)
             } else {
                 Task { await openInExternalPlayer(item: item, itemPath: itemPath, app: appState.preferredPlayer) }
@@ -1393,6 +1398,10 @@ struct BrowserView: View {
     }
 
     private func openInExternalPlayer(item: OpenListObject, itemPath: String, app: ExternalPlayerApp) async {
+        if appState.cryptContext(for: server, path: itemPath) != nil {
+            actionAlertMessage = "加密盘视频仅支持在内置播放器中本地解密播放。"
+            return
+        }
         guard let url = await resolveDirectURL(item: item, itemPath: itemPath) else {
             actionAlertMessage = "无法获取该文件的直链地址。"
             return
@@ -1404,11 +1413,16 @@ struct BrowserView: View {
     }
 
     private func copyDirectLink(item: OpenListObject, itemPath: String) async {
+        if appState.cryptContext(for: server, path: itemPath) != nil {
+            actionAlertMessage = "加密盘文件不支持复制服务端直链。"
+            return
+        }
         guard let url = await resolveDirectURL(item: item, itemPath: itemPath) else {
             actionAlertMessage = "无法获取该文件的直链地址。"
             return
         }
-        UIPasteboard.general.string = url.absoluteString
+        let safeURL = PathUtils.sanitizedShareURL(url)
+        UIPasteboard.general.string = safeURL.absoluteString
         actionAlertMessage = "已复制直链到剪贴板。"
     }
 
@@ -1446,7 +1460,7 @@ struct BrowserView: View {
                 let dec = engine.decryptedObjectName(for: obj.name, isDir: obj.isDir)
                 return obj.withDecryptedName(dec)
             }
-            let title = engine.decryptedLastComponent(forRemotePath: currentPath)
+            let title = engine.decryptedLastComponent(forRemotePath: currentPath, isDir: true)
             var crumb: String? = nil
             if let rel = profile.remoteRelativePath(for: currentPath), !rel.isEmpty {
                 let decParts = rel.split(separator: "/").map { engine.decryptedObjectName(for: String($0), isDir: true) }
@@ -1613,18 +1627,29 @@ struct BrowserView: View {
         isBatchBusy = true
         defer { isBatchBusy = false }
         var lines: [String] = []
+        var skippedCryptCount = 0
         for item in selectedObjects where !item.isFolder {
             let itemPath = PathUtils.join(directory: path, name: item.wireName)
+            if appState.cryptContext(for: server, path: itemPath) != nil {
+                skippedCryptCount += 1
+                continue
+            }
             if let url = await resolveDirectURLQuietly(item: item, itemPath: itemPath) {
-                lines.append(url.absoluteString)
+                lines.append(PathUtils.sanitizedShareURL(url).absoluteString)
             }
         }
         if lines.isEmpty {
-            actionAlertMessage = "没有可复制的文件直链。"
+            actionAlertMessage = skippedCryptCount > 0
+                ? "加密盘文件不支持复制服务端直链。"
+                : "没有可复制的文件直链。"
         } else {
             UIPasteboard.general.string = lines.joined(separator: "\n")
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            actionAlertMessage = "已复制 \(lines.count) 条直链到剪贴板。"
+            if skippedCryptCount > 0 {
+                actionAlertMessage = "已复制 \(lines.count) 条直链到剪贴板（已跳过 \(skippedCryptCount) 个加密盘文件）。"
+            } else {
+                actionAlertMessage = "已复制 \(lines.count) 条直链到剪贴板。"
+            }
         }
     }
 

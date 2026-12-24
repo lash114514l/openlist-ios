@@ -72,6 +72,9 @@ int64_t rclone_crypt_decrypted_size(int64_t encrypted_size);
 /// Validates the 8-byte "RCLONE\x00\x00" magic header. Returns 1 if valid, 0 otherwise.
 int rclone_crypt_check_magic(const uint8_t *header, size_t len);
 
+/// Securely zeroes `n` bytes at `p` using volatile writes to prevent dead-store elimination.
+void rclone_crypt_secure_zero(void *p, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

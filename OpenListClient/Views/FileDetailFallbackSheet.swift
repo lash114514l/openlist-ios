@@ -16,6 +16,7 @@ struct FileDetailFallbackSheet: View {
     @State private var shareItem: ShareSheetItem?
     @State private var isPreparingShare: Bool = false
     @State private var toastMessage: String?
+    @State private var ephemeralCryptShareURL: URL?
 
     init(
         server: ServerConfig,
@@ -29,6 +30,10 @@ struct FileDetailFallbackSheet: View {
         self.object = object
         self.directURLOverride = directURLOverride
         self.localFileURL = localFileURL
+    }
+
+    private var isCryptFile: Bool {
+        directURLOverride == nil && appState.cryptContext(for: server, path: filePath) != nil
     }
 
     private var isEbook: Bool {
@@ -111,14 +116,18 @@ struct FileDetailFallbackSheet: View {
                                 .adaptiveGlassButton(prominent: false)
                             }
 
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 10) {
-                                    copyLinkButton
-                                    shareFileButton
-                                }
-                                VStack(spacing: 10) {
-                                    copyLinkButton
-                                    shareFileButton
+                            if isCryptFile {
+                                shareFileButton
+                            } else {
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 10) {
+                                        copyLinkButton
+                                        shareFileButton
+                                    }
+                                    VStack(spacing: 10) {
+                                        copyLinkButton
+                                        shareFileButton
+                                    }
                                 }
                             }
                         }
@@ -165,8 +174,13 @@ struct FileDetailFallbackSheet: View {
                     localFileURL: localFileURL
                 )
             }
-            .sheet(item: $shareItem) { item in
+            .sheet(item: $shareItem, onDismiss: {
+                cleanupEphemeralCryptShareFile()
+            }) { item in
                 ActivityShareSheet(items: item.items)
+            }
+            .onDisappear {
+                cleanupEphemeralCryptShareFile()
             }
         }
     }
@@ -221,17 +235,25 @@ struct FileDetailFallbackSheet: View {
     }
 
     private func copyLink() async {
+        guard !isCryptFile else {
+            toastMessage = "加密文件不支持复制直链。"
+            return
+        }
         guard let url = await resolveURL() else {
             toastMessage = "无法获取直链。"
             return
         }
-        UIPasteboard.general.string = url.absoluteString
+        let hadArchivePassword = PathUtils.containsArchivePassword(url)
+        let safeURL = url.isFileURL ? url : PathUtils.sanitizedShareURL(url)
+        UIPasteboard.general.string = safeURL.absoluteString
         UINotificationFeedbackGenerator().notificationOccurred(.success)
-        toastMessage = "已复制直链到剪贴板。"
+        toastMessage = hadArchivePassword
+            ? "已复制直链（已自动移除压缩包密码参数）。"
+            : "已复制直链到剪贴板。"
     }
 
     private func downloadOffline() async {
-        if let ctx = appState.cryptContext(for: server, path: filePath) {
+        if directURLOverride == nil, let ctx = appState.cryptContext(for: server, path: filePath) {
             OfflineManager.shared.enqueueCryptDirect(
                 server: server,
                 path: filePath,
@@ -272,8 +294,12 @@ struct FileDetailFallbackSheet: View {
             return
         }
 
+        let safeFilename = PreviewFileCache.sanitizeFilename(object.name)
+        let cryptCtx = (directURLOverride == nil) ? appState.cryptContext(for: server, path: filePath) : nil
         let cacheKey = "share|\(server.id.uuidString)|\(filePath)|\(object.size)|\(Int(object.modified.timeIntervalSince1970))"
-        if let cached = PreviewFileCache.shared.cachedFileURL(key: cacheKey, originalFilename: object.name),
+
+        if cryptCtx == nil,
+           let cached = PreviewFileCache.shared.cachedFileURL(key: cacheKey, originalFilename: safeFilename),
            FileManager.default.fileExists(atPath: cached.path) {
             shareItem = ShareSheetItem(items: [cached])
             return
@@ -284,27 +310,32 @@ struct FileDetailFallbackSheet: View {
         defer { isPreparingShare = false }
 
         do {
-            if let ctx = appState.cryptContext(for: server, path: filePath) {
-                let (loopbackURL, sid) = try await CryptLocalProxyServer.shared.preparePlaybackURL(
-                    server: ctx.server,
-                    adminToken: ctx.adminToken,
-                    virtualPath: filePath,
-                    filename: object.name,
-                    profile: ctx.profile,
-                    password: ctx.password,
-                    salt: ctx.salt
-                )
-                defer { CryptLocalProxyServer.shared.releaseSession(id: sid) }
-                var req = URLRequest(url: loopbackURL)
-                req.cachePolicy = .reloadIgnoringLocalCacheData
-                let (tempURL, resp) = try await URLSession.shared.download(for: req)
-                defer { try? FileManager.default.removeItem(at: tempURL) }
-                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    throw NSError(domain: "FileDetailShare", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
+            if let ctx = cryptCtx {
+                cleanupEphemeralCryptShareFile()
+                let ephemeralURL = try PreviewFileCache.shared.makeEphemeralCryptURL(fileName: safeFilename)
+                do {
+                    _ = try await CryptLocalProxyServer.shared.downloadDecryptedToFile(
+                        server: ctx.server,
+                        adminToken: ctx.adminToken,
+                        virtualPath: filePath,
+                        filename: safeFilename,
+                        destinationURL: ephemeralURL,
+                        profile: ctx.profile,
+                        password: ctx.password,
+                        salt: ctx.salt,
+                        onProgress: { _, _ in }
+                    )
+                } catch {
+                    PreviewFileCache.shared.removeEphemeralFile(at: ephemeralURL)
+                    throw error
                 }
-                let storedURL = try PreviewFileCache.shared.storeDownloadedTempFile(tempURL, key: cacheKey, originalFilename: object.name)
+                if Task.isCancelled {
+                    PreviewFileCache.shared.removeEphemeralFile(at: ephemeralURL)
+                    return
+                }
+                ephemeralCryptShareURL = ephemeralURL
                 toastMessage = nil
-                shareItem = ShareSheetItem(items: [storedURL])
+                shareItem = ShareSheetItem(items: [ephemeralURL])
                 return
             }
 
@@ -330,11 +361,20 @@ struct FileDetailFallbackSheet: View {
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 throw NSError(domain: "FileDetailShare", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
             }
-            let storedURL = try PreviewFileCache.shared.storeDownloadedTempFile(tempURL, key: cacheKey, originalFilename: object.name)
+            let storedURL = try PreviewFileCache.shared.storeDownloadedTempFile(tempURL, key: cacheKey, originalFilename: safeFilename)
             toastMessage = nil
             shareItem = ShareSheetItem(items: [storedURL])
+        } catch is CancellationError {
+            return
         } catch {
-            toastMessage = "下载分享文件失败：\(error.localizedDescription)"
+            if !Task.isCancelled {
+                toastMessage = "下载分享文件失败：\(error.localizedDescription)"
+            }
         }
+    }
+
+    private func cleanupEphemeralCryptShareFile() {
+        PreviewFileCache.shared.removeEphemeralFile(at: ephemeralCryptShareURL)
+        ephemeralCryptShareURL = nil
     }
 }

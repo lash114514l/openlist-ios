@@ -120,6 +120,11 @@ final class DiskImageCache {
         memory.setObject(image, forKey: key as NSString, cost: cost)
     }
 
+    /// Evicts all in-memory thumbnails (including memory-only Crypt thumbnails) without touching disk cache.
+    func clearMemoryCache() {
+        memory.removeAllObjects()
+    }
+
     func remove(forKey key: String) {
         memory.removeObject(forKey: key as NSString)
         ioQueue.async { [weak self] in

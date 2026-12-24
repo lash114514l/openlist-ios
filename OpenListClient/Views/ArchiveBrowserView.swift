@@ -326,6 +326,8 @@ struct ArchiveBrowserView: View {
         }
     }
 
+    /// Builds the internal `/ae` extraction URL (retaining `pass` strictly for OpenList backend fetch).
+    /// All user-facing copy/share targets must strip password query parameters via `PathUtils.sanitizedShareURL(_:)`.
     private func extractURL(forInnerPath innerPath: String) -> URL? {
         guard let base = server.baseURL else { return nil }
         let baseRaw = archiveBaseRawURL.isEmpty
@@ -337,9 +339,11 @@ struct ArchiveBrowserView: View {
         }
         var items = comps.queryItems ?? []
         items.removeAll { item in
-            item.name == "inner"
-                || (item.name == "pass" && !archivePassword.isEmpty)
-                || (item.name == "sign" && !archiveSign.isEmpty)
+            let lower = item.name.lowercased()
+            return lower == "inner"
+                || lower == "pass"
+                || lower == "archive_pass"
+                || (lower == "sign" && !archiveSign.isEmpty)
         }
         items.append(URLQueryItem(name: "inner", value: PathUtils.normalizePath(innerPath)))
         if !archivePassword.isEmpty {
@@ -532,11 +536,15 @@ private struct ComicPageLoaderView: View {
     @State private var failed: Bool = false
     @State private var reloadToken: Int = 0
 
+    private var sanitizedCacheURL: URL {
+        PathUtils.sanitizedShareURL(url)
+    }
+
     var body: some View {
         ZStack {
             if let image {
                 if zoomable {
-                    ZoomableImageView(image: image, imageIdentity: url.absoluteString, onSingleTap: onTap)
+                    ZoomableImageView(image: image, imageIdentity: sanitizedCacheURL.absoluteString, onSingleTap: onTap)
                         .ignoresSafeArea()
                 } else {
                     Image(uiImage: image)
@@ -565,8 +573,9 @@ private struct ComicPageLoaderView: View {
                     .frame(minHeight: 220)
             }
         }
-        .task(id: "\(url.absoluteString)#\(reloadToken)") {
-            if let cached = ComicPageImageCache.shared.object(forKey: url as NSURL) {
+        .task(id: "\(sanitizedCacheURL.absoluteString)#\(reloadToken)") {
+            let cacheKeyURL = sanitizedCacheURL as NSURL
+            if let cached = ComicPageImageCache.shared.object(forKey: cacheKeyURL) {
                 image = cached
                 failed = false
                 return
@@ -583,7 +592,7 @@ private struct ComicPageLoaderView: View {
                 if let decoded {
                     ComicPageImageCache.shared.setObject(
                         decoded,
-                        forKey: url as NSURL,
+                        forKey: cacheKeyURL,
                         cost: ComicPageImageCache.cost(for: decoded)
                     )
                     image = decoded

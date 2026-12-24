@@ -936,7 +936,9 @@ actor CryptFileSession {
         blockCache[index] = data
         while cacheOrder.count > maxCachedBlocks {
             let oldest = cacheOrder.removeFirst()
-            blockCache.removeValue(forKey: oldest)
+            if var evicted = blockCache.removeValue(forKey: oldest) {
+                RcloneCryptEngine.zeroData(&evicted)
+            }
         }
     }
 
@@ -944,8 +946,13 @@ actor CryptFileSession {
         // Do NOT invalidate the shared pooled HTTP/2 session; just release cached blocks and cancel prefetch.
         tailPrefetchTask?.cancel()
         tailPrefetchTask = nil
-        blockCache.removeAll()
-        cacheOrder.removeAll()
+        for key in Array(blockCache.keys) {
+            if var block = blockCache.removeValue(forKey: key) {
+                RcloneCryptEngine.zeroData(&block)
+            }
+        }
+        blockCache.removeAll(keepingCapacity: false)
+        cacheOrder.removeAll(keepingCapacity: false)
         lastFetchedEndBlock = nil
         sequentialStreak = 0
     }
@@ -987,7 +994,7 @@ actor CryptFileSession {
     }
 }
 
-/// Localhost-only (`acceptLocalOnly = true`) HTTP/1.1 Range server built on `Network.framework`
+/// Strictly loopback-only (`127.0.0.1`) HTTP/1.1 Range server built on `Network.framework`
 /// that feeds decrypted rclone Crypt byte ranges straight into `AVPlayer` with zero VPS video traffic.
 final class CryptLocalProxyServer: @unchecked Sendable {
     static let shared = CryptLocalProxyServer()
@@ -1257,6 +1264,48 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         }
     }
 
+    private func drainActiveSessionsAndConnections() -> [CryptFileSession] {
+        let activeSessions: [CryptFileSession]
+        let connections: [ActiveConnectionEntry]
+        lock.lock()
+        activeSessions = Array(sessions.values)
+        sessions.removeAll(keepingCapacity: false)
+        sessionOrder.removeAll(keepingCapacity: false)
+        connections = Array(activeConnections.values)
+        activeConnections.removeAll(keepingCapacity: false)
+        lock.unlock()
+
+        for entry in connections {
+            entry.task?.cancel()
+            entry.connection.cancel()
+        }
+        return activeSessions
+    }
+
+    /// Synchronously invalidates all active proxy sessions and connections on AppLock,
+    /// immediately preventing further localhost reads and scheduling async decrypted RAM scrubbing.
+    func scrubForAppLock() {
+        let drained = drainActiveSessionsAndConnections()
+        RcloneCryptEngine.clearCache()
+        Task.detached(priority: .userInitiated) {
+            for session in drained {
+                await session.invalidate()
+            }
+            await DirectLinkCache.shared.clearAll()
+        }
+    }
+
+    /// Cancels all active proxy connections and awaits full invalidation of all sessions
+    /// (zeroing decrypted RAM block caches) and direct-link caches.
+    func invalidateAllSessions() async {
+        let drained = drainActiveSessionsAndConnections()
+        RcloneCryptEngine.clearCache()
+        for session in drained {
+            await session.invalidate()
+        }
+        await DirectLinkCache.shared.clearAll()
+    }
+
     private func lookupSession(_ id: String) -> CryptFileSession? {
         lock.lock()
         defer { lock.unlock() }
@@ -1314,8 +1363,9 @@ final class CryptLocalProxyServer: @unchecked Sendable {
                 let params = NWParameters.tcp
                 params.acceptLocalOnly = true
                 params.allowLocalEndpointReuse = true
+                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
                 do {
-                    let nwListener = try NWListener(using: params, on: .any)
+                    let nwListener = try NWListener(using: params)
                     self.lock.lock()
                     self.listener = nwListener
                     self.lock.unlock()
@@ -1458,6 +1508,34 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             sendSimple(connection, status: "405 Method Not Allowed")
             return
         }
+
+        var hostHeaders: [String] = []
+        var rangeHeader: String?
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if key == "host" {
+                    hostHeaders.append(value)
+                } else if key == "range", rangeHeader == nil {
+                    rangeHeader = value
+                }
+            }
+        }
+
+        let activePort = lock.withLock { self.port }
+        if hostHeaders.count > 1 {
+            AppLogger.shared.warn("Crypt", "Rejected proxy request with duplicate Host headers")
+            sendSimple(connection, status: "403 Forbidden")
+            return
+        }
+        if let hostHeader = hostHeaders.first,
+           !Self.isAllowedLoopbackHost(hostHeader, expectedPort: activePort) {
+            AppLogger.shared.warn("Crypt", "Rejected proxy request with disallowed Host header: \(hostHeader)")
+            sendSimple(connection, status: "403 Forbidden")
+            return
+        }
+
         let rawTarget = String(parts[1])
         let pathOnly = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
         let pathParts = pathOnly.split(separator: "/")
@@ -1474,17 +1552,6 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         lock.withLock {
             if activeConnections[connID] != nil {
                 activeConnections[connID]?.sessionID = sessionID
-            }
-        }
-
-        var rangeHeader: String?
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                if key == "range" {
-                    rangeHeader = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    break
-                }
             }
         }
 
@@ -1517,6 +1584,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             var responseHead = "HTTP/1.1 \(isPartial ? "206 Partial Content" : "200 OK")\r\n"
             responseHead += "Content-Type: \(meta.mimeType)\r\n"
             responseHead += "Accept-Ranges: bytes\r\n"
+            responseHead += "Cache-Control: no-store\r\n"
             responseHead += "Content-Length: \(contentLength)\r\n"
             if isPartial {
                 responseHead += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
@@ -1560,15 +1628,34 @@ final class CryptLocalProxyServer: @unchecked Sendable {
         }
     }
 
+    private static func isAllowedLoopbackHost(_ rawHost: String, expectedPort: UInt16) -> Bool {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return false }
+
+        let components = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        guard components.count == 1 || components.count == 2 else { return false }
+
+        let hostPart = String(components[0])
+        guard hostPart == "127.0.0.1" || hostPart == "localhost" else { return false }
+
+        if components.count == 2 {
+            guard let parsedPort = UInt16(components[1]), parsedPort > 0 else { return false }
+            if expectedPort > 0, parsedPort != expectedPort {
+                return false
+            }
+        }
+        return true
+    }
+
     private func sendSimple(_ connection: NWConnection, status: String) {
-        let resp = "HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let resp = "HTTP/1.1 \(status)\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
             connection.cancel()
         })
     }
 
     private func sendRangeNotSatisfiable(_ connection: NWConnection, total: Int64) {
-        let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\((max(0, total)))\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nCache-Control: no-store\r\nContent-Range: bytes */\((max(0, total)))\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         connection.send(content: Data(resp.utf8), completion: .contentProcessed { _ in
             connection.cancel()
         })

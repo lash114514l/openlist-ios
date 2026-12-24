@@ -18,16 +18,18 @@ struct ResourcePolicySnapshot: Sendable, Equatable {
     let isConstrainedNetwork: Bool
     let isExpensiveNetwork: Bool
     let isOffline: Bool
-    let availableOpportunisticBytes: Int64
-    let availableImportantBytes: Int64
+    let availableOpportunisticBytes: Int64?
+    let availableImportantBytes: Int64?
 
     var isThermallyThrottled: Bool {
         thermalState == .serious || thermalState == .critical
     }
 
     var allowOpportunisticPrefetch: Bool {
-        let isCriticallyLowDisk = availableOpportunisticBytes > 0
-            && availableOpportunisticBytes < Self.prefetchDiskFloorBytes
+        let isCriticallyLowDisk: Bool = {
+            guard let freeBytes = availableOpportunisticBytes else { return false }
+            return freeBytes < Self.prefetchDiskFloorBytes
+        }()
         return !(isLowPowerMode
             || isThermallyThrottled
             || isConstrainedNetwork
@@ -60,21 +62,23 @@ struct ResourcePolicySnapshot: Sendable, Equatable {
     }
 
     var recommendedEphemeralCacheCapBytes: Int64 {
-        if availableOpportunisticBytes <= 0 {
+        guard let freeBytes = availableOpportunisticBytes else {
             return Self.unknownDiskCacheCapBytes
         }
-        if availableOpportunisticBytes < Self.lowDiskThresholdBytes {
+        if freeBytes < Self.lowDiskThresholdBytes {
             return Self.lowDiskCacheCapBytes
         }
-        if availableOpportunisticBytes < Self.moderateDiskThresholdBytes {
+        if freeBytes < Self.moderateDiskThresholdBytes {
             return Self.moderateDiskCacheCapBytes
         }
         return Self.nominalDiskCacheCapBytes
     }
 
     var statusSummary: String {
-        let isDiskTight = availableOpportunisticBytes > 0
-            && availableOpportunisticBytes < Self.moderateDiskThresholdBytes
+        let isDiskTight: Bool = {
+            guard let freeBytes = availableOpportunisticBytes else { return false }
+            return freeBytes < Self.moderateDiskThresholdBytes
+        }()
 
         var constraints: [String] = []
         if isOffline {
@@ -131,8 +135,8 @@ private final class LockedPolicyBox: @unchecked Sendable {
     typealias SnapshotChangeHandler = @Sendable (ResourcePolicySnapshot) -> Void
 
     private struct DiskHeadroom {
-        let opportunisticBytes: Int64
-        let importantBytes: Int64
+        let opportunisticBytes: Int64?
+        let importantBytes: Int64?
     }
 
     private struct ReadResult {
@@ -162,8 +166,8 @@ private final class LockedPolicyBox: @unchecked Sendable {
     private var isExpensiveNetwork: Bool = false
     private var isOffline: Bool = false
     private var hasReceivedPathUpdate: Bool = false
-    private var availableOpportunisticBytes: Int64
-    private var availableImportantBytes: Int64
+    private var availableOpportunisticBytes: Int64?
+    private var availableImportantBytes: Int64?
     private var lastDiskCheckUptime: TimeInterval
     private var isDiskRefreshInFlight: Bool = false
     private var current: ResourcePolicySnapshot
@@ -397,18 +401,18 @@ private final class LockedPolicyBox: @unchecked Sendable {
 
         for url in candidateURLs {
             if let values = try? url.resourceValues(forKeys: keys) {
-                let opportunistic = values.volumeAvailableCapacityForOpportunisticUsage ?? 0
-                let important = values.volumeAvailableCapacityForImportantUsage ?? 0
-                if opportunistic > 0 || important > 0 {
+                let opportunistic = values.volumeAvailableCapacityForOpportunisticUsage
+                let important = values.volumeAvailableCapacityForImportantUsage
+                if opportunistic != nil || important != nil {
                     return DiskHeadroom(
-                        opportunisticBytes: opportunistic,
-                        importantBytes: important
+                        opportunisticBytes: opportunistic.map { max(0, $0) },
+                        importantBytes: important.map { max(0, $0) }
                     )
                 }
             }
         }
 
-        return DiskHeadroom(opportunisticBytes: 0, importantBytes: 0)
+        return DiskHeadroom(opportunisticBytes: nil, importantBytes: nil)
     }
 }
 

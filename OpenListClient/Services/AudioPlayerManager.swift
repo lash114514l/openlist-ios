@@ -235,8 +235,10 @@ final class AudioPlayerManager: ObservableObject {
                     self.mountAndPlayAsset(url: localURL, options: [:], track: track)
                 } catch {
                     guard !Task.isCancelled, self.trackGeneration == gen, self.currentTrack?.id == trackID else { return }
-                    AppLogger.shared.warn("Audio", "Crypt direct audio failed, falling back to URL: \(error.localizedDescription)")
-                    self.mountAndPlayAsset(url: track.url, options: options, track: track)
+                    AppLogger.shared.error("Audio", "Crypt direct audio failed (fail-closed): \(error.localizedDescription)")
+                    self.isPlaying = false
+                    self.errorMessage = "加密音频解密代理启动失败，已阻止回退远端：\(error.localizedDescription)"
+                    self.updateNowPlaying()
                 }
             }
             return
@@ -262,7 +264,8 @@ final class AudioPlayerManager: ObservableObject {
                 } else if observedItem.status == .failed {
                     self.isPlaying = false
                     self.errorMessage = observedItem.error?.localizedDescription ?? "音频加载失败"
-                    AppLogger.shared.error("Audio", "Item failed title=\(track.title) err=\(self.errorMessage ?? "unknown")")
+                    let logTitle = track.cryptContext != nil ? "<crypt>" : track.title
+                    AppLogger.shared.error("Audio", "Item failed title=\(logTitle) err=\(self.errorMessage ?? "unknown")")
                     self.updateNowPlaying()
                 }
             }
@@ -319,7 +322,11 @@ final class AudioPlayerManager: ObservableObject {
             }
         }
 
-        AppLogger.shared.info("Audio", "Start track title=\(track.title) url=\(AppLogger.safeURLString(track.url))")
+        if track.cryptContext != nil {
+            AppLogger.shared.info("Audio", "Start crypt track url=\(AppLogger.safeURLString(url))")
+        } else {
+            AppLogger.shared.info("Audio", "Start track title=\(track.title) url=\(AppLogger.safeURLString(track.url))")
+        }
         player = newPlayer
         currentTime = 0
         duration = 0

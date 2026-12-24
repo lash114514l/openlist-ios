@@ -22,6 +22,7 @@ struct ServerSetupView: View {
     @State private var statusMessage: String?
     @State private var hasPopulated: Bool = false
     @State private var saveTask: Task<Void, Never>?
+    @State private var pendingCleartextURL: URL?
 
     var body: some View {
         ZStack {
@@ -75,7 +76,7 @@ struct ServerSetupView: View {
             } header: {
                 Text("服务器")
             } footer: {
-                Text("支持 HTTP / HTTPS 与反向代理子路径（如 https://example.com/openlist）。")
+                Text("公网主机默认使用 HTTPS（含自定义端口），局域网或本机地址支持 HTTP；支持反向代理子路径（如 https://example.com/openlist）。")
             }
 
             Section {
@@ -178,6 +179,33 @@ struct ServerSetupView: View {
         .onDisappear {
             saveTask?.cancel()
             saveTask = nil
+            pendingCleartextURL = nil
+        }
+        .alert(
+            "不安全的明文 HTTP 连接",
+            isPresented: Binding(
+                get: { pendingCleartextURL != nil },
+                set: { if !$0 { pendingCleartextURL = nil } }
+            )
+        ) {
+            Button("取消", role: .cancel) {
+                pendingCleartextURL = nil
+            }
+            if let httpsURL = pendingCleartextURL.flatMap(Self.upgradedHTTPSURL(from:)) {
+                Button("改用 HTTPS 连接") {
+                    pendingCleartextURL = nil
+                    baseURLString = httpsURL.absoluteString
+                    executeTestAndSave(baseURL: httpsURL)
+                }
+            }
+            Button("仍使用 HTTP 继续", role: .destructive) {
+                guard let targetURL = pendingCleartextURL else { return }
+                pendingCleartextURL = nil
+                executeTestAndSave(baseURL: targetURL)
+            }
+        } message: {
+            let host = pendingCleartextURL?.host ?? baseURLString
+            Text("您正在通过未加密的 HTTP 连接公网主机「\(host)」。继续操作将导致密码、Token 及请求数据以明文传输并面临窃听风险；同时 iOS App Transport Security (ATS) 会对公网域名强制要求 TLS（HTTPS），明文连接可能被系统拦截。确定仍要继续吗？")
         }
     }
 
@@ -196,6 +224,14 @@ struct ServerSetupView: View {
         if let savedPwd = KeychainStore.get(KeychainStore.passwordKey(serverID: editingServer.id)) {
             password = savedPwd
         }
+    }
+
+    private static func upgradedHTTPSURL(from url: URL) -> URL? {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        comps.scheme = "https"
+        return comps.url
     }
 
     private func testAndSave() {
@@ -218,6 +254,18 @@ struct ServerSetupView: View {
                 return
             }
         }
+
+        if PathUtils.isCleartextPublicURL(baseURL) {
+            pendingCleartextURL = baseURL
+            return
+        }
+
+        executeTestAndSave(baseURL: baseURL)
+    }
+
+    private func executeTestAndSave(baseURL: URL) {
+        errorMessage = nil
+        statusMessage = nil
 
         let normalizedRoot = PathUtils.normalizePath(rootPath)
         isTesting = true

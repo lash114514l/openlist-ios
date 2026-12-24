@@ -7,13 +7,154 @@ final class PreviewFileCache {
 
     private let fileManager = FileManager.default
     private let cacheDirectory: URL
+    let cryptTempDirectory: URL
     private let ioQueue = DispatchQueue(label: "com.openlistclient.previewcache", qos: .utility)
     private let maxDiskBytes: Int64 = 150 * 1024 * 1024 // 150 MB LRU
 
     private init() {
         let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
         cacheDirectory = caches.appendingPathComponent("OpenListPreviewCache", isDirectory: true)
-        try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        cryptTempDirectory = fileManager.temporaryDirectory.appendingPathComponent("OpenListCryptTmp", isDirectory: true)
+        configureProtectedDirectory(cacheDirectory)
+        // Clean any orphaned ephemeral Crypt preview files left from prior runs/crashes on launch.
+        purgeCryptTempDirectoryLocked()
+    }
+
+    private func configureProtectedDirectory(_ dir: URL) {
+        try? fileManager.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
+        try? fileManager.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: dir.path
+        )
+        var mutableDir = dir
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? mutableDir.setResourceValues(rv)
+    }
+
+    private func purgeCryptTempDirectoryLocked() {
+        try? fileManager.removeItem(at: cryptTempDirectory)
+        configureProtectedDirectory(cryptTempDirectory)
+    }
+
+    /// Extracts a safe leaf filename by stripping path separators (`/`, `\`), NUL/control characters,
+    /// and `..` traversal sequences, falling back to `"file"` when empty.
+    static func sanitizeFilename(_ rawName: String) -> String {
+        let noControlScalars = rawName.unicodeScalars.filter { scalar in
+            scalar.value >= 0x20
+                && scalar.value != 0x7F
+                && !CharacterSet.controlCharacters.contains(scalar)
+        }
+        let cleanedInput = String(String.UnicodeScalarView(noControlScalars))
+            .replacingOccurrences(of: "\\", with: "/")
+
+        let components = cleanedInput
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        guard let rawLeaf = components.last else {
+            return "file"
+        }
+        if rawLeaf == "." || rawLeaf == ".." {
+            return "file"
+        }
+
+        var leaf = rawLeaf
+            .replacingOccurrences(of: "/", with: "")
+            .replacingOccurrences(of: "\\", with: "")
+            .replacingOccurrences(of: "\0", with: "")
+        while leaf.contains("..") {
+            leaf = leaf.replacingOccurrences(of: "..", with: "")
+        }
+        leaf = leaf.trimmingCharacters(in: .whitespacesAndNewlines)
+        while leaf.hasPrefix(".") {
+            leaf.removeFirst()
+        }
+        leaf = leaf.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !leaf.isEmpty, leaf != ".", leaf != ".." else {
+            return "file"
+        }
+
+        // Guard against filesystem NAME_MAX (255 bytes) while preserving extension when possible.
+        if leaf.utf8.count > 200 {
+            let ext = PathUtils.fileExtension(of: leaf)
+            if !ext.isEmpty && ext.utf8.count <= 16 {
+                let suffix = ".\(ext)"
+                let maxStemBytes = max(1, 200 - suffix.utf8.count)
+                var stem = String(leaf.dropLast(suffix.count))
+                while stem.utf8.count > maxStemBytes, !stem.isEmpty {
+                    stem.removeLast()
+                }
+                let candidate = (stem.isEmpty ? "file" : stem) + suffix
+                return candidate
+            }
+            var truncated = leaf
+            while truncated.utf8.count > 200, !truncated.isEmpty {
+                truncated.removeLast()
+            }
+            return truncated.isEmpty ? "file" : truncated
+        }
+        return leaf
+    }
+
+    /// Creates a unique ephemeral file URL inside `cryptTempDirectory` with a sanitized leaf filename.
+    /// Decrypted Crypt previews must use this instead of the persistent LRU `OpenListPreviewCache`.
+    func makeEphemeralCryptURL(fileName: String) throws -> URL {
+        let safeLeaf = Self.sanitizeFilename(fileName)
+        return try ioQueue.sync {
+            configureProtectedDirectory(cryptTempDirectory)
+            let subDir = cryptTempDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try fileManager.createDirectory(
+                at: subDir,
+                withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            )
+            let candidate = subDir.appendingPathComponent(safeLeaf, isDirectory: false)
+            let rootPath = cryptTempDirectory.standardizedFileURL.path
+            let candidatePath = candidate.standardizedFileURL.path
+            guard candidatePath.hasPrefix(rootPath + "/") else {
+                try? fileManager.removeItem(at: subDir)
+                throw CocoaError(.fileWriteInvalidFileName)
+            }
+            return candidate
+        }
+    }
+
+    /// Alias matching Wave 0 contract naming (`makeEphemeralCryptTempFile(sanitizedName:)`).
+    func makeEphemeralCryptTempFile(sanitizedName: String) throws -> URL {
+        try makeEphemeralCryptURL(fileName: sanitizedName)
+    }
+
+    /// Removes a single ephemeral Crypt temp file (and its unique UUID parent directory if inside `cryptTempDirectory`).
+    func removeEphemeralFile(at url: URL?) {
+        guard let url else { return }
+        let rootPath = cryptTempDirectory.standardizedFileURL.path
+        let targetPath = url.standardizedFileURL.path
+        guard targetPath.hasPrefix(rootPath + "/") else { return }
+        ioQueue.sync {
+            try? fileManager.removeItem(at: url)
+            let parent = url.deletingLastPathComponent().standardizedFileURL
+            if parent.deletingLastPathComponent().standardizedFileURL.path == rootPath {
+                try? fileManager.removeItem(at: parent)
+            }
+        }
+    }
+
+    /// Convenience unlabeled overload matching Wave 0 contract naming (`removeEphemeralFile(_:)`).
+    func removeEphemeralFile(_ url: URL?) {
+        removeEphemeralFile(at: url)
+    }
+
+    /// Immediately removes all ephemeral Crypt temp files (invoked on AppLock lock, app launch, and cache clear).
+    func purgeCryptTempFiles() {
+        ioQueue.sync {
+            purgeCryptTempDirectoryLocked()
+        }
     }
 
     func cachedFileURL(key: String, originalFilename: String) -> URL? {
@@ -28,8 +169,12 @@ final class PreviewFileCache {
 
     func destinationURL(key: String, originalFilename: String) -> URL {
         let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-        let ext = PathUtils.fileExtension(of: originalFilename)
-        let safeName = ext.isEmpty ? digest : "\(digest).\(ext)"
+        let safeOriginal = Self.sanitizeFilename(originalFilename)
+        let rawExt = PathUtils.fileExtension(of: safeOriginal)
+        let safeExt = (rawExt.count <= 16 && rawExt.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) })
+            ? rawExt
+            : ""
+        let safeName = safeExt.isEmpty ? digest : "\(digest).\(safeExt)"
         return cacheDirectory.appendingPathComponent(safeName)
     }
 
@@ -37,10 +182,14 @@ final class PreviewFileCache {
         let dest = destinationURL(key: key, originalFilename: originalFilename)
         try ioQueue.sync {
             if !fileManager.fileExists(atPath: cacheDirectory.path) {
-                try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+                configureProtectedDirectory(cacheDirectory)
             }
             try? fileManager.removeItem(at: dest)
             try fileManager.moveItem(at: tempURL, to: dest)
+            try? fileManager.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: dest.path
+            )
             trimIfNeeded(excluding: dest)
         }
         return dest
@@ -67,10 +216,11 @@ final class PreviewFileCache {
     }
 
     func clearAll() {
-        ioQueue.async { [cacheDirectory] in
-            let fm = FileManager.default
-            try? fm.removeItem(at: cacheDirectory)
-            try? fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            try? self.fileManager.removeItem(at: self.cacheDirectory)
+            self.configureProtectedDirectory(self.cacheDirectory)
+            self.purgeCryptTempDirectoryLocked()
         }
     }
 

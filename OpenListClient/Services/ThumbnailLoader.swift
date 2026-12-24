@@ -355,7 +355,8 @@ final class ThumbnailLoader {
         cryptContext: CryptDirectContext?,
         siblingCover: (path: String, object: OpenListObject)? = nil
     ) async -> UIImage? {
-        if let hit = cache.image(forKey: key) {
+        let isCrypt = (cryptContext != nil)
+        if let hit = (isCrypt ? cache.memoryImage(forKey: key) : cache.image(forKey: key)) {
             return hit
         }
 
@@ -365,7 +366,7 @@ final class ThumbnailLoader {
         //    to avoid duplicate downloads and double JPEG disk writes.
         if object.isVideo, let sibling = siblingCover, sibling.object.isImage {
             let siblingKey = Self.cacheKey(serverID: serverID, path: sibling.path, object: sibling.object)
-            if let cachedSibling = cache.image(forKey: siblingKey) {
+            if let cachedSibling = (isCrypt ? cache.memoryImage(forKey: siblingKey) : cache.image(forKey: siblingKey)) {
                 cache.storeMemoryOnly(cachedSibling, forKey: key)
                 return cachedSibling
             }
@@ -388,7 +389,7 @@ final class ThumbnailLoader {
                 }
                 if let sidecarImage {
                     cache.storeMemoryOnly(sidecarImage, forKey: key)
-                    AppLogger.shared.debug("Thumb", "Sibling sidecar cover ok video=\(path)")
+                    AppLogger.shared.debug("Thumb", isCrypt ? "Crypt sibling sidecar cover ok" : "Sibling sidecar cover ok video=\(path)")
                     return sidecarImage
                 }
             }
@@ -398,40 +399,34 @@ final class ThumbnailLoader {
         let localFile = OfflineManager.localURLFast(serverID: serverID, path: path)
         if let localFile {
             if object.isImage, let img = Self.downsample(url: localFile, maxPixelSize: 640) {
-                cache.store(img, forKey: key)
-                AppLogger.shared.debug("Thumb", "Offline image thumb ok path=\(path)")
+                if isCrypt {
+                    cache.storeMemoryOnly(img, forKey: key)
+                } else {
+                    cache.store(img, forKey: key)
+                }
+                AppLogger.shared.debug("Thumb", isCrypt ? "Offline crypt image thumb ok" : "Offline image thumb ok path=\(path)")
                 return img
             }
             if object.isVideo, autoExtractVideoCover,
                let img = await extractVideoFrame(url: localFile, serverBase: serverBase, token: nil, fraction: videoThumbFraction) {
-                cache.store(img, forKey: key)
-                AppLogger.shared.debug("Thumb", "Offline video frame ok path=\(path)")
+                if isCrypt {
+                    cache.storeMemoryOnly(img, forKey: key)
+                } else {
+                    cache.store(img, forKey: key)
+                }
+                AppLogger.shared.debug("Thumb", isCrypt ? "Offline crypt video frame ok" : "Offline video frame ok path=\(path)")
                 return img
             }
         }
 
-        // 1. Try server-provided preset thumb URL first (single tiny GET — far faster than full video/image range extraction).
-        if !object.thumb.isEmpty,
-           let thumbURL = PathUtils.resolveMediaURL(object.thumb, serverBase: serverBase) {
-            if let image = await fetchDownsampledImage(
-                url: thumbURL,
-                serverBase: serverBase,
-                token: token,
-                maxPixelSize: 480
-            ) {
-                cache.store(image, forKey: key)
-                return image
-            }
-            AppLogger.shared.warn("Thumb", "Preset thumb failed path=\(path) url=\(AppLogger.safeURLString(thumbURL))")
-        }
-
-        // 1.5. Direct Crypt decrypt from Google Drive (zero VPS video/image bytes).
-        var skippedByGuardrail = false
+        // 1. Zero-VPS Direct Crypt decrypt (evaluated BEFORE remote object.thumb — IOS-CORE-14 & IOS-CORE-22).
+        //    All Crypt thumbnails are cached strictly in RAM via storeMemoryOnly and NEVER fall back to VPS URLs.
         if let ctx = cryptContext {
+            var skippedByGuardrail = false
             if object.isImage, object.size > 0 {
                 let cryptResult = await cryptImageSemaphore.withPermitIfActive { [weak self] () -> (image: UIImage?, skippedByGuardrail: Bool)? in
                     guard let self, !Task.isCancelled else { return nil }
-                    if let cachedAgain = self.cache.image(forKey: key) { return (cachedAgain, false) }
+                    if let cachedAgain = self.cache.memoryImage(forKey: key) { return (cachedAgain, false) }
                     let policy = ResourceGuardrailMonitor.currentPolicy()
 
                     // Tier 1/2: Header-first peek (<= 256 KiB = 4 ciphertext blocks)
@@ -456,7 +451,7 @@ final class ThumbnailLoader {
                             )
                         }
                         if let peeked {
-                            AppLogger.shared.debug("Thumb", "Crypt header-first peek ok path=\(path) headBytes=\(head.data.count)")
+                            AppLogger.shared.debug("Thumb", "Crypt header-first peek ok headBytes=\(head.data.count)")
                             return (peeked, false)
                         }
                     }
@@ -484,8 +479,8 @@ final class ThumbnailLoader {
                     return (Self.downsample(data: data, maxPixelSize: 480), false)
                 }
                 if let cryptImg = cryptResult?.image {
-                    cache.store(cryptImg, forKey: key)
-                    AppLogger.shared.debug("Thumb", "Crypt direct image thumb ok path=\(path)")
+                    cache.storeMemoryOnly(cryptImg, forKey: key)
+                    AppLogger.shared.debug("Thumb", "Crypt direct image thumb ok (memory-only)")
                     return cryptImg
                 }
                 if cryptResult?.skippedByGuardrail == true {
@@ -495,7 +490,7 @@ final class ThumbnailLoader {
                 if ResourceGuardrailMonitor.currentPolicy().allowAggressiveGalleryPeeking {
                     let audioResult = await cryptImageSemaphore.withPermitIfActive { [weak self] () -> (image: UIImage?, skippedByGuardrail: Bool)? in
                         guard let self, !Task.isCancelled else { return nil }
-                        if let cachedAgain = self.cache.image(forKey: key) { return (cachedAgain, false) }
+                        if let cachedAgain = self.cache.memoryImage(forKey: key) { return (cachedAgain, false) }
                         guard ResourceGuardrailMonitor.currentPolicy().allowAggressiveGalleryPeeking else {
                             return (nil, true)
                         }
@@ -519,8 +514,8 @@ final class ThumbnailLoader {
                         return (cover, false)
                     }
                     if let coverArt = audioResult?.image {
-                        cache.store(coverArt, forKey: key)
-                        AppLogger.shared.debug("Thumb", "Crypt audio cover peek ok path=\(path)")
+                        cache.storeMemoryOnly(coverArt, forKey: key)
+                        AppLogger.shared.debug("Thumb", "Crypt audio cover peek ok (memory-only)")
                         return coverArt
                     }
                     if audioResult?.skippedByGuardrail == true {
@@ -534,11 +529,11 @@ final class ThumbnailLoader {
                       Self.avExtractableVideoExtensions.contains(object.fileExtension) {
                 if !ResourceGuardrailMonitor.currentPolicy().allowAggressiveGalleryPeeking {
                     skippedByGuardrail = true
-                    AppLogger.shared.debug("Thumb", "Crypt video frame skipped by guardrail path=\(path)")
+                    AppLogger.shared.debug("Thumb", "Crypt video frame skipped by guardrail")
                 } else {
                     let videoResult = await videoExtractSemaphore.withPermitIfActive { [weak self] () -> (image: UIImage?, skippedByGuardrail: Bool)? in
                         guard let self, !Task.isCancelled else { return nil }
-                        if let cachedAgain = self.cache.image(forKey: key) { return (cachedAgain, false) }
+                        if let cachedAgain = self.cache.memoryImage(forKey: key) { return (cachedAgain, false) }
                         guard ResourceGuardrailMonitor.currentPolicy().allowAggressiveGalleryPeeking else {
                             return (nil, true)
                         }
@@ -558,8 +553,8 @@ final class ThumbnailLoader {
                         return (frame, false)
                     }
                     if let extracted = videoResult?.image {
-                        cache.store(extracted, forKey: key)
-                        AppLogger.shared.debug("Thumb", "Crypt direct video frame ok path=\(path)")
+                        cache.storeMemoryOnly(extracted, forKey: key)
+                        AppLogger.shared.debug("Thumb", "Crypt direct video frame ok (memory-only)")
                         return extracted
                     }
                     if videoResult?.skippedByGuardrail == true {
@@ -567,20 +562,33 @@ final class ThumbnailLoader {
                     }
                 }
             }
-            // Do NOT fall back to /api/fs/get + /p/ VPS proxy for Crypt files with no preset thumb
-            // (avoids extra server requests and cloud bandwidth burn).
-            if object.thumb.isEmpty {
-                if !Task.isCancelled && !skippedByGuardrail {
-                    await failureTracker.markFailed(key)
-                }
-                return nil
+
+            // Unconditionally fail closed for Crypt items: never fetch remote object.thumb,
+            // /api/fs/get, or /p/ VPS proxy regardless of whether object.thumb is populated.
+            if !Task.isCancelled && !skippedByGuardrail {
+                await failureTracker.markFailed(key)
             }
+            return nil
+        }
+
+        // 1.5. Try server-provided preset thumb URL first for non-Crypt items (single tiny GET).
+        if !object.thumb.isEmpty,
+           let thumbURL = PathUtils.resolveMediaURL(object.thumb, serverBase: serverBase) {
+            if let image = await fetchDownsampledImage(
+                url: thumbURL,
+                serverBase: serverBase,
+                token: token,
+                maxPixelSize: 480
+            ) {
+                cache.store(image, forKey: key)
+                return image
+            }
+            AppLogger.shared.warn("Thumb", "Preset thumb failed path=\(path) url=\(AppLogger.safeURLString(thumbURL))")
         }
 
         // 1.75. Non-Crypt video fast path: if we already have a signed URL and no preset thumb,
         // extract the cover directly without spending an extra /api/fs/get round-trip first.
-        if cryptContext == nil,
-           object.isVideo,
+        if object.isVideo,
            object.thumb.isEmpty,
            !object.sign.isEmpty,
            autoExtractVideoCover,
@@ -627,11 +635,8 @@ final class ThumbnailLoader {
             AppLogger.shared.warn("Thumb", "Fresh info.thumb failed path=\(path) url=\(AppLogger.safeURLString(thumbURL))")
         }
 
-        // Zero-VPS enforcement: never fall back to raw image or video downloads via VPS proxy for Crypt files.
+        // Belt-and-suspenders Zero-VPS guard (already returned above for cryptContext != nil).
         guard cryptContext == nil else {
-            if !Task.isCancelled && !skippedByGuardrail {
-                await failureTracker.markFailed(key)
-            }
             return nil
         }
 
@@ -736,15 +741,15 @@ final class ThumbnailLoader {
                     )
                     let exif = ImageMetadataParser.parse(data: data)
                     if Self.isAnimatedGIF(data: data), let animated = Self.decodeAnimatedGIF(data: data) {
-                        AppLogger.shared.info("Crypt", "Direct full GIF ok path=\(path)")
+                        AppLogger.shared.info("Crypt", "Direct full GIF ok bytes=\(data.count)")
                         return (animated, exif)
                     }
                     if let img = Self.downsample(data: data, maxPixelSize: 3200) ?? UIImage(data: data) {
-                        AppLogger.shared.info("Crypt", "Direct full image ok path=\(path) bytes=\(data.count)")
+                        AppLogger.shared.info("Crypt", "Direct full image ok bytes=\(data.count)")
                         return (img, exif)
                     }
                 } catch {
-                    AppLogger.shared.warn("Crypt", "Direct full image failed path=\(path): \(error.localizedDescription)")
+                    AppLogger.shared.warn("Crypt", "Direct full image failed: \(error.localizedDescription)")
                 }
                 // Never fall back to OpenList VPS proxy for Crypt images (preserves zero-VPS-traffic).
                 return nil

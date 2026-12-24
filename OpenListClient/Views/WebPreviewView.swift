@@ -20,6 +20,8 @@ struct WebPreviewView: View {
     @State private var showSourceSheet: Bool = false
     @State private var showShare: Bool = false
     @State private var shareURL: URL?
+    @State private var shareURLHadArchivePassword: Bool = false
+    @State private var noticeMessage: String?
     @State private var activeLoadTask: Task<Void, Never>?
 
     private let maxWebPreviewBytes: Int = 10 * 1024 * 1024
@@ -82,6 +84,20 @@ struct WebPreviewView: View {
                         .ignoresSafeArea(edges: .bottom)
                     }
                 }
+
+                if let noticeMessage {
+                    VStack {
+                        Spacer()
+                        Text(noticeMessage)
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.black.opacity(0.78), in: Capsule())
+                            .padding(.bottom, 24)
+                    }
+                    .transition(.opacity)
+                }
             }
             .navigationTitle(object.name)
             .navigationBarTitleDisplayMode(.inline)
@@ -99,8 +115,15 @@ struct WebPreviewView: View {
                         } label: {
                             Label("查看源码", systemImage: "chevron.left.forwardslash.chevron.right")
                         }
-                        if shareURL != nil {
+                        if let shareURL {
                             Button {
+                                if !shareURL.isFileURL {
+                                    let hadPassword = shareURLHadArchivePassword || PathUtils.containsArchivePassword(shareURL)
+                                    self.shareURL = PathUtils.sanitizedShareURL(shareURL)
+                                    if hadPassword {
+                                        showNotice("已移除链接中的压缩包密码参数。")
+                                    }
+                                }
                                 showShare = true
                             } label: {
                                 Label("分享链接", systemImage: "square.and.arrow.up")
@@ -122,7 +145,8 @@ struct WebPreviewView: View {
             }
             .sheet(isPresented: $showShare) {
                 if let shareURL {
-                    ActivityShareSheet(items: [shareURL])
+                    let safeURL = shareURL.isFileURL ? shareURL : PathUtils.sanitizedShareURL(shareURL)
+                    ActivityShareSheet(items: [safeURL])
                 }
             }
             .onAppear {
@@ -132,6 +156,20 @@ struct WebPreviewView: View {
             .onDisappear {
                 activeLoadTask?.cancel()
                 activeLoadTask = nil
+            }
+        }
+    }
+
+    private func showNotice(_ text: String) {
+        withAnimation {
+            noticeMessage = text
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            withAnimation {
+                if noticeMessage == text {
+                    noticeMessage = nil
+                }
             }
         }
     }
@@ -153,6 +191,7 @@ struct WebPreviewView: View {
         let maxBytes = maxWebPreviewBytes
 
         if let local = localFileURL ?? OfflineManager.shared.localURL(serverID: server.id, path: filePath) {
+            shareURLHadArchivePassword = false
             shareURL = local
             let localResult = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
                 do {
@@ -195,6 +234,7 @@ struct WebPreviewView: View {
 
         // Direct rclone Crypt decryption when inside a Crypt drive.
         if directURLOverride == nil, let ctx = appState.cryptContext(for: server, path: filePath) {
+            shareURLHadArchivePassword = false
             shareURL = nil
             baseURLForRelativeAssets = nil
             do {
@@ -251,7 +291,8 @@ struct WebPreviewView: View {
             errorMessage = "无法解析文件地址。"
             return
         }
-        shareURL = url
+        shareURLHadArchivePassword = PathUtils.containsArchivePassword(url)
+        shareURL = PathUtils.sanitizedShareURL(url)
         baseURLForRelativeAssets = nil
 
         do {
@@ -286,6 +327,16 @@ private struct SandboxedWebView: UIViewRepresentable {
     let baseURL: URL?
     let allowJavaScript: Bool
 
+    private static let blockNetworkRuleIdentifier = "openlist.sandboxedWebPreview.blockRemoteNetwork.v2"
+    // WebKit Content Blocker regexes do not support `|` alternation; use explicit scheme rules.
+    private static let blockNetworkRuleJSON = """
+    [
+      {"trigger":{"url-filter":"^https?://.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":"^wss?://.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":"^ftp://.*"},"action":{"type":"block"}}
+    ]
+    """
+
     func makeCoordinator() -> Coordinator {
         Coordinator()
     }
@@ -301,22 +352,26 @@ private struct SandboxedWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .systemBackground
+
+        installNetworkBlockingRules(on: webView, coordinator: context.coordinator)
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         if context.coordinator.lastContent == content
             && context.coordinator.lastIsSVG == isSVG
-            && context.coordinator.lastBaseURL == baseURL {
+            && context.coordinator.lastBaseURL == baseURL
+            && context.coordinator.lastAllowJavaScript == allowJavaScript {
             return
         }
         context.coordinator.lastContent = content
         context.coordinator.lastIsSVG = isSVG
         context.coordinator.lastBaseURL = baseURL
+        context.coordinator.lastAllowJavaScript = allowJavaScript
 
-        let html: String
+        let rawHTML: String
         if isSVG {
-            html = """
+            rawHTML = """
             <!doctype html>
             <html>
             <head><meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=5.0"></head>
@@ -326,15 +381,91 @@ private struct SandboxedWebView: UIViewRepresentable {
             </html>
             """
         } else {
-            html = content
+            rawHTML = content
         }
-        webView.loadHTMLString(html, baseURL: baseURL)
+        let hardenedHTML = Self.injectStrictCSP(into: rawHTML, allowJavaScript: allowJavaScript)
+        if context.coordinator.rulesInstalled {
+            context.coordinator.pendingHTML = nil
+            webView.loadHTMLString(hardenedHTML, baseURL: nil)
+        } else {
+            context.coordinator.pendingHTML = hardenedHTML
+        }
+    }
+
+    private func installNetworkBlockingRules(on webView: WKWebView, coordinator: Coordinator) {
+        let ruleStore: WKContentRuleListStore? = WKContentRuleListStore.default()
+        guard let ruleStore else {
+            coordinator.rulesInstalled = true
+            if let html = coordinator.pendingHTML {
+                coordinator.pendingHTML = nil
+                webView.loadHTMLString(html, baseURL: nil)
+            }
+            return
+        }
+        ruleStore.compileContentRuleList(
+            forIdentifier: Self.blockNetworkRuleIdentifier,
+            encodedContentRuleList: Self.blockNetworkRuleJSON
+        ) { [weak webView, weak coordinator] ruleList, _ in
+            DispatchQueue.main.async {
+                guard let webView, let coordinator else { return }
+                if let ruleList {
+                    let controller = webView.configuration.userContentController
+                    controller.removeAllContentRuleLists()
+                    controller.add(ruleList)
+                }
+                coordinator.rulesInstalled = true
+                if let html = coordinator.pendingHTML {
+                    coordinator.pendingHTML = nil
+                    webView.loadHTMLString(html, baseURL: nil)
+                }
+            }
+        }
+    }
+
+    private static func strictCSPPolicy(allowJavaScript: Bool) -> String {
+        let scriptSrc = allowJavaScript ? "'unsafe-inline'" : "'none'"
+        return "default-src 'none'; script-src \(scriptSrc); img-src 'self' data: blob:; style-src 'unsafe-inline'; font-src data:; media-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+    }
+
+    private static func injectStrictCSP(into rawHTML: String, allowJavaScript: Bool) -> String {
+        let cspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(strictCSPPolicy(allowJavaScript: allowJavaScript))\">"
+        let nsHTML = rawHTML as NSString
+        let fullRange = NSRange(location: 0, length: nsHTML.length)
+
+        if let headRegex = try? NSRegularExpression(pattern: "<head\\b[^>]*>", options: [.caseInsensitive]),
+           let match = headRegex.firstMatch(in: rawHTML, options: [], range: fullRange) {
+            let insertionIndex = match.range.location + match.range.length
+            let mutable = NSMutableString(string: rawHTML)
+            mutable.insert(cspMeta, at: insertionIndex)
+            return mutable as String
+        }
+
+        if let htmlRegex = try? NSRegularExpression(pattern: "<html\\b[^>]*>", options: [.caseInsensitive]),
+           let match = htmlRegex.firstMatch(in: rawHTML, options: [], range: fullRange) {
+            let insertionIndex = match.range.location + match.range.length
+            let mutable = NSMutableString(string: rawHTML)
+            mutable.insert("<head>\(cspMeta)</head>", at: insertionIndex)
+            return mutable as String
+        }
+
+        if let doctypeRegex = try? NSRegularExpression(pattern: "<!doctype\\b[^>]*>", options: [.caseInsensitive]),
+           let match = doctypeRegex.firstMatch(in: rawHTML, options: [], range: fullRange) {
+            let insertionIndex = match.range.location + match.range.length
+            let mutable = NSMutableString(string: rawHTML)
+            mutable.insert("<head>\(cspMeta)</head>", at: insertionIndex)
+            return mutable as String
+        }
+
+        return "<head>\(cspMeta)</head>\n" + rawHTML
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         var lastContent: String?
         var lastIsSVG: Bool?
         var lastBaseURL: URL?
+        var lastAllowJavaScript: Bool?
+        var rulesInstalled: Bool = false
+        var pendingHTML: String?
 
         func webView(
             _ webView: WKWebView,
@@ -342,16 +473,39 @@ private struct SandboxedWebView: UIViewRepresentable {
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
             guard let url = navigationAction.request.url else {
-                decisionHandler(.allow)
+                decisionHandler(.cancel)
                 return
             }
             let scheme = url.scheme?.lowercased() ?? ""
-            if scheme == "about" || scheme == "data" {
-                decisionHandler(.allow)
+            let lowerAbs = url.absoluteString.lowercased()
+
+            // Explicitly block data:, javascript:, and file: frame navigations.
+            if scheme == "data" || scheme == "javascript" || scheme == "file" {
+                decisionHandler(.cancel)
                 return
             }
+
+            // Allow only initial loadHTMLString main-frame about:blank (and in-page anchors).
+            if scheme == "about" {
+                let isMainFrame = navigationAction.targetFrame?.isMainFrame == true
+                let isBlank = lowerAbs == "about:blank" || lowerAbs.hasPrefix("about:blank#")
+                if isMainFrame && isBlank && (navigationAction.navigationType == .other || navigationAction.navigationType == .linkActivated) {
+                    decisionHandler(.allow)
+                } else {
+                    decisionHandler(.cancel)
+                }
+                return
+            }
+
+            // Only permit explicit user-activated external http/https links to non-local hosts.
             if navigationAction.navigationType == .linkActivated,
-               (scheme == "http" || scheme == "https" || scheme == "mailto") {
+               (scheme == "http" || scheme == "https"),
+               let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !host.isEmpty,
+               host != "localhost",
+               host != "127.0.0.1",
+               host != "::1",
+               !PathUtils.isLocalOrPrivateHost(host) {
                 DispatchQueue.main.async {
                     UIApplication.shared.open(url, options: [:], completionHandler: nil)
                 }

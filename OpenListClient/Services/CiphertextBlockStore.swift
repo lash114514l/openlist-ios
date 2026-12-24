@@ -439,10 +439,11 @@ actor CiphertextBlockStore {
 
         if !meta.isPinned {
             let policy = ResourceGuardrailMonitor.currentPolicy()
-            if policy.availableOpportunisticBytes < Self.minEphemeralDiskHeadroomBytes {
+            if let freeBytes = policy.availableOpportunisticBytes,
+               freeBytes < Self.minEphemeralDiskHeadroomBytes {
                 AppLogger.shared.debug(
                     "CryptStore",
-                    "Skipping ephemeral write for \(fileKey.prefix(12)): low disk headroom (\(policy.availableOpportunisticBytes) B)"
+                    "Skipping ephemeral write for \(fileKey.prefix(12)): low disk headroom (\(freeBytes) B)"
                 )
                 return
             }

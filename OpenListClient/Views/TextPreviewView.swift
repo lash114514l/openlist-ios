@@ -26,6 +26,7 @@ struct TextPreviewView: View {
     @State private var fontSize: CGFloat = 13
     @State private var searchQuery: String = ""
     @State private var resolvedShareURL: URL?
+    @State private var shareURLHadArchivePassword: Bool = false
     @State private var showShare: Bool = false
     @State private var toastMessage: String?
     @State private var activeLoadTask: Task<Void, Never>?
@@ -162,6 +163,9 @@ struct TextPreviewView: View {
                         }
                         if resolvedShareURL != nil {
                             Button {
+                                if shareURLHadArchivePassword {
+                                    showToast("分享链接已自动移除压缩包密码参数")
+                                }
                                 showShare = true
                             } label: {
                                 Label("分享文件", systemImage: "square.and.arrow.up")
@@ -181,7 +185,7 @@ struct TextPreviewView: View {
             }
             .sheet(isPresented: $showShare) {
                 if let url = resolvedShareURL {
-                    ActivityShareSheet(items: [url])
+                    ActivityShareSheet(items: [PathUtils.sanitizedShareURL(url)])
                 }
             }
             .onAppear {
@@ -304,6 +308,7 @@ struct TextPreviewView: View {
 
         // 1. Local file (offline or cached) — chunk large files unless user opted in
         if let localURL = localFileURL ?? OfflineManager.shared.localURL(serverID: server.id, path: filePath) {
+            shareURLHadArchivePassword = false
             resolvedShareURL = localURL
             let limit = allowFullLargeFile ? nil : (directLimitBytes > 0 ? previewChunkBytes : nil)
             let directLimit = directLimitBytes
@@ -335,6 +340,7 @@ struct TextPreviewView: View {
 
         // 2. Direct rclone Crypt decryption when inside a Crypt drive.
         if directURLOverride == nil, let ctx = appState.cryptContext(for: server, path: filePath) {
+            shareURLHadArchivePassword = false
             resolvedShareURL = nil
             let useRange = !allowFullLargeFile && (object.size <= 0 || object.size > directLimitBytes)
             let maxBytes = useRange ? previewChunkBytes : 20 * 1024 * 1024
@@ -388,7 +394,8 @@ struct TextPreviewView: View {
             errorMessage = "无法解析文件地址。"
             return
         }
-        resolvedShareURL = url
+        shareURLHadArchivePassword = PathUtils.containsArchivePassword(url)
+        resolvedShareURL = PathUtils.sanitizedShareURL(url)
 
         do {
             // Also use ranged fetch when object.size is unknown (<= 0) to protect against huge files.

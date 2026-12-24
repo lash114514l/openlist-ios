@@ -64,9 +64,15 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         statusText = "正在解密下载视频..."
         beginBackgroundTask()
 
-        let ext = fileExtension.isEmpty ? "mp4" : fileExtension
-        let dst = FileManager.default.temporaryDirectory
-            .appendingPathComponent("openlist_save_\(UUID().uuidString).\(ext)")
+        let rawExt = fileExtension.isEmpty ? "mp4" : fileExtension
+        let safeTempName = PreviewFileCache.sanitizeFilename("video.\(rawExt)")
+        let dst: URL
+        do {
+            dst = try PreviewFileCache.shared.makeEphemeralCryptURL(fileName: safeTempName)
+        } catch {
+            finish(.failure(error))
+            return
+        }
         let throttle = progressThrottle
 
         cryptTask = Task { [weak self] in
@@ -96,20 +102,20 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
                     }
                 )
                 guard !Task.isCancelled else {
-                    try? FileManager.default.removeItem(at: dst)
+                    PreviewFileCache.shared.removeEphemeralFile(at: dst)
                     return
                 }
                 guard let self, self.isDownloading else {
-                    try? FileManager.default.removeItem(at: dst)
+                    PreviewFileCache.shared.removeEphemeralFile(at: dst)
                     return
                 }
-                self.saveTempVideoToPhotos(dst, validateActive: { [weak self] in
+                self.saveTempVideoToPhotos(dst, isEphemeralCrypt: true, validateActive: { [weak self] in
                     self?.isDownloading == true
                 })
             } catch is CancellationError {
-                try? FileManager.default.removeItem(at: dst)
+                PreviewFileCache.shared.removeEphemeralFile(at: dst)
             } catch {
-                try? FileManager.default.removeItem(at: dst)
+                PreviewFileCache.shared.removeEphemeralFile(at: dst)
                 guard let self, self.isDownloading else { return }
                 self.finish(.failure(error))
             }
@@ -148,10 +154,18 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
         backgroundTaskID = .invalid
     }
 
-    private func saveTempVideoToPhotos(_ dst: URL, validateActive: @escaping @MainActor () -> Bool) {
+    private nonisolated static func removeTempVideoFile(_ dst: URL, isEphemeralCrypt: Bool) {
+        if isEphemeralCrypt {
+            PreviewFileCache.shared.removeEphemeralFile(at: dst)
+        } else {
+            try? FileManager.default.removeItem(at: dst)
+        }
+    }
+
+    private func saveTempVideoToPhotos(_ dst: URL, isEphemeralCrypt: Bool = false, validateActive: @escaping @MainActor () -> Bool) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
-                try? FileManager.default.removeItem(at: dst)
+                Self.removeTempVideoFile(dst, isEphemeralCrypt: isEphemeralCrypt)
                 let err = NSError(
                     domain: "OpenListClient",
                     code: 1,
@@ -166,13 +180,13 @@ private final class VideoDownloadSaver: NSObject, ObservableObject, URLSessionDo
 
             Task { @MainActor [weak self] in
                 guard let self, validateActive() else {
-                    try? FileManager.default.removeItem(at: dst)
+                    Self.removeTempVideoFile(dst, isEphemeralCrypt: isEphemeralCrypt)
                     return
                 }
                 PHPhotoLibrary.shared().performChanges({
                     PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: dst)
                 }) { success, error in
-                    try? FileManager.default.removeItem(at: dst)
+                    Self.removeTempVideoFile(dst, isEphemeralCrypt: isEphemeralCrypt)
                     Task { @MainActor [weak self] in
                         guard let self, validateActive() else { return }
                         if success {
@@ -293,6 +307,7 @@ private final class VideoPlayerController: ObservableObject {
     @Published var errorMessage: String?
     @Published var streamURL: URL?
     @Published var remoteShareURL: URL?
+    @Published var isCryptItem: Bool = false
     @Published var provider: String = ""
     @Published var relatedFiles: [OpenListObject] = []
     @Published var resumedFromSeconds: Double?
@@ -338,6 +353,10 @@ private final class VideoPlayerController: ObservableObject {
     private var currentServer: ServerConfig?
     private weak var appState: AppState?
 
+    private var loggedCurrentPath: String {
+        isCryptItem ? "<crypt-redacted>" : currentPath
+    }
+
     func configure(appState: AppState) {
         self.appState = appState
     }
@@ -352,7 +371,10 @@ private final class VideoPlayerController: ObservableObject {
         currentDirectory = directoryPath
         currentObject = object
         let itemPath = PathUtils.join(directory: directoryPath, name: object.wireName)
+        let cryptCtx = appState?.cryptContext(for: server, path: itemPath)
+        let loggedPath = (cryptCtx != nil) ? "<crypt-redacted>" : itemPath
         currentPath = itemPath
+        isCryptItem = (cryptCtx != nil)
 
         isLoading = true
         isTryingTranscode = false
@@ -386,8 +408,43 @@ private final class VideoPlayerController: ObservableObject {
         if let localFileURL = OfflineManager.shared.localURL(serverID: server.id, path: itemPath) {
             provider = "离线缓存"
             streamURL = localFileURL
-            AppLogger.shared.info("Video", "Play offline file path=\(itemPath)")
+            AppLogger.shared.info("Video", "Play offline file path=\(loggedPath)")
             startPlayback(url: localFileURL, server: server, itemPath: itemPath, object: object, forceRestart: forceRestart, isTranscode: false)
+            return
+        }
+
+        // Crypt-first fail-closed path BEFORE any api.getFile call (never leaks VPS URL or falls back to cleartext proxy).
+        if let ctx = cryptCtx {
+            remoteShareURL = nil
+            relatedFiles = []
+            subtitleFiles = []
+            do {
+                let (loopbackURL, sid) = try await CryptLocalProxyServer.shared.preparePlaybackURL(
+                    server: ctx.server,
+                    adminToken: ctx.adminToken,
+                    virtualPath: itemPath,
+                    filename: object.name,
+                    profile: ctx.profile,
+                    password: ctx.password,
+                    salt: ctx.salt
+                )
+                guard gen == loadGeneration, !Task.isCancelled else {
+                    CryptLocalProxyServer.shared.releaseSession(id: sid)
+                    return
+                }
+                activeCryptSessionID = sid
+                provider = "Crypt 直连本地解密"
+                streamURL = loopbackURL
+                AppLogger.shared.info("Video", "Start Crypt direct playback path=<crypt-redacted>")
+                startPlayback(url: loopbackURL, server: server, itemPath: itemPath, object: object, forceRestart: forceRestart, isTranscode: false)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard gen == loadGeneration else { return }
+                isLoading = false
+                errorMessage = "本地加密解密播放失败（已禁用明文回退）：\(error.localizedDescription)"
+                AppLogger.shared.error("Crypt", "Direct decrypt failed (fail-closed) path=<crypt-redacted>: \(error.localizedDescription)")
+            }
             return
         }
 
@@ -436,42 +493,10 @@ private final class VideoPlayerController: ObservableObject {
         }
         remoteShareURL = resolvedURL
 
-        // Prefer on-device rclone Crypt direct decrypt (bypasses VPS/Cloudflare video traffic!)
-        if let ctx = appState?.cryptContext(for: server, path: itemPath) {
-            do {
-                let (loopbackURL, sid) = try await CryptLocalProxyServer.shared.preparePlaybackURL(
-                    server: ctx.server,
-                    adminToken: ctx.adminToken,
-                    virtualPath: itemPath,
-                    filename: enrichedObject.name,
-                    profile: ctx.profile,
-                    password: ctx.password,
-                    salt: ctx.salt
-                )
-                guard gen == loadGeneration, !Task.isCancelled else {
-                    CryptLocalProxyServer.shared.releaseSession(id: sid)
-                    return
-                }
-                activeCryptSessionID = sid
-                provider = "Crypt 直连本地解密"
-                streamURL = loopbackURL
-                AppLogger.shared.info("Video", "Start Crypt direct playback path=\(itemPath)")
-                startPlayback(url: loopbackURL, server: server, itemPath: itemPath, object: enrichedObject, forceRestart: forceRestart, isTranscode: false)
-                if appState?.autoLoadSubtitles == true, let firstSub = subtitleFiles.first {
-                    subtitleTask = Task { [weak self] in
-                        await self?.selectSubtitle(firstSub)
-                    }
-                }
-                return
-            } catch {
-                AppLogger.shared.warn("Crypt", "Direct decrypt unavailable, falling back to server proxy: \(error.localizedDescription)")
-            }
-        }
-
         guard let url = resolvedURL else {
             isLoading = false
             errorMessage = "无法解析视频播放地址。"
-            AppLogger.shared.error("Video", "Failed to resolve URL path=\(itemPath)")
+            AppLogger.shared.error("Video", "Failed to resolve URL path=\(loggedPath)")
             return
         }
 
@@ -483,7 +508,7 @@ private final class VideoPlayerController: ObservableObject {
         )
         guard gen == loadGeneration, !Task.isCancelled else { return }
 
-        AppLogger.shared.info("Video", "Start playback path=\(itemPath) provider=\(fetchedProvider) rangeProbe=\(probe.firstStatus.map(String.init) ?? "nil")->\(probe.finalStatus.map(String.init) ?? "nil") url=\(AppLogger.safeURLString(url))")
+        AppLogger.shared.info("Video", "Start playback path=\(loggedPath) provider=\(fetchedProvider) rangeProbe=\(probe.firstStatus.map(String.init) ?? "nil")->\(probe.finalStatus.map(String.init) ?? "nil") url=\(AppLogger.safeURLString(url))")
         streamURL = url
         startPlayback(url: url, server: server, itemPath: itemPath, object: enrichedObject, forceRestart: forceRestart, isTranscode: false)
 
@@ -500,6 +525,12 @@ private final class VideoPlayerController: ObservableObject {
               let baseURL = server.baseURL,
               let api = appState?.api(for: server),
               !isTryingTranscode else {
+            return
+        }
+        if isCryptItem || appState?.cryptContext(for: server, path: currentPath) != nil {
+            isTryingTranscode = false
+            isLoading = false
+            errorMessage = "加密视频不支持服务端云端转码。"
             return
         }
         let gen = loadGeneration
@@ -556,13 +587,35 @@ private final class VideoPlayerController: ObservableObject {
             activeSubtitleText = nil
             return
         }
-        guard let server = currentServer,
-              let baseURL = server.baseURL,
+        guard let server = currentServer else { return }
+        let gen = loadGeneration
+        let subPath = PathUtils.join(directory: currentDirectory, name: subtitle.wireName)
+
+        if let ctx = appState?.cryptContext(for: server, path: subPath) {
+            guard let data = try? await CryptLocalProxyServer.shared.fetchDecryptedData(
+                server: ctx.server,
+                adminToken: ctx.adminToken,
+                virtualPath: subPath,
+                filename: subtitle.name,
+                profile: ctx.profile,
+                password: ctx.password,
+                salt: ctx.salt,
+                maxBytes: 4 * 1024 * 1024
+            ) else { return }
+            guard gen == loadGeneration, subGen == subtitleGeneration, !Task.isCancelled else { return }
+            let cues = SubtitleParser.parse(data: data)
+            if !cues.isEmpty {
+                selectedSubtitle = subtitle
+                subtitleCues = cues
+                updateSubtitleText()
+            }
+            return
+        }
+
+        guard let baseURL = server.baseURL,
               let api = appState?.api(for: server) else {
             return
         }
-        let gen = loadGeneration
-        let subPath = PathUtils.join(directory: currentDirectory, name: subtitle.wireName)
         let folderPwd = appState?.folderPassword(serverID: server.id, path: currentDirectory) ?? ""
         var subURL: URL?
         if let info = try? await api.getFile(path: subPath, password: folderPwd),
@@ -639,6 +692,7 @@ private final class VideoPlayerController: ObservableObject {
     func teardown(saveProgress: Bool) {
         loadGeneration += 1
         subtitleGeneration += 1
+        isCryptItem = false
         teardownPlayerOnly(saveProgress: saveProgress)
         if AudioPlayerManager.shared.currentTrack == nil {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -705,7 +759,7 @@ private final class VideoPlayerController: ObservableObject {
                             }
                         }
                     }
-                    AppLogger.shared.info("Video", "Item readyToPlay path=\(self.currentPath)")
+                    AppLogger.shared.info("Video", "Item readyToPlay path=\(self.loggedCurrentPath)")
                 case .failed:
                     self.isLoading = false
                     self.pendingResumeSeconds = nil
@@ -716,9 +770,10 @@ private final class VideoPlayerController: ObservableObject {
                         }.joined(separator: " | ")
                         AppLogger.shared.error("Video", "ErrorLog \(summary)")
                     }
-                    AppLogger.shared.error("Video", "Item failed path=\(self.currentPath) domain=\(nsErr?.domain ?? "nil") code=\(nsErr?.code ?? -1) desc=\(observedItem.error?.localizedDescription ?? "unknown")")
-                    // Retry once after warming up Byte-Range if AVPlayer hit -11850 on a cold Crypt/proxy stream.
+                    AppLogger.shared.error("Video", "Item failed path=\(self.loggedCurrentPath) domain=\(nsErr?.domain ?? "nil") code=\(nsErr?.code ?? -1) desc=\(observedItem.error?.localizedDescription ?? "unknown")")
+                    // Retry once after warming up Byte-Range if AVPlayer hit -11850 on a cold non-Crypt stream.
                     if !isTranscode,
+                       !self.isCryptItem,
                        !self.hasRetriedRangeProbe,
                        url.host != "127.0.0.1",
                        nsErr?.domain == AVFoundationErrorDomain,
@@ -726,7 +781,7 @@ private final class VideoPlayerController: ObservableObject {
                        let baseURL = server.baseURL {
                         self.hasRetriedRangeProbe = true
                         let gen = self.loadGeneration
-                        AppLogger.shared.warn("Video", "Retrying playback once after -11850 Range warmup path=\(self.currentPath)")
+                        AppLogger.shared.warn("Video", "Retrying playback once after -11850 Range warmup path=\(self.loggedCurrentPath)")
                         self.isLoading = true
                         let probe = await OpenListAPI.warmUpByteRangeIfNeeded(
                             url: url,
@@ -748,13 +803,16 @@ private final class VideoPlayerController: ObservableObject {
                         return
                     }
                     if !isTranscode,
+                       !self.isCryptItem,
                        !self.hasTriedTranscodeForCurrentItem,
                        self.appState?.autoTryTranscode == true {
                         await self.tryTranscodeFallback()
                         return
                     }
                     let underlying = observedItem.error?.localizedDescription ?? "格式不支持或网络异常"
-                    self.errorMessage = "内置播放器无法播放此视频（\(underlying)）。若是 MKV/AVI/FLV 等封装，可尝试服务端转码或使用 Infuse / VLC / SenPlayer 打开。"
+                    self.errorMessage = self.isCryptItem
+                        ? "本地加密解密播放失败（\(underlying)）。加密视频可切换为 Aether 引擎或下载离线缓存后播放。"
+                        : "内置播放器无法播放此视频（\(underlying)）。若是 MKV/AVI/FLV 等封装，可尝试服务端转码或使用 Infuse / VLC / SenPlayer 打开。"
                 default:
                     break
                 }
@@ -1062,13 +1120,18 @@ private struct AVVideoPlayerView: View {
         return appState.isFavorite(serverID: server.id, path: currentPath, isFolder: obj.isFolder)
     }
 
+    private var isCurrentCrypt: Bool {
+        controller.isCryptItem || appState.cryptContext(for: server, path: currentPath) != nil
+    }
+
     private var externalShareableURL: URL? {
+        guard !isCurrentCrypt else { return nil }
         guard let url = controller.remoteShareURL ?? controller.streamURL else { return nil }
         if url.isFileURL { return nil }
         if let host = url.host?.lowercased(), host == "127.0.0.1" || host == "localhost" || host == "::1" {
             return nil
         }
-        return url
+        return PathUtils.sanitizedShareURL(url)
     }
 
     var body: some View {
@@ -1198,9 +1261,11 @@ private struct AVVideoPlayerView: View {
                                     subtitleControlSection
                                 }
 
-                                externalPlayerSection
+                                if !isCurrentCrypt {
+                                    externalPlayerSection
+                                }
 
-                                if !controller.relatedFiles.isEmpty {
+                                if !isCurrentCrypt && !controller.relatedFiles.isEmpty {
                                     relatedFilesSection
                                 }
                             }
@@ -1240,7 +1305,11 @@ private struct AVVideoPlayerView: View {
         .persistentSystemOverlays(isFullscreen ? .hidden : .automatic)
         .preferredColorScheme(.dark)
         .onAppear {
-            AppLogger.shared.info("Video", "VideoPlayerView appear dir=\(directoryPath) count=\(playlist.count) startIndex=\(startIndex) name=\(currentObject?.name ?? "nil")")
+            let isCryptAppear = appState.cryptContext(for: server, path: currentPath) != nil
+                || appState.cryptContext(for: server, path: directoryPath) != nil
+            let loggedDir = isCryptAppear ? "<crypt-redacted>" : directoryPath
+            let loggedName = isCryptAppear ? "<crypt-redacted>" : (currentObject?.name ?? "nil")
+            AppLogger.shared.info("Video", "VideoPlayerView appear dir=\(loggedDir) count=\(playlist.count) startIndex=\(startIndex) name=\(loggedName)")
             controller.configure(appState: appState)
             controller.onVideoEnded = {
                 if appState.autoPlayNext, currentIndex < playlist.count - 1 {
@@ -1274,8 +1343,9 @@ private struct AVVideoPlayerView: View {
             }
         }
         .sheet(isPresented: $showShareSheet) {
-            if let url = controller.remoteShareURL ?? controller.streamURL {
-                ActivityShareSheet(items: [url])
+            if !isCurrentCrypt, let url = controller.remoteShareURL ?? controller.streamURL {
+                let safeURL = url.isFileURL ? url : PathUtils.sanitizedShareURL(url)
+                ActivityShareSheet(items: [safeURL])
             }
         }
     }
@@ -1320,10 +1390,34 @@ private struct AVVideoPlayerView: View {
                 }
 
                 Menu {
-                    if let shareURL = controller.remoteShareURL ?? controller.streamURL {
+                    if isCurrentCrypt {
+                        if let obj = currentObject,
+                           OfflineManager.shared.localURL(serverID: server.id, path: currentPath) == nil,
+                           let ctx = appState.cryptContext(for: server, path: currentPath) {
+                            Button {
+                                OfflineManager.shared.enqueueCryptDirect(
+                                    server: server,
+                                    path: currentPath,
+                                    object: obj,
+                                    cryptContext: ctx
+                                )
+                                showToast("已加入直连解密下载队列")
+                            } label: {
+                                Label("下载离线缓存", systemImage: "arrow.down.circle.fill")
+                            }
+                            Button {
+                                saveVideoToPhotos(url: nil)
+                            } label: {
+                                Label("保存视频到相册", systemImage: "square.and.arrow.down")
+                            }
+                            .disabled(downloader.isDownloading)
+                        }
+                    } else if let shareURL = controller.remoteShareURL ?? controller.streamURL {
                         Button {
-                            UIPasteboard.general.string = shareURL.absoluteString
-                            showToast("已复制直链")
+                            let hadPassword = !shareURL.isFileURL && PathUtils.containsArchivePassword(shareURL)
+                            let safeURL = shareURL.isFileURL ? shareURL : PathUtils.sanitizedShareURL(shareURL)
+                            UIPasteboard.general.string = safeURL.absoluteString
+                            showToast(hadPassword ? "已复制直链（已移除压缩包密码参数）" : "已复制直链")
                         } label: {
                             Label("复制播放直链", systemImage: "doc.on.doc")
                         }
@@ -1334,24 +1428,14 @@ private struct AVVideoPlayerView: View {
                         }
                         if !controller.isUsingTranscode, let obj = currentObject, !shareURL.isFileURL {
                             Button {
-                                if let ctx = appState.cryptContext(for: server, path: currentPath) {
-                                    OfflineManager.shared.enqueueCryptDirect(
-                                        server: server,
-                                        path: currentPath,
-                                        object: obj,
-                                        cryptContext: ctx
-                                    )
-                                    showToast("已加入直连解密下载队列")
-                                } else {
-                                    OfflineManager.shared.enqueue(
-                                        server: server,
-                                        path: currentPath,
-                                        object: obj,
-                                        remoteURL: shareURL,
-                                        token: appState.token(for: server)
-                                    )
-                                    showToast("已加入离线下载队列")
-                                }
+                                OfflineManager.shared.enqueue(
+                                    server: server,
+                                    path: currentPath,
+                                    object: obj,
+                                    remoteURL: shareURL,
+                                    token: appState.token(for: server)
+                                )
+                                showToast("已加入离线下载队列")
                             } label: {
                                 Label("下载离线缓存", systemImage: "arrow.down.circle.fill")
                             }
@@ -1375,11 +1459,13 @@ private struct AVVideoPlayerView: View {
                             Label("切换为 AetherEngine 增强引擎", systemImage: "bolt.shield.fill")
                         }
                     }
-                    Button {
-                        activeTranscodeTask?.cancel()
-                        activeTranscodeTask = Task { await controller.tryTranscodeFallback() }
-                    } label: {
-                        Label("尝试服务端 HLS 转码", systemImage: "wand.and.stars")
+                    if !isCurrentCrypt {
+                        Button {
+                            activeTranscodeTask?.cancel()
+                            activeTranscodeTask = Task { await controller.tryTranscodeFallback() }
+                        } label: {
+                            Label("尝试服务端 HLS 转码", systemImage: "wand.and.stars")
+                        }
                     }
                     Button {
                         useSystemPlayer.toggle()
@@ -1673,14 +1759,17 @@ private struct AVVideoPlayerView: View {
                     }
                     Spacer()
                     Button("复制") {
+                        guard !isCurrentCrypt else { return }
                         if let base = server.baseURL,
                            let url = PathUtils.directDownloadURL(
                             base: base,
                             path: PathUtils.join(directory: directoryPath, name: related.wireName),
                             sign: related.sign.isEmpty ? nil : related.sign
                            ) {
-                            UIPasteboard.general.string = url.absoluteString
-                            showToast("已复制关联文件链接")
+                            let hadPassword = PathUtils.containsArchivePassword(url)
+                            let safeURL = PathUtils.sanitizedShareURL(url)
+                            UIPasteboard.general.string = safeURL.absoluteString
+                            showToast(hadPassword ? "已复制关联文件链接（已移除密码参数）" : "已复制关联文件链接")
                         }
                     }
                     .font(.caption)
@@ -1716,7 +1805,7 @@ private struct AVVideoPlayerView: View {
                         .adaptiveGlassButton(prominent: true)
                         .controlSize(.small)
                     }
-                    if !controller.isUsingTranscode {
+                    if !isCurrentCrypt && !controller.isUsingTranscode {
                         Button("云端转码") {
                             activeTranscodeTask?.cancel()
                             activeTranscodeTask = Task { await controller.tryTranscodeFallback() }
@@ -1767,8 +1856,10 @@ private struct AVVideoPlayerView: View {
 
     private func openInExternalPlayer(_ playerApp: ExternalPlayerApp) {
         guard let url = externalShareableURL else {
-            if let raw = controller.remoteShareURL ?? controller.streamURL,
-               raw.isFileURL || raw.host?.lowercased() == "127.0.0.1" || raw.host?.lowercased() == "localhost" || raw.host == "::1" {
+            if isCurrentCrypt {
+                showToast("加密视频暂不支持外部播放器")
+            } else if let raw = controller.remoteShareURL ?? controller.streamURL,
+                      raw.isFileURL || raw.host?.lowercased() == "127.0.0.1" || raw.host?.lowercased() == "localhost" || raw.host == "::1" {
                 showToast("本地或加密代理流暂不支持外部播放器")
             } else {
                 showToast("直链尚未就绪")
@@ -1785,7 +1876,7 @@ private struct AVVideoPlayerView: View {
         await controller.load(server: server, directoryPath: directoryPath, object: obj)
     }
 
-    private func saveVideoToPhotos(url: URL) {
+    private func saveVideoToPhotos(url: URL?) {
         let ext = currentObject?.fileExtension ?? "mp4"
         if let ctx = appState.cryptContext(for: server, path: currentPath),
            let obj = currentObject {
@@ -1802,6 +1893,10 @@ private struct AVVideoPlayerView: View {
                     showToast("保存失败：\(error.localizedDescription)")
                 }
             }
+            return
+        }
+        guard let url else {
+            showToast("直链尚未就绪")
             return
         }
         if url.isFileURL || url.host?.lowercased() == "127.0.0.1" || url.host?.lowercased() == "localhost" || url.host == "::1" {

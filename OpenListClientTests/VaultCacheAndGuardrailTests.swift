@@ -185,8 +185,8 @@ final class VaultCacheAndGuardrailTests: XCTestCase {
             isConstrainedNetwork: false,
             isExpensiveNetwork: false,
             isOffline: false,
-            availableOpportunisticBytes: 10 * 1024 * 1024 * 1024,
-            availableImportantBytes: 10 * 1024 * 1024 * 1024
+            availableOpportunisticBytes: Int64(10) * 1024 * 1024 * 1024,
+            availableImportantBytes: Int64(10) * 1024 * 1024 * 1024
         )
         XCTAssertTrue(nominal.allowOpportunisticPrefetch)
         XCTAssertEqual(nominal.recommendedReadAheadBlocks, 32)
@@ -198,8 +198,8 @@ final class VaultCacheAndGuardrailTests: XCTestCase {
             isConstrainedNetwork: false,
             isExpensiveNetwork: true,
             isOffline: false,
-            availableOpportunisticBytes: 10 * 1024 * 1024 * 1024,
-            availableImportantBytes: 10 * 1024 * 1024 * 1024
+            availableOpportunisticBytes: Int64(10) * 1024 * 1024 * 1024,
+            availableImportantBytes: Int64(10) * 1024 * 1024 * 1024
         )
         XCTAssertTrue(cellular.allowOpportunisticPrefetch)
         XCTAssertEqual(cellular.recommendedReadAheadBlocks, 16)
@@ -211,8 +211,8 @@ final class VaultCacheAndGuardrailTests: XCTestCase {
             isConstrainedNetwork: false,
             isExpensiveNetwork: false,
             isOffline: false,
-            availableOpportunisticBytes: 100 * 1024 * 1024,
-            availableImportantBytes: 100 * 1024 * 1024
+            availableOpportunisticBytes: Int64(100) * 1024 * 1024,
+            availableImportantBytes: Int64(100) * 1024 * 1024
         )
         XCTAssertFalse(throttled.allowOpportunisticPrefetch)
         XCTAssertFalse(throttled.allowAggressiveGalleryPeeking)

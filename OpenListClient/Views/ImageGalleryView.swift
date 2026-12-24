@@ -52,6 +52,14 @@ struct ImageGalleryView: View {
         return PathUtils.join(directory: directoryPath, name: obj.wireName)
     }
 
+    private var isCurrentCrypt: Bool {
+        isCryptPath(currentPath)
+    }
+
+    private func isCryptPath(_ path: String) -> Bool {
+        appState.cryptContext(for: server, path: path) != nil
+    }
+
     private var dragOffsetY: CGFloat {
         currentPageZoomed ? 0 : verticalDismissDrag.offsetY
     }
@@ -158,7 +166,10 @@ struct ImageGalleryView: View {
         .preferredColorScheme(.dark)
         .statusBarHidden(!showHUD)
         .onAppear {
-            AppLogger.shared.info("Gallery", "ImageGalleryView appear dir=\(directoryPath) count=\(images.count) startIndex=\(startIndex) name=\(currentObject?.name ?? "nil")")
+            let isCrypt = isCryptPath(currentPath) || isCryptPath(directoryPath)
+            let loggedDir = isCrypt ? "<crypt-redacted>" : directoryPath
+            let loggedName = isCrypt ? "<crypt-redacted>" : (currentObject?.name ?? "nil")
+            AppLogger.shared.info("Gallery", "ImageGalleryView appear dir=\(loggedDir) count=\(images.count) startIndex=\(startIndex) name=\(loggedName)")
             recordCurrentImage()
             prefetchAdjacentImages()
         }
@@ -463,29 +474,33 @@ struct ImageGalleryView: View {
                     }
                 }
 
-                Section {
-                    Button {
-                        Task {
-                            guard let base = server.baseURL else { return }
-                            var direct: URL?
-                            if let api = appState.api(for: server),
-                               let res = try? await api.getFile(
-                                path: path,
-                                password: appState.folderPassword(serverID: server.id, path: directoryPath)
-                               ),
-                               !res.rawURL.isEmpty {
-                                direct = PathUtils.resolveMediaURL(res.rawURL, serverBase: base)
+                if !isCryptPath(path) {
+                    Section {
+                        Button {
+                            Task {
+                                guard !isCryptPath(path), let base = server.baseURL else { return }
+                                var direct: URL?
+                                if let api = appState.api(for: server),
+                                   let res = try? await api.getFile(
+                                    path: path,
+                                    password: appState.folderPassword(serverID: server.id, path: directoryPath)
+                                   ),
+                                   !res.rawURL.isEmpty {
+                                    direct = PathUtils.resolveMediaURL(res.rawURL, serverBase: base)
+                                }
+                                if direct == nil {
+                                    direct = PathUtils.directDownloadURL(base: base, path: path, sign: object.sign.isEmpty ? nil : object.sign)
+                                }
+                                if let direct {
+                                    let hadPassword = PathUtils.containsArchivePassword(direct)
+                                    let safeURL = PathUtils.sanitizedShareURL(direct)
+                                    UIPasteboard.general.string = safeURL.absoluteString
+                                    showToast(hadPassword ? "已复制图片直链（已移除密码参数）" : "已复制图片直链")
+                                }
                             }
-                            if direct == nil {
-                                direct = PathUtils.directDownloadURL(base: base, path: path, sign: object.sign.isEmpty ? nil : object.sign)
-                            }
-                            if let direct {
-                                UIPasteboard.general.string = direct.absoluteString
-                                showToast("已复制图片直链")
-                            }
+                        } label: {
+                            Label("复制图片直链", systemImage: "doc.on.doc")
                         }
-                    } label: {
-                        Label("复制图片直链", systemImage: "doc.on.doc")
                     }
                 }
             }
@@ -637,10 +652,14 @@ struct ImageGalleryView: View {
             showShareSheet = true
             return
         }
+        if isCurrentCrypt {
+            showToast("加密图片尚未解密完成，请稍后再试")
+            return
+        }
         guard let base = server.baseURL, let obj = currentObject else { return }
         shareImage = nil
-        shareURL = PathUtils.directDownloadURL(base: base, path: currentPath, sign: obj.sign.isEmpty ? nil : obj.sign)
-        if shareURL != nil {
+        if let rawURL = PathUtils.directDownloadURL(base: base, path: currentPath, sign: obj.sign.isEmpty ? nil : obj.sign) {
+            shareURL = PathUtils.sanitizedShareURL(rawURL)
             showShareSheet = true
         }
     }
@@ -751,13 +770,14 @@ private struct GalleryImagePage: View {
         }
         isLoading = true
         failed = false
+        let cryptContext = appState.cryptContext(for: server, path: path)
         let payload = await ThumbnailLoader.shared.fetchFullImagePayload(
             serverBase: base,
             token: appState.token(for: server),
             path: path,
             folderPassword: appState.folderPassword(serverID: server.id, path: PathUtils.parentDirectory(of: path)),
             sign: object.sign,
-            cryptContext: appState.cryptContext(for: server, path: path)
+            cryptContext: cryptContext
         )
         guard !Task.isCancelled else { return }
         isLoading = false
@@ -766,7 +786,8 @@ private struct GalleryImagePage: View {
             onImageLoaded(payload.image, payload.exif)
         } else if previewImage == nil {
             failed = true
-            AppLogger.shared.warn("Gallery", "Full image load failed path=\(path)")
+            let loggedPath = cryptContext != nil ? "<crypt-redacted>" : path
+            AppLogger.shared.warn("Gallery", "Full image load failed path=\(loggedPath)")
         }
     }
 }

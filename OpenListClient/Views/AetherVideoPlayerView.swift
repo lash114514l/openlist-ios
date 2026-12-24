@@ -88,6 +88,7 @@ private final class AetherPlayerController: ObservableObject {
     @Published var audioPreset: AetherAudioPreset = .off
     @Published var sourceLabel: String = ""
     @Published var remoteShareURL: URL?
+    @Published var isCryptItem: Bool = false
     @Published var resumedFromSeconds: Double?
     @Published var isPiPAvailable: Bool = false
     @Published var isPiPActive: Bool = false
@@ -107,6 +108,10 @@ private final class AetherPlayerController: ObservableObject {
     private var pipController: AVPictureInPictureController?
     private var lastPiPWasSoftware: Bool = false
     private let pipDelegate = AetherPiPDelegateProxy()
+
+    private var loggedCurrentPath: String {
+        isCryptItem ? "<crypt-redacted>" : currentPath
+    }
 
     init() {
         do {
@@ -163,7 +168,7 @@ private final class AetherPlayerController: ObservableObject {
                     self.isLoading = false
                     self.isPlaying = false
                     self.errorMessage = msg
-                    AppLogger.shared.error("Aether", "Playback error path=\(self.currentPath): \(msg)")
+                    AppLogger.shared.error("Aether", "Playback error path=\(self.loggedCurrentPath): \(msg)")
                 }
             }
             .store(in: &cancellables)
@@ -292,9 +297,12 @@ private final class AetherPlayerController: ObservableObject {
         }
 
         let itemPath = PathUtils.join(directory: directoryPath, name: object.wireName)
+        let cryptCtx = appState?.cryptContext(for: server, path: itemPath)
+        let loggedPath = (cryptCtx != nil) ? "<crypt-redacted>" : itemPath
         currentServer = server
         currentPath = itemPath
         currentObject = object
+        isCryptItem = (cryptCtx != nil)
         isLoading = true
         hasFirstFrame = false
         isBuffering = false
@@ -322,7 +330,7 @@ private final class AetherPlayerController: ObservableObject {
         // 1. Offline file takes priority (zero network).
         if let localURL = OfflineManager.shared.localURL(serverID: server.id, path: itemPath) {
             sourceLabel = "离线本地"
-            AppLogger.shared.info("Aether", "Start offline playback path=\(itemPath)")
+            AppLogger.shared.info("Aether", "Start offline playback path=\(loggedPath)")
             appState?.recordHistory(server: server, path: itemPath, object: object, positionSeconds: startPosition ?? 0, durationSeconds: 0)
             do {
                 _ = try await engine.load(
@@ -355,6 +363,73 @@ private final class AetherPlayerController: ObservableObject {
             return
         }
 
+        // 2. Crypt-first fail-closed playback BEFORE any api.getFile / api.listDirectory call.
+        if let ctx = cryptCtx {
+            remoteShareURL = nil
+            relatedFiles = []
+            appState?.recordHistory(server: server, path: itemPath, object: object, positionSeconds: startPosition ?? 0, durationSeconds: 0)
+
+            guard let encEngine = await Task.detached(priority: .userInitiated, operation: {
+                RcloneCryptEngine.engine(for: ctx.profile, password: ctx.password, salt: ctx.salt)
+            }).value else {
+                guard gen == loadGeneration, !Task.isCancelled else { return }
+                isLoading = false
+                errorMessage = "无法初始化本地加密引擎，已中止播放以防止明文回退。"
+                AppLogger.shared.error("Aether", "Crypt engine init failed (fail-closed) path=<crypt-redacted>")
+                return
+            }
+            guard gen == loadGeneration, !Task.isCancelled else { return }
+            guard let encPath = encEngine.resolveEncryptedRemotePath(forPath: itemPath) else {
+                isLoading = false
+                errorMessage = "无法解析加密文件路径，已中止播放以防止明文回退。"
+                AppLogger.shared.error("Aether", "Crypt path resolution failed (fail-closed) path=<crypt-redacted>")
+                return
+            }
+
+            do {
+                let session = CryptFileSession(
+                    id: UUID().uuidString,
+                    displayName: object.name,
+                    serverBase: baseURL,
+                    adminToken: ctx.adminToken,
+                    remoteEncryptedPath: encPath,
+                    engine: encEngine
+                )
+                let meta = try await session.ensureMetadata()
+                guard gen == loadGeneration, !Task.isCancelled else {
+                    await session.invalidate()
+                    return
+                }
+                activeCryptSession = session
+                sourceLabel = "Crypt IOReader 直连"
+                let reader = CryptIOReader(session: session, plaintextSize: meta.plaintextSize)
+                // Skip remote cleartext sidecar subtitle fetches for Crypt items; embedded tracks stay active.
+                let opts = LoadOptions(
+                    prepareNativeSubtitles: true,
+                    recognizesBitmapSubtitleText: true,
+                    preferredAudioLanguages: ["zh", "chi", "zho", "en"],
+                    preferredSubtitleLanguages: (appState?.autoLoadSubtitles ?? true) ? ["zh", "chi", "zho", "en"] : [],
+                    externalSubtitles: []
+                )
+                AppLogger.shared.info("Aether", "Start Crypt IOReader playback path=<crypt-redacted> ptSize=\(meta.plaintextSize)")
+                _ = try await engine.load(source: .custom(reader, formatHint: nil), startPosition: startPosition, options: opts)
+                guard gen == loadGeneration, !Task.isCancelled else { return }
+                resumedFromSeconds = startPosition
+                engine.setRate(playbackRate)
+                refreshPiPController()
+            } catch is CancellationError {
+                releaseCryptSession()
+                return
+            } catch {
+                releaseCryptSession()
+                guard gen == loadGeneration else { return }
+                isLoading = false
+                errorMessage = "本地加密解密播放失败（已禁用明文回退）：\(error.localizedDescription)"
+                AppLogger.shared.error("Aether", "Crypt IOReader failed (fail-closed) path=<crypt-redacted>: \(error.localizedDescription)")
+            }
+            return
+        }
+
         let token = appState?.token(for: server)
         let folderPassword = appState?.folderPassword(serverID: server.id, path: directoryPath) ?? ""
         let api = OpenListAPI(baseURL: baseURL, token: token)
@@ -364,7 +439,7 @@ private final class AetherPlayerController: ObservableObject {
         do {
             info = try await api.getFile(path: itemPath, password: folderPassword)
         } catch {
-            AppLogger.shared.warn("Aether", "getFile failed path=\(itemPath): \(error.localizedDescription)")
+            AppLogger.shared.warn("Aether", "getFile failed path=\(loggedPath): \(error.localizedDescription)")
         }
         guard gen == loadGeneration, !Task.isCancelled else { return }
 
@@ -440,51 +515,6 @@ private final class AetherPlayerController: ObservableObject {
 
         appState?.recordHistory(server: server, path: itemPath, object: enriched, positionSeconds: startPosition ?? 0, durationSeconds: 0)
 
-        // 2. Prefer direct zero-loopback rclone Crypt IOReader (zero VPS video traffic!).
-        if let ctx = appState?.cryptContext(for: server, path: itemPath),
-           let encEngine = await Task.detached(priority: .userInitiated, operation: {
-               RcloneCryptEngine.engine(for: ctx.profile, password: ctx.password, salt: ctx.salt)
-           }).value,
-           let encPath = encEngine.resolveEncryptedRemotePath(forPath: itemPath) {
-            do {
-                let session = CryptFileSession(
-                    id: UUID().uuidString,
-                    displayName: enriched.name,
-                    serverBase: baseURL,
-                    adminToken: ctx.adminToken,
-                    remoteEncryptedPath: encPath,
-                    engine: encEngine
-                )
-                let meta = try await session.ensureMetadata()
-                guard gen == loadGeneration, !Task.isCancelled else {
-                    await session.invalidate()
-                    return
-                }
-                activeCryptSession = session
-                sourceLabel = "Crypt IOReader 直连"
-                let reader = CryptIOReader(session: session, plaintextSize: meta.plaintextSize)
-                let opts = LoadOptions(
-                    prepareNativeSubtitles: true,
-                    recognizesBitmapSubtitleText: true,
-                    preferredAudioLanguages: ["zh", "chi", "zho", "en"],
-                    preferredSubtitleLanguages: (appState?.autoLoadSubtitles ?? true) ? ["zh", "chi", "zho", "en"] : [],
-                    externalSubtitles: externalSubs
-                )
-                AppLogger.shared.info("Aether", "Start Crypt IOReader playback path=\(itemPath) ptSize=\(meta.plaintextSize)")
-                _ = try await engine.load(source: .custom(reader, formatHint: nil), startPosition: startPosition, options: opts)
-                guard gen == loadGeneration, !Task.isCancelled else { return }
-                resumedFromSeconds = startPosition
-                engine.setRate(playbackRate)
-                refreshPiPController()
-                return
-            } catch is CancellationError {
-                return
-            } catch {
-                releaseCryptSession()
-                AppLogger.shared.warn("Aether", "Crypt IOReader failed, falling back to remote URL: \(error.localizedDescription)")
-            }
-        }
-
         // 3. Standard authenticated HTTP/HTTPS source via AetherEngine.
         guard let url = resolvedURL else {
             isLoading = false
@@ -504,7 +534,7 @@ private final class AetherPlayerController: ObservableObject {
             preferredSubtitleLanguages: (appState?.autoLoadSubtitles ?? true) ? ["zh", "chi", "zho", "en"] : [],
             externalSubtitles: externalSubs
         )
-        AppLogger.shared.info("Aether", "Start URL playback path=\(itemPath) url=\(AppLogger.safeURLString(url))")
+        AppLogger.shared.info("Aether", "Start URL playback path=\(loggedPath) url=\(AppLogger.safeURLString(url))")
         do {
             _ = try await engine.load(url: url, startPosition: startPosition, options: opts)
             guard gen == loadGeneration, !Task.isCancelled else { return }
@@ -517,7 +547,7 @@ private final class AetherPlayerController: ObservableObject {
             guard gen == loadGeneration else { return }
             isLoading = false
             errorMessage = "播放失败：\(error.localizedDescription)"
-            AppLogger.shared.error("Aether", "URL load failed path=\(itemPath): \(error.localizedDescription)")
+            AppLogger.shared.error("Aether", "URL load failed path=\(loggedPath): \(error.localizedDescription)")
         }
     }
 
@@ -665,6 +695,7 @@ private final class AetherPlayerController: ObservableObject {
         }
         currentObject = nil
         currentPath = ""
+        isCryptItem = false
         isEndingCurrentItem = false
         lastPiPWasSoftware = false
         loadGeneration += 1
@@ -792,6 +823,10 @@ struct AetherVideoPlayerView: View {
     private var isFav: Bool {
         guard let obj = currentObject else { return false }
         return appState.isFavorite(serverID: server.id, path: currentPath, isFolder: obj.isFolder)
+    }
+
+    private var isCurrentCrypt: Bool {
+        controller.isCryptItem || appState.cryptContext(for: server, path: currentPath) != nil
     }
 
     private var formatBadgeText: String {
@@ -1050,7 +1085,11 @@ struct AetherVideoPlayerView: View {
         .persistentSystemOverlays((isFullscreen || !showControls) ? .hidden : .automatic)
         .preferredColorScheme(.dark)
         .onAppear {
-            AppLogger.shared.info("Aether", "Appear dir=\(directoryPath) count=\(playlist.count) startIndex=\(startIndex) name=\(currentObject?.name ?? "nil")")
+            let isCryptAppear = appState.cryptContext(for: server, path: currentPath) != nil
+                || appState.cryptContext(for: server, path: directoryPath) != nil
+            let loggedDir = isCryptAppear ? "<crypt-redacted>" : directoryPath
+            let loggedName = isCryptAppear ? "<crypt-redacted>" : (currentObject?.name ?? "nil")
+            AppLogger.shared.info("Aether", "Appear dir=\(loggedDir) count=\(playlist.count) startIndex=\(startIndex) name=\(loggedName)")
             if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
                let window = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first {
                 SystemVolumeController.shared.attachIfNeeded(to: window)
@@ -1095,8 +1134,9 @@ struct AetherVideoPlayerView: View {
             }
         }
         .sheet(isPresented: $showShareSheet) {
-            if let url = controller.remoteShareURL {
-                ActivityShareSheet(items: [url])
+            if !isCurrentCrypt, let url = controller.remoteShareURL {
+                let safeURL = url.isFileURL ? url : PathUtils.sanitizedShareURL(url)
+                ActivityShareSheet(items: [safeURL])
             }
         }
         .sheet(isPresented: $showPlaylistSheet) {
@@ -1413,10 +1453,23 @@ struct AetherVideoPlayerView: View {
                 }
             }
 
-            if let shareURL = controller.remoteShareURL {
+            if isCurrentCrypt {
+                if let obj = currentObject,
+                   OfflineManager.shared.localURL(serverID: server.id, path: currentPath) == nil,
+                   let ctx = appState.cryptContext(for: server, path: currentPath) {
+                    Button {
+                        OfflineManager.shared.enqueueCryptDirect(server: server, path: currentPath, object: obj, cryptContext: ctx)
+                        showToast("已加入后台直连解密下载")
+                    } label: {
+                        Label("下载离线缓存", systemImage: "arrow.down.circle")
+                    }
+                }
+            } else if let shareURL = controller.remoteShareURL {
                 Button {
-                    UIPasteboard.general.string = shareURL.absoluteString
-                    showToast("已复制直链")
+                    let hadPassword = !shareURL.isFileURL && PathUtils.containsArchivePassword(shareURL)
+                    let safeURL = shareURL.isFileURL ? shareURL : PathUtils.sanitizedShareURL(shareURL)
+                    UIPasteboard.general.string = safeURL.absoluteString
+                    showToast(hadPassword ? "已复制直链（已移除压缩包密码参数）" : "已复制直链")
                 } label: {
                     Label("复制直链", systemImage: "doc.on.doc")
                 }
@@ -1427,22 +1480,18 @@ struct AetherVideoPlayerView: View {
                 }
                 if let obj = currentObject, !shareURL.isFileURL {
                     Button {
-                        if let ctx = appState.cryptContext(for: server, path: currentPath) {
-                            OfflineManager.shared.enqueueCryptDirect(server: server, path: currentPath, object: obj, cryptContext: ctx)
-                            showToast("已加入后台直连解密下载")
-                        } else {
-                            OfflineManager.shared.enqueue(server: server, path: currentPath, object: obj, remoteURL: shareURL, token: appState.token(for: server))
-                            showToast("已加入后台离线下载")
-                        }
+                        OfflineManager.shared.enqueue(server: server, path: currentPath, object: obj, remoteURL: shareURL, token: appState.token(for: server))
+                        showToast("已加入后台离线下载")
                     } label: {
                         Label("下载离线缓存", systemImage: "arrow.down.circle")
                     }
                 }
-                if !shareURL.isFileURL, shareURL.host != "127.0.0.1", shareURL.host != "localhost" {
+                if !shareURL.isFileURL, shareURL.host != "127.0.0.1", shareURL.host != "localhost", shareURL.host != "::1" {
                     Menu {
                         ForEach(ExternalPlayerApp.allCases.filter { $0 != .system }) { playerApp in
                             Button(playerApp.displayName) {
-                                if !ExternalPlayerLauncher.open(playerApp, streamURL: shareURL) {
+                                let safeURL = PathUtils.sanitizedShareURL(shareURL)
+                                if !ExternalPlayerLauncher.open(playerApp, streamURL: safeURL) {
                                     showToast("未安装 \(playerApp.displayName) 或无法打开")
                                 }
                             }

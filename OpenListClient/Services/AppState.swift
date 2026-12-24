@@ -168,6 +168,25 @@ final class AppState: ObservableObject {
                 }
             }
         })
+
+        let scrubObserverID = AppLockManager.shared.addLockScrubObserver { [weak self] in
+            self?.clearInMemoryCredentialCaches()
+        }
+        lifecycleObserverBag.addCleanup {
+            Task { @MainActor in
+                AppLockManager.shared.removeLockScrubObserver(scrubObserverID)
+            }
+        }
+    }
+
+    /// Scrubs all in-memory credential caches (auth tokens, Crypt passwords/salts, folder passwords) on AppLock lock.
+    /// Persisted Keychain credentials reload lazily on demand after unlock.
+    func clearInMemoryCredentialCaches() {
+        tokenCache.removeAll()
+        tokenCacheLoaded.removeAll()
+        cryptPasswordCache.removeAll()
+        cryptSaltCache.removeAll()
+        folderPasswords.removeAll()
     }
 
     var activeServer: ServerConfig? {
@@ -638,6 +657,7 @@ final class AppState: ObservableObject {
 private final class LifecycleObserverBag: @unchecked Sendable {
     private let lock = NSLock()
     private var observers: [NSObjectProtocol] = []
+    private var cleanupHandlers: [@Sendable () -> Void] = []
 
     func store(_ items: [NSObjectProtocol]) {
         lock.lock()
@@ -645,13 +665,24 @@ private final class LifecycleObserverBag: @unchecked Sendable {
         lock.unlock()
     }
 
+    func addCleanup(_ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        cleanupHandlers.append(handler)
+        lock.unlock()
+    }
+
     deinit {
         lock.lock()
         let toRemove = observers
+        let handlers = cleanupHandlers
         observers.removeAll()
+        cleanupHandlers.removeAll()
         lock.unlock()
         for observer in toRemove {
             NotificationCenter.default.removeObserver(observer)
+        }
+        for handler in handlers {
+            handler()
         }
     }
 }

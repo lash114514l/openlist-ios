@@ -1,5 +1,6 @@
 import SwiftUI
 import LocalAuthentication
+import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
@@ -22,7 +23,9 @@ struct SettingsView: View {
     @State private var showClearHistoryConfirm: Bool = false
     @State private var showClearFavoritesConfirm: Bool = false
     @State private var pendingDeleteServers: [ServerConfig] = []
+    @State private var lockErrorTitle: String = "无法启用应用锁"
     @State private var lockErrorMessage: String?
+    @State private var isAuthenticatingAppLockChange: Bool = false
 
     private var appVersion: String {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -34,6 +37,8 @@ struct SettingsView: View {
         Binding(
             get: { lockManager.isEnabled },
             set: { newValue in
+                guard !isAuthenticatingAppLockChange else { return }
+                guard newValue != lockManager.isEnabled else { return }
                 if newValue {
                     let context = LAContext()
                     var err: NSError?
@@ -41,13 +46,47 @@ struct SettingsView: View {
                         lockManager.isEnabled = true
                     } else {
                         lockManager.isEnabled = false
+                        lockErrorTitle = "无法启用应用锁"
                         lockErrorMessage = err?.localizedDescription ?? "当前设备未启用锁屏密码或生物识别，无法开启应用锁。"
                     }
                 } else {
-                    lockManager.isEnabled = false
+                    authenticateToDisableAppLock()
                 }
             }
         )
+    }
+
+    private func authenticateToDisableAppLock() {
+        guard lockManager.isEnabled, !isAuthenticatingAppLockChange else { return }
+        let context = LAContext()
+        var err: NSError?
+        let policy: LAPolicy = .deviceOwnerAuthentication
+        guard context.canEvaluatePolicy(policy, error: &err) else {
+            lockErrorTitle = "无法关闭应用锁"
+            lockErrorMessage = err?.localizedDescription ?? "当前设备无法验证身份，应用锁将保持开启。"
+            return
+        }
+        isAuthenticatingAppLockChange = true
+        context.evaluatePolicy(policy, localizedReason: "验证身份以关闭 OpenList 应用锁") { success, evalError in
+            Task { @MainActor in
+                isAuthenticatingAppLockChange = false
+                if success {
+                    lockManager.isEnabled = false
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                } else {
+                    let nsError = evalError as NSError?
+                    let isUserCancelled = nsError?.domain == LAErrorDomain && (
+                        nsError?.code == LAError.userCancel.rawValue
+                        || nsError?.code == LAError.appCancel.rawValue
+                        || nsError?.code == LAError.systemCancel.rawValue
+                    )
+                    if !isUserCancelled {
+                        lockErrorTitle = "身份验证失败"
+                        lockErrorMessage = evalError?.localizedDescription ?? "未能验证身份，应用锁将保持开启。"
+                    }
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -241,6 +280,7 @@ struct SettingsView: View {
 
             Section {
                 Toggle("应用锁（生物识别 / 密码）", isOn: appLockBinding)
+                    .disabled(isAuthenticatingAppLockChange)
                 Toggle("切换后台时遮罩加密内容", isOn: $lockManager.protectSwitcherSnapshotInCrypt)
                 Toggle("锁屏隐藏加密音频标题", isOn: $lockManager.redactEncryptedNowPlaying)
                 Toggle("允许蜂窝网络离线下载", isOn: $appState.allowsCellularOfflineDownload)
@@ -426,7 +466,7 @@ struct SettingsView: View {
         )) {
             Button("确定", role: .cancel) { cacheAlertTitle = nil }
         }
-        .alert("无法启用应用锁", isPresented: Binding(
+        .alert(lockErrorTitle, isPresented: Binding(
             get: { lockErrorMessage != nil },
             set: { if !$0 { lockErrorMessage = nil } }
         )) {

@@ -13,6 +13,7 @@ struct GlobalSearchView: View {
     @State private var scopeFilter: BrowserFilter = .all
     @State private var lastExecutedAPIScope: Int?
     @State private var searchCurrentSubtreeOnly: Bool = false
+    @State private var hasInitializedScope: Bool = false
     @State private var results: [SearchResultNode] = []
     @State private var cachedFilteredResults: [SearchResultNode] = []
     @State private var localVaultResultIDs: Set<String> = []
@@ -35,6 +36,24 @@ struct GlobalSearchView: View {
 
     private var canToggleSubtree: Bool {
         PathUtils.normalizePath(startParent) != PathUtils.normalizePath(server.rootPath)
+    }
+
+    private var activeParentPath: String {
+        (canToggleSubtree && searchCurrentSubtreeOnly)
+            ? PathUtils.normalizePath(startParent)
+            : PathUtils.normalizePath(server.rootPath)
+    }
+
+    private var enabledCryptProfilesForServer: [CryptProfile] {
+        appState.cryptProfiles.filter { $0.isEnabled && $0.serverID == server.id }
+    }
+
+    private var hasEnabledCryptProfilesOnServer: Bool {
+        !enabledCryptProfilesForServer.isEmpty
+    }
+
+    private var isSearchingInsideCryptScope: Bool {
+        appState.cryptContext(for: server, path: activeParentPath) != nil
     }
 
     private func apiScope(for filter: BrowserFilter) -> Int {
@@ -64,6 +83,7 @@ struct GlobalSearchView: View {
         debounceTask?.cancel()
         debounceTask = nil
         searchGeneration += 1
+        searchCurrentSubtreeOnly = canToggleSubtree && appState.cryptContext(for: server, path: startParent) != nil
         keyword = ""
         results = []
         cachedFilteredResults = []
@@ -122,16 +142,20 @@ struct GlobalSearchView: View {
                             )
                         } else {
                             EmptyStateView(
-                                systemImage: "doc.text.magnifyingglass",
+                                systemImage: isSearchingInsideCryptScope ? "lock.shield" : "doc.text.magnifyingglass",
                                 title: "未找到匹配结果",
-                                description: "请换个关键词，或在 OpenList 后台确认已构建搜索索引。"
+                                description: isSearchingInsideCryptScope
+                                    ? "本机加密索引中未找到匹配项。请先浏览目标加密目录以建立索引，或更换关键词。"
+                                    : "请换个关键词，或在 OpenList 后台确认已构建搜索索引。"
                             )
                         }
                     } else if !hasSearched {
                         EmptyStateView(
-                            systemImage: "sparkle.magnifyingglass",
-                            title: "全站文件搜索",
-                            description: "调用 OpenList /api/fs/search 接口，支持跨目录查找视频、图片与文件夹。"
+                            systemImage: isSearchingInsideCryptScope ? "lock.shield.fill" : "sparkle.magnifyingglass",
+                            title: isSearchingInsideCryptScope ? "加密盘本地搜索" : "全站文件搜索",
+                            description: isSearchingInsideCryptScope
+                                ? "仅搜索本机加密索引（已访问过的加密盘目录），不会向服务端发送明文搜索词。"
+                                : "调用 OpenList /api/fs/search 接口检索非加密目录；加密盘文件仅在本机加密索引中搜索。"
                         )
                     } else {
                         List {
@@ -183,6 +207,13 @@ struct GlobalSearchView: View {
                 placement: showCloseButton ? .navigationBarDrawer(displayMode: .always) : .automatic,
                 prompt: "输入文件名关键词"
             )
+            .onAppear {
+                guard !hasInitializedScope else { return }
+                hasInitializedScope = true
+                if canToggleSubtree && appState.cryptContext(for: server, path: startParent) != nil {
+                    searchCurrentSubtreeOnly = true
+                }
+            }
             .onChange(of: server.id) { _, _ in
                 resetSearchState()
             }
@@ -261,11 +292,16 @@ struct GlobalSearchView: View {
     }
 
     private func copySearchResultLink(node: SearchResultNode, object: OpenListObject) async {
+        if appState.cryptContext(for: server, path: node.fullPath) != nil {
+            toastMessage = "加密盘文件不支持复制服务端直链。"
+            return
+        }
         guard let url = await resolveURL(for: node) else {
             toastMessage = "无法获取直链。"
             return
         }
-        UIPasteboard.general.string = url.absoluteString
+        let safeURL = PathUtils.sanitizedShareURL(url)
+        UIPasteboard.general.string = safeURL.absoluteString
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         toastMessage = "已复制直链到剪贴板。"
     }
@@ -320,7 +356,7 @@ struct GlobalSearchView: View {
                                 recomputeFilteredResults()
                                 let needsServerRefetch = (newScope != previousScope)
                                 let hasEnabledVault = EncryptedVaultIndex.isIndexingEnabled()
-                                    && appState.cryptProfiles.contains { $0.isEnabled && $0.serverID == server.id }
+                                    && hasEnabledCryptProfilesOnServer
                                 if hasSearched
                                     && (needsServerRefetch || (filterChanged && hasEnabledVault))
                                     && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -363,6 +399,40 @@ struct GlobalSearchView: View {
                     .padding(.vertical, 6)
                 }
             }
+
+            if isSearchingInsideCryptScope {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                        .padding(.top, 1)
+                    Text("当前范围位于加密盘内：仅搜索本机加密索引，不会向服务端 /api/fs/search 发送明文关键词。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 14)
+            } else if hasEnabledCryptProfilesOnServer {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text("隐私提示：全站远程搜索仅检索服务端非加密目录，加密盘文件仅在本机加密索引中搜索（绝不向服务端发送加密盘路径）；但全站搜索关键词仍会发送给服务端用于检索非加密目录。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 14)
+            }
         }
     }
 
@@ -379,9 +449,10 @@ struct GlobalSearchView: View {
         } else {
             let alreadyOffline = offlineManager.isDownloaded(serverID: server.id, path: fullPath)
             let isQueued = offlineManager.isDownloading(serverID: server.id, path: fullPath)
+            let isCryptItem = appState.cryptContext(for: server, path: fullPath) != nil
             Button {
                 if obj.isVideo {
-                    if appState.preferredPlayer == .system {
+                    if appState.preferredPlayer == .system || isCryptItem {
                         videoPresentation = VideoPresentation(server: server, playlist: [obj], startIndex: 0, directoryPath: node.parent)
                     } else {
                         Task { await openVideoInExternalPlayer(node: node, object: obj, app: appState.preferredPlayer) }
@@ -419,16 +490,22 @@ struct GlobalSearchView: View {
                     )
                 }
                 .disabled(alreadyOffline || isQueued)
-                Button {
-                    Task { await copySearchResultLink(node: node, object: obj) }
-                } label: {
-                    Label("复制直链", systemImage: "doc.on.doc")
+                if !isCryptItem {
+                    Button {
+                        Task { await copySearchResultLink(node: node, object: obj) }
+                    } label: {
+                        Label("复制直链", systemImage: "doc.on.doc")
+                    }
                 }
             }
         }
     }
 
     private func openVideoInExternalPlayer(node: SearchResultNode, object: OpenListObject, app: ExternalPlayerApp) async {
+        if appState.cryptContext(for: server, path: node.fullPath) != nil {
+            toastMessage = "加密盘视频仅支持在内置播放器中本地解密播放。"
+            return
+        }
         guard let url = await resolveURL(for: node) else {
             toastMessage = "无法获取该视频的直链地址。"
             return
@@ -527,7 +604,16 @@ struct GlobalSearchView: View {
     private func runSearch(reset: Bool) async {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        guard let api = appState.api(for: server) else {
+
+        let parentPath = activeParentPath
+        let isCryptScope = appState.cryptContext(for: server, path: parentPath) != nil
+
+        if isCryptScope && !reset {
+            // Local EncryptedVaultIndex returns the full ranked result set on page 1; never fall through to remote /api/fs/search.
+            return
+        }
+
+        if !isCryptScope && appState.api(for: server) == nil {
             errorMessage = "服务器地址无效。"
             return
         }
@@ -553,13 +639,11 @@ struct GlobalSearchView: View {
             }
         }
 
-        let parentPath = (canToggleSubtree && searchCurrentSubtreeOnly) ? startParent : PathUtils.normalizePath(server.rootPath)
-        let folderPassword = appState.folderPassword(serverID: server.id, path: parentPath)
         let currentScope = apiScope(for: scopeFilter)
 
         var vaultHits: [SearchResultNode] = []
         if reset {
-            let enabledProfiles = appState.cryptProfiles.filter { $0.isEnabled && $0.serverID == server.id }
+            let enabledProfiles = enabledCryptProfilesForServer
             if !enabledProfiles.isEmpty && EncryptedVaultIndex.isIndexingEnabled() {
                 var creds: [UUID: VaultProfileCredential] = [:]
                 for profile in enabledProfiles {
@@ -568,7 +652,7 @@ struct GlobalSearchView: View {
                         salt: appState.cryptSalt(for: profile.id)
                     )
                 }
-                let subtreePrefix: String? = (canToggleSubtree && searchCurrentSubtreeOnly) ? startParent : nil
+                let subtreePrefix: String? = (isCryptScope || (canToggleSubtree && searchCurrentSubtreeOnly)) ? parentPath : nil
                 vaultHits = await EncryptedVaultIndex.shared.search(
                     serverID: server.id,
                     profiles: enabledProfiles,
@@ -581,6 +665,35 @@ struct GlobalSearchView: View {
                 guard gen == searchGeneration else { return }
             }
         }
+
+        if isCryptScope {
+            if !EncryptedVaultIndex.isIndexingEnabled() {
+                errorMessage = "当前位于加密盘目录，为保护隐私已禁止向服务端发送明文搜索词。请先在「设置 → 加密盘直连本地解密」中启用本地加密索引。"
+                return
+            }
+            var seenIDs: Set<String> = []
+            var dedupedVaultHits: [SearchResultNode] = []
+            dedupedVaultHits.reserveCapacity(vaultHits.count)
+            for node in vaultHits {
+                if seenIDs.insert(node.id).inserted {
+                    dedupedVaultHits.append(node)
+                }
+            }
+            results = dedupedVaultHits
+            localVaultResultIDs = Set(dedupedVaultHits.map(\.id))
+            totalCount = Int64(dedupedVaultHits.count)
+            currentPage = 1
+            lastExecutedAPIScope = currentScope
+            errorMessage = nil
+            recomputeFilteredResults()
+            return
+        }
+
+        guard let api = appState.api(for: server) else {
+            errorMessage = "服务器地址无效。"
+            return
+        }
+        let folderPassword = appState.folderPassword(serverID: server.id, path: parentPath)
 
         do {
             let page = try await api.search(
