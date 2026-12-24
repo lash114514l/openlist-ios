@@ -90,6 +90,10 @@ class DiskImageCache(
         }
     }
 
+    fun clearMemoryCache() {
+        clearMemory()
+    }
+
     suspend fun put(key: String, bytes: ByteArray) {
         if (bytes.isEmpty()) return
         putMemoryOnly(key, bytes)

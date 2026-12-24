@@ -32,10 +32,12 @@ import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -88,20 +90,13 @@ import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import java.util.Locale
 import java.util.UUID
 
-private val cgnatRegex = Regex("^100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.")
-private val rfc1918ClassBLocalRegex = Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\.")
-private val explicitHttpsPortRegex = Regex("^[^/]+:443(/|$)")
-
 /**
- * Sanitizes and normalizes user-typed server URLs:
- * - trims whitespace and strips accidental embedded spaces/newlines
- * - converts common full-width IME punctuation (`：` / `／`)
- * - auto-prepends `http://` for LAN/localhost/Tailscale/`.local`/non-443 explicit-port hosts,
- *   and `https://` for public domains or `:443`
- * - validates through [PathUtils.normalizeServerBaseUrl]
+ * Sanitizes user-typed server URLs (trims whitespace, converts full-width IME punctuation)
+ * and delegates scheme defaulting and validation directly to [PathUtils.normalizeServerBaseUrl]
+ * so public hosts (including custom ports like `example.com:5244`) default to `https://` while
+ * verified local/private hosts default to `http://`.
  */
 private fun normalizeInputServerUrl(raw: String): String? {
     val cleaned = raw
@@ -110,27 +105,7 @@ private fun normalizeInputServerUrl(raw: String): String? {
         .replace('／', '/')
         .replace(Regex("\\s+"), "")
     if (cleaned.isEmpty()) return null
-
-    val withScheme = if (!cleaned.contains("://")) {
-        val lower = cleaned.lowercase(Locale.ROOT)
-        val hostPart = lower.substringBefore('/').substringBefore(':')
-        val looksHttpsPort = explicitHttpsPortRegex.containsMatchIn(lower)
-        val looksLocal = hostPart == "localhost" ||
-            hostPart.startsWith("127.") ||
-            hostPart.startsWith("192.168.") ||
-            hostPart.startsWith("10.") ||
-            rfc1918ClassBLocalRegex.containsMatchIn(hostPart) ||
-            cgnatRegex.containsMatchIn(hostPart) ||
-            hostPart.endsWith(".local") ||
-            hostPart.endsWith(".lan") ||
-            hostPart.endsWith(".home") ||
-            (!looksHttpsPort && lower.substringBefore('/').contains(':'))
-        (if (looksLocal) "http://" else "https://") + cleaned
-    } else {
-        cleaned
-    }
-
-    return PathUtils.normalizeServerBaseUrl(withScheme)
+    return PathUtils.normalizeServerBaseUrl(cleaned)
 }
 
 @Composable
@@ -164,6 +139,7 @@ fun ServerSetupScreen(
     var errorMessage by remember(editKey) { mutableStateOf<String?>(null) }
     var statusMessage by remember(editKey) { mutableStateOf<String?>(null) }
     var saveJob by remember(editKey) { mutableStateOf<Job?>(null) }
+    var pendingCleartextConfirmUrl by remember(editKey) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(editKey) {
         if (editingServer != null) {
@@ -195,7 +171,7 @@ fun ServerSetupScreen(
         if (baseUrlString.isBlank()) null else normalizeInputServerUrl(baseUrlString)
     }
 
-    fun testAndSave() {
+    fun testAndSave(allowCleartextPublic: Boolean = false) {
         if (isTesting) return
         focusManager.clearFocus()
         errorMessage = null
@@ -218,6 +194,12 @@ fun ServerSetupScreen(
                 return
             }
         }
+
+        if (!allowCleartextPublic && PathUtils.isCleartextPublicUrl(normalizedBase)) {
+            pendingCleartextConfirmUrl = normalizedBase
+            return
+        }
+        pendingCleartextConfirmUrl = null
 
         val normalizedRoot = PathUtils.normalizePath(rootPath)
         isTesting = true
@@ -452,10 +434,12 @@ fun ServerSetupScreen(
                             val urlFooter = when {
                                 baseUrlString.isNotBlank() && previewNormalizedUrl == null ->
                                     "地址格式暂无法解析，请检查域名、端口或协议前缀。"
+                                previewNormalizedUrl != null && PathUtils.isCleartextPublicUrl(previewNormalizedUrl) ->
+                                    "警告：公网明文 HTTP（$previewNormalizedUrl）会暴露凭据与令牌，且 Android 网络安全策略默认拦截公网明文流量，强烈建议改用 HTTPS。"
                                 baseUrlString.isNotBlank() && !baseUrlString.trim().contains("://") && previewNormalizedUrl != null ->
                                     "将自动补全为：$previewNormalizedUrl"
                                 else ->
-                                    "支持 HTTP / HTTPS 与反向代理子路径（如 https://example.com/openlist）。"
+                                    "支持 HTTP / HTTPS 与反向代理子路径（如 https://example.com/openlist）；公网地址默认使用 HTTPS。"
                             }
 
                             IosGroupedSection(
@@ -470,6 +454,7 @@ fun ServerSetupScreen(
                                         baseUrlString = it
                                         errorMessage = null
                                         needsTwoFactor = false
+                                        pendingCleartextConfirmUrl = null
                                     },
                                     placeholder = "例如 https://pan.example.com 或 192.168.1.10:5244",
                                     keyboardOptions = KeyboardOptions(
@@ -764,6 +749,53 @@ fun ServerSetupScreen(
             }
         },
     )
+
+    pendingCleartextConfirmUrl?.let { cleartextUrl ->
+        AlertDialog(
+            onDismissRequest = { pendingCleartextConfirmUrl = null },
+            containerColor = if (colors.isDark) Color(0xFF1C1C22) else Color(0xFFF9FAFE),
+            title = {
+                Text(
+                    text = "公网明文 HTTP 安全警告",
+                    color = colors.warning,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Text(
+                    text = "您正在通过未加密的明文 HTTP 连接公网地址：\n$cleartextUrl\n\n" +
+                        "用户名、密码与访问令牌将以明文在网络中传输，存在窃听与中间人篡改风险。" +
+                        "此外，Android 应用网络安全策略（network_security_config）默认禁止公网明文 HTTP 流量，连接可能直接被系统拦截。强烈建议改用 https://。",
+                    color = colors.secondaryLabel,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingCleartextConfirmUrl = null
+                        testAndSave(allowCleartextPublic = true)
+                    },
+                ) {
+                    Text(
+                        text = "了解风险并继续",
+                        color = colors.danger,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingCleartextConfirmUrl = null },
+                ) {
+                    Text(
+                        text = "取消并修改为 HTTPS",
+                        color = colors.accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+        )
+    }
 }
 
 @Composable

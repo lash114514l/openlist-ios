@@ -42,8 +42,11 @@ data class VaultIndexTelemetry(
 /**
  * Pure Kotlin/JVM encrypted at-rest filename search index for Rclone Crypt vaults.
  *
- * - Per-profile key derived with HKDF-SHA256 matching OpenList iOS v1.9.3.
- * - `.vidx` wire format: `[12B random IV] || [AES-256-GCM ciphertext + 16B tag]` (no AAD).
+ * - Per-profile AES-256-GCM key derived via HKDF-SHA256 over the scrypt(16384,8,1)-derived 80B
+ *   key material from [RcloneCryptEngine] with domain separation (`"OpenList.VaultIndex.v2"` /
+ *   `"vidx-aes256-gcm-key"`).
+ * - `.vidx` v2 wire format: `[5B magic "VIDX2"] || [12B random IV] || [AES-256-GCM ciphertext + 16B tag]`
+ *   (with the 5-byte magic bound as AAD). Legacy v1 files are migrated to v2 on load (or discarded if corrupt).
  * - Plaintext `meta.json` stores only per-profile `entryCount` and `lastUpdatedMs` (zero filenames).
  * - [lockMemoryCache] flushes dirty indices and scrubs all decrypted entries and raw keys from RAM.
  */
@@ -124,7 +127,7 @@ class EncryptedVaultIndex(
         if (!enabledProvider()) return@synchronized
         val canonicalProfileId = canonicalProfileId(profileId)
         val (key, fingerprint) = deriveKeyAndFingerprint(canonicalProfileId, password, salt)
-        ensureProfileLoadedLocked(canonicalProfileId, key, fingerprint)
+        ensureProfileLoadedLocked(canonicalProfileId, key, fingerprint, password, salt)
 
         val normalizedDir = PathUtils.normalizePath(directoryPath)
         val entries = loadedProfiles.getOrPut(canonicalProfileId) { LinkedHashMap() }
@@ -219,7 +222,7 @@ class EncryptedVaultIndex(
             if (!profile.isEnabled || profile.serverId != serverId) continue
             val canonicalProfileId = canonicalProfileId(profile.id)
             val (key, fingerprint) = deriveKeyAndFingerprint(canonicalProfileId, password, salt)
-            ensureProfileLoadedLocked(canonicalProfileId, key, fingerprint)
+            ensureProfileLoadedLocked(canonicalProfileId, key, fingerprint, password, salt)
 
             val entries = loadedProfiles[canonicalProfileId]
             if (entries.isNullOrEmpty()) continue
@@ -425,6 +428,8 @@ class EncryptedVaultIndex(
         profileId: String,
         key: ByteArray,
         fingerprint: String,
+        password: String,
+        salt: String,
     ) {
         if (loadedProfiles.containsKey(profileId) && loadedKeyFingerprints[profileId] == fingerprint) {
             replaceKeyLocked(profileId, key)
@@ -446,46 +451,105 @@ class EncryptedVaultIndex(
             return
         }
 
-        try {
-            val combined = file.readBytes()
-            val plaintext = decryptAesGcmCombined(combined, key)
-            val payload = json.decodeFromString<DiskPayload>(String(plaintext, Charsets.UTF_8))
+        val combined = try {
+            file.readBytes()
+        } catch (_: Exception) {
+            AppLogger.w("VaultIndex", "Unable to read vault index for profile $profileId; re-initializing in memory")
+            loadedProfiles[profileId] = LinkedHashMap()
+            loadedKeyFingerprints[profileId] = fingerprint
+            replaceKeyLocked(profileId, key)
+            return
+        }
 
+        if (hasV2Magic(combined)) {
+            var plaintext: ByteArray? = null
+            try {
+                plaintext = decryptAesGcmV2(combined, key)
+                val payload = json.decodeFromString<DiskPayload>(String(plaintext, Charsets.UTF_8))
+
+                if (payload.version != PAYLOAD_VERSION ||
+                    !payload.profileId.equals(profileId, ignoreCase = true)
+                ) {
+                    AppLogger.w("VaultIndex", "Profile ID or version mismatch while loading v2 vault index $profileId")
+                    loadedProfiles[profileId] = LinkedHashMap()
+                    loadedKeyFingerprints[profileId] = fingerprint
+                    replaceKeyLocked(profileId, key)
+                    return
+                }
+
+                installLoadedPayloadLocked(profileId, key, fingerprint, payload)
+            } catch (_: Exception) {
+                AppLogger.w(
+                    "VaultIndex",
+                    "Unable to decrypt v2 vault index for profile $profileId; re-initializing in memory"
+                )
+                loadedProfiles[profileId] = LinkedHashMap()
+                loadedKeyFingerprints[profileId] = fingerprint
+                replaceKeyLocked(profileId, key)
+            } finally {
+                plaintext?.fill(0)
+            }
+            return
+        }
+
+        // Legacy v1 file (no VIDX2 magic): attempt one-time migration to v2, or discard weak v1 file.
+        val legacyKey = deriveLegacyV1Key(profileId, password, salt)
+        var legacyPlaintext: ByteArray? = null
+        try {
+            legacyPlaintext = decryptAesGcmLegacyV1(combined, legacyKey)
+            val payload = json.decodeFromString<DiskPayload>(String(legacyPlaintext, Charsets.UTF_8))
             if (!payload.profileId.equals(profileId, ignoreCase = true)) {
-                AppLogger.w("VaultIndex", "Profile ID mismatch while loading vault index $profileId")
+                AppLogger.w("VaultIndex", "Legacy v1 vault index profile mismatch for $profileId; discarding")
+                runCatching { file.delete() }
                 loadedProfiles[profileId] = LinkedHashMap()
                 loadedKeyFingerprints[profileId] = fingerprint
                 replaceKeyLocked(profileId, key)
                 return
             }
 
-            val map = LinkedHashMap<String, VaultIndexEntry>(payload.entries.size)
-            for (entry in payload.entries) {
-                val normalizedParent = PathUtils.normalizePath(entry.parent)
-                val fullPath = PathUtils.join(normalizedParent, entry.name)
-                map[fullPath] = entry
-            }
-
-            loadedProfiles[profileId] = map
-            loadedKeyFingerprints[profileId] = fingerprint
-            replaceKeyLocked(profileId, key)
-
-            val meta = loadMetaIfNeededLocked()
-            if (!meta.profiles.containsKey(profileId)) {
-                meta.profiles[profileId] = ProfileMeta(
-                    entryCount = map.size,
-                    lastUpdatedMs = payload.updatedAtMs,
-                )
-                metaCache = meta
-            }
+            installLoadedPayloadLocked(profileId, key, fingerprint, payload)
+            dirtyProfiles.add(profileId)
+            flushProfileToDiskLocked(profileId)
+            AppLogger.i("VaultIndex", "Migrated legacy v1 vault index to v2 for profile $profileId")
         } catch (_: Exception) {
             AppLogger.w(
                 "VaultIndex",
-                "Unable to decrypt vault index for profile $profileId; re-initializing in memory"
+                "Discarding undecryptable legacy v1 vault index for profile $profileId"
             )
+            runCatching { file.delete() }
             loadedProfiles[profileId] = LinkedHashMap()
             loadedKeyFingerprints[profileId] = fingerprint
             replaceKeyLocked(profileId, key)
+        } finally {
+            legacyKey.fill(0)
+            legacyPlaintext?.fill(0)
+        }
+    }
+
+    private fun installLoadedPayloadLocked(
+        profileId: String,
+        key: ByteArray,
+        fingerprint: String,
+        payload: DiskPayload,
+    ) {
+        val map = LinkedHashMap<String, VaultIndexEntry>(payload.entries.size)
+        for (entry in payload.entries) {
+            val normalizedParent = PathUtils.normalizePath(entry.parent)
+            val fullPath = PathUtils.join(normalizedParent, entry.name)
+            map[fullPath] = entry
+        }
+
+        loadedProfiles[profileId] = map
+        loadedKeyFingerprints[profileId] = fingerprint
+        replaceKeyLocked(profileId, key)
+
+        val meta = loadMetaIfNeededLocked()
+        if (!meta.profiles.containsKey(profileId)) {
+            meta.profiles[profileId] = ProfileMeta(
+                entryCount = map.size,
+                lastUpdatedMs = payload.updatedAtMs,
+            )
+            metaCache = meta
         }
     }
 
@@ -542,7 +606,7 @@ class EncryptedVaultIndex(
         try {
             val plaintextBytes = json.encodeToString(payload).toByteArray(Charsets.UTF_8)
             val combined = try {
-                encryptAesGcmCombined(plaintextBytes, key)
+                encryptAesGcmV2(plaintextBytes, key)
             } finally {
                 plaintextBytes.fill(0)
             }
@@ -566,7 +630,7 @@ class EncryptedVaultIndex(
         }
     }
 
-    private fun encryptAesGcmCombined(plaintext: ByteArray, key: ByteArray): ByteArray {
+    private fun encryptAesGcmV2(plaintext: ByteArray, key: ByteArray): ByteArray {
         val iv = ByteArray(GCM_IV_SIZE)
         secureRandom.nextBytes(iv)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -575,16 +639,36 @@ class EncryptedVaultIndex(
             SecretKeySpec(key, "AES"),
             GCMParameterSpec(GCM_TAG_BITS, iv),
         )
+        cipher.updateAAD(VIDX_V2_MAGIC_INTERNAL)
         val ctWithTag = cipher.doFinal(plaintext)
-        val out = ByteArray(GCM_IV_SIZE + ctWithTag.size)
-        System.arraycopy(iv, 0, out, 0, GCM_IV_SIZE)
-        System.arraycopy(ctWithTag, 0, out, GCM_IV_SIZE, ctWithTag.size)
+        val magicLen = VIDX_V2_MAGIC_INTERNAL.size
+        val out = ByteArray(magicLen + GCM_IV_SIZE + ctWithTag.size)
+        System.arraycopy(VIDX_V2_MAGIC_INTERNAL, 0, out, 0, magicLen)
+        System.arraycopy(iv, 0, out, magicLen, GCM_IV_SIZE)
+        System.arraycopy(ctWithTag, 0, out, magicLen + GCM_IV_SIZE, ctWithTag.size)
         return out
     }
 
-    private fun decryptAesGcmCombined(combined: ByteArray, key: ByteArray): ByteArray {
+    private fun decryptAesGcmV2(combined: ByteArray, key: ByteArray): ByteArray {
+        val magicLen = VIDX_V2_MAGIC_INTERNAL.size
+        require(hasV2Magic(combined) && combined.size >= magicLen + GCM_IV_SIZE + GCM_TAG_BYTES) {
+            "Corrupt v2 AES-GCM ciphertext: invalid magic or too short"
+        }
+        val iv = combined.copyOfRange(magicLen, magicLen + GCM_IV_SIZE)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(key, "AES"),
+            GCMParameterSpec(GCM_TAG_BITS, iv),
+        )
+        cipher.updateAAD(VIDX_V2_MAGIC_INTERNAL)
+        val ctOffset = magicLen + GCM_IV_SIZE
+        return cipher.doFinal(combined, ctOffset, combined.size - ctOffset)
+    }
+
+    private fun decryptAesGcmLegacyV1(combined: ByteArray, key: ByteArray): ByteArray {
         require(combined.size >= GCM_IV_SIZE + GCM_TAG_BYTES) {
-            "Corrupt AES-GCM ciphertext: too short"
+            "Corrupt legacy v1 AES-GCM ciphertext: too short"
         }
         val iv = combined.copyOfRange(0, GCM_IV_SIZE)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -689,12 +773,15 @@ class EncryptedVaultIndex(
     }
 
     companion object {
-        const val KEY_DOMAIN_SEPARATOR: String = "openlist.vault.index.v1"
-        const val FINGERPRINT_DOMAIN_SEPARATOR: String = "openlist.vault.index.fp.v1"
-        const val PAYLOAD_VERSION: Int = 1
+        const val KEY_SALT_V2: String = "OpenList.VaultIndex.v2"
+        const val KEY_INFO_V2: String = "vidx-aes256-gcm-key"
+        const val KEY_DOMAIN_SEPARATOR: String = KEY_SALT_V2
+        const val FINGERPRINT_DOMAIN_SEPARATOR: String = "OpenList.VaultIndex.fp.v2"
+        const val PAYLOAD_VERSION: Int = 2
         const val MAX_ENTRIES_PER_PROFILE: Int = 50_000
         const val DEFAULT_DEBOUNCE_MS: Long = 1_500L
 
+        private const val LEGACY_V1_KEY_DOMAIN_SEPARATOR: String = "openlist.vault.index.v1"
         private const val FILE_EXTENSION: String = "vidx"
         private const val META_FILE_NAME: String = "meta.json"
         private const val GCM_IV_SIZE: Int = 12
@@ -702,19 +789,86 @@ class EncryptedVaultIndex(
         private const val GCM_TAG_BITS: Int = 128
         private val WHITESPACE_REGEX = Regex("\\s+")
 
+        private val VIDX_V2_MAGIC_INTERNAL: ByteArray = byteArrayOf(
+            'V'.code.toByte(),
+            'I'.code.toByte(),
+            'D'.code.toByte(),
+            'X'.code.toByte(),
+            '2'.code.toByte(),
+        )
+
+        val VIDX_V2_MAGIC: ByteArray
+            get() = VIDX_V2_MAGIC_INTERNAL.copyOf()
+
+        fun hasV2Magic(bytes: ByteArray): Boolean {
+            if (bytes.size < VIDX_V2_MAGIC_INTERNAL.size) return false
+            for (i in VIDX_V2_MAGIC_INTERNAL.indices) {
+                if (bytes[i] != VIDX_V2_MAGIC_INTERNAL[i]) return false
+            }
+            return true
+        }
+
         /**
-         * Derives the 32-byte AES-256-GCM key and its 64-char hex SHA-256 fingerprint using
-         * HKDF-SHA256 matching OpenList iOS v1.9.3:
-         * - `IKM = lenPrefixed(revealedPW) || lenPrefixed(revealedSalt)`
-         * - `salt = lenPrefixed(profileId.uppercase()) || lenPrefixed(revealedSalt)`
-         * - `info = "openlist.vault.index.v1"`
-         * - `fingerprint = sha256Hex("openlist.vault.index.fp.v1" || key)`
+         * Derives the v2 32-byte AES-256-GCM key and its 64-char hex SHA-256 fingerprint using
+         * HKDF-SHA256 over the `scrypt(N=16384, r=8, p=1)`-derived 80-byte key material from
+         * [RcloneCryptEngine]:
+         * - `IKM = dataKey(32B) || nameKey(32B) || nameTweak(16B)` (from `scrypt(16384, 8, 1)`)
+         * - `salt = "OpenList.VaultIndex.v2" || lenPrefixed(profileId.uppercase())`
+         * - `info = "vidx-aes256-gcm-key"`
+         * - `fingerprint = sha256Hex("OpenList.VaultIndex.fp.v2" || key)`
          */
         fun deriveKeyAndFingerprint(
             profileId: String,
             password: String,
             salt: String,
         ): Pair<ByteArray, String> {
+            val scryptKeyMaterial = RcloneCryptEngine.deriveVaultIndexKeyMaterial(password, salt)
+            return try {
+                deriveKeyAndFingerprintFromMaterial(profileId, scryptKeyMaterial)
+            } finally {
+                scryptKeyMaterial.fill(0)
+            }
+        }
+
+        /**
+         * Derives the v2 32-byte AES-256-GCM key and fingerprint from an already-derived 80-byte
+         * `scrypt(N=16384, r=8, p=1)` key material buffer (`dataKey || nameKey || nameTweak`).
+         */
+        fun deriveKeyAndFingerprintFromMaterial(
+            profileId: String,
+            scryptKeyMaterial80: ByteArray,
+        ): Pair<ByteArray, String> {
+            val saltStream = ByteArrayOutputStream()
+            saltStream.write(KEY_SALT_V2.toByteArray(Charsets.UTF_8))
+            appendLengthPrefixed(saltStream, canonicalProfileId(profileId))
+            val saltBytes = saltStream.toByteArray()
+
+            val infoBytes = KEY_INFO_V2.toByteArray(Charsets.UTF_8)
+            val key = ByteArray(32)
+            try {
+                val hkdf = HKDFBytesGenerator(SHA256Digest())
+                hkdf.init(HKDFParameters(scryptKeyMaterial80, saltBytes, infoBytes))
+                hkdf.generateBytes(key, 0, 32)
+            } finally {
+                saltBytes.fill(0)
+            }
+
+            val fpDigest = MessageDigest.getInstance("SHA-256")
+            fpDigest.update(FINGERPRINT_DOMAIN_SEPARATOR.toByteArray(Charsets.UTF_8))
+            fpDigest.update(key)
+            val fingerprint = bytesToLowerHex(fpDigest.digest())
+            return key to fingerprint
+        }
+
+        /**
+         * Legacy v1 single-pass HKDF key derivation used ONLY to read and migrate existing v1
+         * `.vidx` files to v2. NEVER used to write new files.
+         */
+        private fun deriveLegacyV1Key(
+            profileId: String,
+            password: String,
+            salt: String,
+        ): ByteArray {
             val revealedPw = RcloneCryptEngine.revealIfNeeded(password)
             val revealedSalt = RcloneCryptEngine.revealIfNeeded(salt)
 
@@ -728,7 +882,7 @@ class EncryptedVaultIndex(
             appendLengthPrefixed(saltStream, revealedSalt)
             val saltBytes = saltStream.toByteArray()
 
-            val infoBytes = KEY_DOMAIN_SEPARATOR.toByteArray(Charsets.UTF_8)
+            val infoBytes = LEGACY_V1_KEY_DOMAIN_SEPARATOR.toByteArray(Charsets.UTF_8)
             val key = ByteArray(32)
             try {
                 val hkdf = HKDFBytesGenerator(SHA256Digest())
@@ -738,12 +892,7 @@ class EncryptedVaultIndex(
                 ikmBytes.fill(0)
                 saltBytes.fill(0)
             }
-
-            val fpDigest = MessageDigest.getInstance("SHA-256")
-            fpDigest.update(FINGERPRINT_DOMAIN_SEPARATOR.toByteArray(Charsets.UTF_8))
-            fpDigest.update(key)
-            val fingerprint = bytesToLowerHex(fpDigest.digest())
-            return key to fingerprint
+            return key
         }
 
         private fun canonicalProfileId(profileId: String): String =
@@ -751,12 +900,16 @@ class EncryptedVaultIndex(
 
         private fun appendLengthPrefixed(out: ByteArrayOutputStream, value: String) {
             val utf8 = value.toByteArray(Charsets.UTF_8)
-            val len = utf8.size.toLong()
-            for (i in 0 until 8) {
-                out.write(((len ushr (i * 8)) and 0xFFL).toInt())
-            }
-            if (utf8.isNotEmpty()) {
-                out.write(utf8)
+            try {
+                val len = utf8.size.toLong()
+                for (i in 0 until 8) {
+                    out.write(((len ushr (i * 8)) and 0xFFL).toInt())
+                }
+                if (utf8.isNotEmpty()) {
+                    out.write(utf8)
+                }
+            } finally {
+                utf8.fill(0)
             }
         }
 

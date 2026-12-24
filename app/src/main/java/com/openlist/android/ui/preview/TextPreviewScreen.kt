@@ -55,6 +55,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -169,6 +170,29 @@ internal fun TextPreviewScreen(
     val fontSizeSp = settings.textPreviewFontSize.toFloat().coerceIn(10f, 26f)
     val wrapLines = settings.textPreviewWrapLines
 
+    fun isInsideCryptTemp(file: File): Boolean = runCatching {
+        val dirPath = container.previewFileCache.cryptTempDirectory.canonicalFile.path
+        val filePath = file.canonicalFile.path
+        filePath == dirPath || filePath.startsWith(dirPath + File.separator)
+    }.getOrDefault(false)
+
+    val isEncryptedText = remember(cryptContext, localFile) {
+        cryptContext != null || (localFile != null && isInsideCryptTemp(localFile))
+    }
+    val ephemeralExportFiles = remember { mutableListOf<File>() }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val exportsToDelete = ephemeralExportFiles.toList()
+            ephemeralExportFiles.clear()
+            if (exportsToDelete.isNotEmpty()) {
+                container.appScope.launch(Dispatchers.IO) {
+                    exportsToDelete.forEach { container.previewFileCache.deleteEphemeralFile(it) }
+                }
+            }
+        }
+    }
+
     // Close in-file search bar before dismissing screen on system Back
     BackHandler(enabled = showSearchBar) {
         showSearchBar = false
@@ -209,7 +233,8 @@ internal fun TextPreviewScreen(
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: Exception) {
-            AppLogger.e("TextPreview", "Load failed for ${obj.name}: ${ex.message}")
+            val safeName = if (isEncryptedText) "<crypt>" else obj.name
+            AppLogger.e("TextPreview", "Load failed for $safeName: ${ex.message}")
             errorMessage = ex.message ?: "文本加载失败"
             isLoading = false
         }
@@ -504,11 +529,19 @@ internal fun TextPreviewScreen(
                                 } else {
                                     scope.launch {
                                         try {
-                                            val file = container.previewFileCache.saveBytes(
-                                                key = previewCacheKey(server, path, obj, directUrlOverride) + "|share",
-                                                extension = obj.extension.ifEmpty { "txt" },
-                                                bytes = displayText.toByteArray(Charsets.UTF_8),
-                                            )
+                                            val file = if (isEncryptedText) {
+                                                withContext(Dispatchers.IO) {
+                                                    container.previewFileCache.createShareExportFile(obj.name).also { dst ->
+                                                        dst.writeBytes(displayText.toByteArray(Charsets.UTF_8))
+                                                    }
+                                                }.also { ephemeralExportFiles.add(it) }
+                                            } else {
+                                                container.previewFileCache.saveBytes(
+                                                    key = previewCacheKey(server, path, obj, directUrlOverride) + "|share",
+                                                    extension = obj.extension.ifEmpty { "txt" },
+                                                    bytes = displayText.toByteArray(Charsets.UTF_8),
+                                                )
+                                            }
                                             shareLocalFile(context, container, file, obj.name)
                                         } catch (ex: Exception) {
                                             AppLogger.w("TextPreview", "Share large text failed: ${ex.message}")
@@ -929,7 +962,7 @@ private fun highlightSearchMatches(
     }
 }
 
-private sealed class MarkdownBlock {
+internal sealed class MarkdownBlock {
     data class Heading(val level: Int, val text: String) : MarkdownBlock()
     data class CodeBlock(val language: String, val code: String) : MarkdownBlock()
     data class Quote(val text: String) : MarkdownBlock()
@@ -941,11 +974,12 @@ private sealed class MarkdownBlock {
 private val mdHeadingRegex = Regex("^#{1,6}\\s+.*")
 private val mdOrderedListRegex = Regex("^\\d+\\.\\s+.*")
 
-private fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
+internal fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
     val lines = markdown.replace("\r\n", "\n").replace('\r', '\n').split('\n')
     val blocks = ArrayList<MarkdownBlock>()
     var i = 0
     while (i < lines.size) {
+        val startI = i
         val raw = lines[i]
         val trimmed = raw.trim()
         when {
@@ -1006,12 +1040,12 @@ private fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
                     val cur = lines[i].trim()
                     if (cur.isEmpty() ||
                         cur.startsWith("```") ||
-                        cur.startsWith("#") ||
+                        mdHeadingRegex.matches(cur) ||
+                        cur == "---" || cur == "***" || cur == "___" ||
                         cur.startsWith(">") ||
                         cur.startsWith("- ") ||
                         cur.startsWith("* ") ||
                         cur.startsWith("+ ") ||
-                        cur == "---" || cur == "***" || cur == "___" ||
                         mdOrderedListRegex.matches(cur)
                     ) {
                         break
@@ -1019,8 +1053,16 @@ private fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
                     para.add(lines[i])
                     i++
                 }
+                if (para.isEmpty() && i < lines.size) {
+                    para.add(lines[i])
+                    i++
+                }
                 blocks.add(MarkdownBlock.Paragraph(para.joinToString("\n")))
             }
+        }
+        if (i == startI) {
+            blocks.add(MarkdownBlock.Paragraph(lines[i]))
+            i++
         }
     }
     return blocks

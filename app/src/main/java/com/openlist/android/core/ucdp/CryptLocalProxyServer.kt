@@ -15,11 +15,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.lang.ref.WeakReference
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -28,6 +30,8 @@ import java.net.SocketException
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Handle for a session registered on [CryptLocalProxyServer].
@@ -60,8 +64,10 @@ class CryptLocalProxyServer(
 
     private val serverLock = Any()
     private val sessionLock = Any()
+    private val connectionSemaphore = Semaphore(MAX_CONCURRENT_CONNECTIONS)
 
     private val sessions = LinkedHashMap<String, CryptFileSession>(MAX_SESSIONS + 2, 0.75f, true)
+    private val directSessions = ArrayList<WeakReference<CryptFileSession>>()
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -157,7 +163,7 @@ class CryptLocalProxyServer(
         val remoteEncryptedPath = engine.resolveEncryptedRemotePath(virtualOrRemotePath)
             ?: return null
 
-        return CryptFileSession(
+        val session = CryptFileSession(
             context = context,
             remoteEncryptedPath = remoteEncryptedPath,
             fileName = fileName,
@@ -168,6 +174,11 @@ class CryptLocalProxyServer(
             httpClient = httpClient,
             allowTailPrefetch = allowTailPrefetch,
         )
+        synchronized(sessionLock) {
+            directSessions.removeAll { it.get() == null }
+            directSessions.add(WeakReference(session))
+        }
+        return session
     }
 
     fun getSession(sessionId: String): CryptFileSession? = synchronized(sessionLock) {
@@ -179,8 +190,22 @@ class CryptLocalProxyServer(
     }
 
     /**
+     * Immediately scrubs all proxy and direct streaming state on AppLock lock transition:
+     * closes the loopback listener, cancels active client tasks, invalidates all registered
+     * and standalone [CryptFileSession] instances (clearing their decrypted RAM block caches
+     * and prefetch jobs), and clears cached direct download links.
+     *
+     * Call this BEFORE [RcloneCryptEngine.clearCache] so no in-flight reader references wiped keys.
+     */
+    fun scrubForAppLock() {
+        stop()
+        directLinkCache.clear()
+        AppLogger.i("CryptProxy", "Scrubbed active crypt proxy sessions and RAM caches for app lock")
+    }
+
+    /**
      * Stops the loopback server socket, cancels active client tasks, and invalidates all
-     * registered sessions.
+     * registered and tracked direct sessions.
      */
     fun stop() {
         val socketToClose: ServerSocket?
@@ -199,10 +224,14 @@ class CryptLocalProxyServer(
         runCatching { socketToClose?.close() }
         scopeToCancel?.cancel()
 
-        val toInvalidate: List<CryptFileSession>
+        val toInvalidate = LinkedHashSet<CryptFileSession>()
         synchronized(sessionLock) {
-            toInvalidate = sessions.values.toList()
+            toInvalidate.addAll(sessions.values)
             sessions.clear()
+            for (ref in directSessions) {
+                ref.get()?.let { toInvalidate.add(it) }
+            }
+            directSessions.clear()
         }
         for (session in toInvalidate) {
             runCatching { session.invalidate() }
@@ -275,8 +304,35 @@ class CryptLocalProxyServer(
                     continue
                 }
 
-                scope.launch {
-                    handleClient(client)
+                if (!scope.isActive) {
+                    runCatching { client.close() }
+                    break
+                }
+
+                if (!connectionSemaphore.tryAcquire()) {
+                    rejectBusyClient(client)
+                    continue
+                }
+
+                val permitReleased = AtomicBoolean(false)
+                fun releasePermitOnce() {
+                    if (permitReleased.compareAndSet(false, true)) {
+                        connectionSemaphore.release()
+                    }
+                }
+
+                val clientJob = scope.launch {
+                    try {
+                        handleClient(client)
+                    } finally {
+                        releasePermitOnce()
+                    }
+                }
+                clientJob.invokeOnCompletion {
+                    if (permitReleased.compareAndSet(false, true)) {
+                        runCatching { client.close() }
+                        connectionSemaphore.release()
+                    }
                 }
             }
         } finally {
@@ -291,27 +347,61 @@ class CryptLocalProxyServer(
         }
     }
 
+    private fun rejectBusyClient(socket: Socket) {
+        runCatching {
+            socket.use { client ->
+                runCatching { client.soTimeout = BUSY_REJECT_TIMEOUT_MS }
+                val output = client.getOutputStream()
+                writeSimpleStatus(output, 503, "Service Unavailable")
+            }
+        }
+    }
+
+    private sealed class HeaderReadResult {
+        data class Ok(val raw: String) : HeaderReadResult()
+        data object TooLarge : HeaderReadResult()
+        data object Invalid : HeaderReadResult()
+    }
+
     private suspend fun handleClient(socket: Socket) {
         socket.use { client ->
-            runCatching { client.soTimeout = CLIENT_SO_TIMEOUT_MS }
+            runCatching { client.soTimeout = HEADER_READ_TIMEOUT_MS }
             runCatching { client.tcpNoDelay = true }
-            val input = client.getInputStream()
+            val input = BufferedInputStream(client.getInputStream(), HEADER_BUFFER_SIZE)
             val output = BufferedOutputStream(client.getOutputStream(), SOCKET_BUFFER_SIZE)
 
-            val rawHeaders = try {
+            val headerResult = try {
                 readHttpHeaders(input)
             } catch (_: IOException) {
                 return
             }
 
-            if (rawHeaders == null) {
-                writeSimpleStatus(output, 400, "Bad Request")
-                return
+            val rawHeaders = when (headerResult) {
+                is HeaderReadResult.Ok -> headerResult.raw
+                HeaderReadResult.TooLarge -> {
+                    writeSimpleStatus(output, 431, "Request Header Fields Too Large")
+                    return
+                }
+                HeaderReadResult.Invalid -> {
+                    writeSimpleStatus(output, 400, "Bad Request")
+                    return
+                }
             }
+
+            // Restore standard streaming socket timeout after headers are read.
+            runCatching { client.soTimeout = CLIENT_SO_TIMEOUT_MS }
 
             val parsed = parseHttpRequestHead(rawHeaders)
             if (parsed == null) {
                 writeSimpleStatus(output, 400, "Bad Request")
+                return
+            }
+
+            // Reject foreign Host headers (DNS rebinding protection).
+            if (parsed.headers.containsKey("host") &&
+                !isAllowedLoopbackHost(parsed.headers["host"], expectedPort = client.localPort)
+            ) {
+                writeSimpleStatus(output, 403, "Forbidden")
                 return
             }
 
@@ -369,6 +459,7 @@ class CryptLocalProxyServer(
                         append("HTTP/1.1 200 OK\r\n")
                         append("Content-Type: ").append(mimeType).append("\r\n")
                         append("Accept-Ranges: bytes\r\n")
+                        append("Cache-Control: no-store\r\n")
                         append("Content-Length: ").append(meta.plaintextSize).append("\r\n")
                         append("Connection: close\r\n")
                         append("\r\n")
@@ -396,6 +487,7 @@ class CryptLocalProxyServer(
                         append("HTTP/1.1 206 Partial Content\r\n")
                         append("Content-Type: ").append(mimeType).append("\r\n")
                         append("Accept-Ranges: bytes\r\n")
+                        append("Cache-Control: no-store\r\n")
                         append("Content-Range: bytes ")
                             .append(rangeResult.start)
                             .append('-')
@@ -455,13 +547,13 @@ class CryptLocalProxyServer(
         val headers: Map<String, String>,
     )
 
-    private fun readHttpHeaders(input: InputStream): String? {
+    private fun readHttpHeaders(input: InputStream): HeaderReadResult {
         val out = ByteArrayOutputStream(1024)
         var state = 0
         var totalRead = 0
         while (totalRead < MAX_HEADER_BYTES) {
             val b = input.read()
-            if (b == -1) return null
+            if (b == -1) return HeaderReadResult.Invalid
             out.write(b)
             totalRead++
             state = when (state) {
@@ -472,10 +564,10 @@ class CryptLocalProxyServer(
                 else -> 0
             }
             if (state == 4) {
-                return out.toString(Charsets.ISO_8859_1.name())
+                return HeaderReadResult.Ok(out.toString(Charsets.ISO_8859_1.name()))
             }
         }
-        return null
+        return HeaderReadResult.TooLarge
     }
 
     private fun parseHttpRequestHead(raw: String): HttpRequestHead? {
@@ -532,6 +624,7 @@ class CryptLocalProxyServer(
             for (h in extraHeaders) {
                 append(h).append("\r\n")
             }
+            append("Cache-Control: no-store\r\n")
             append("Content-Length: 0\r\n")
             append("Connection: close\r\n")
             append("\r\n")
@@ -547,12 +640,46 @@ class CryptLocalProxyServer(
 
     companion object {
         const val MAX_SESSIONS: Int = 12
-        const val MAX_HEADER_BYTES: Int = 64 * 1024
+        const val MAX_CONCURRENT_CONNECTIONS: Int = 16
+        const val MAX_HEADER_BYTES: Int = 16 * 1024
         const val STREAM_BATCH_BYTES: Long = 1024L * 1024L
 
         private const val BACKLOG: Int = 50
+        private const val HEADER_READ_TIMEOUT_MS: Int = 5_000
         private const val CLIENT_SO_TIMEOUT_MS: Int = 30_000
+        private const val BUSY_REJECT_TIMEOUT_MS: Int = 500
+        private const val HEADER_BUFFER_SIZE: Int = 4 * 1024
         private const val SOCKET_BUFFER_SIZE: Int = 64 * 1024
+
+        /**
+         * Validates that an HTTP `Host` header (when present) refers exclusively to loopback
+         * (`127.0.0.1` or `localhost`, with optional `:port` matching [expectedPort] when > 0).
+         */
+        fun isAllowedLoopbackHost(hostHeader: String?, expectedPort: Int = -1): Boolean {
+            if (hostHeader == null) return true
+            val trimmed = hostHeader.trim()
+            if (trimmed.isEmpty()) return false
+            if (trimmed.any { it.isWhitespace() || it == '/' || it == '@' || it == '\\' }) return false
+
+            val colonIdx = trimmed.indexOf(':')
+            val hostPart: String
+            val portPart: String?
+            if (colonIdx >= 0) {
+                if (trimmed.indexOf(':', colonIdx + 1) >= 0) return false
+                hostPart = trimmed.substring(0, colonIdx).lowercase(Locale.ROOT)
+                portPart = trimmed.substring(colonIdx + 1)
+            } else {
+                hostPart = trimmed.lowercase(Locale.ROOT)
+                portPart = null
+            }
+
+            if (hostPart != "127.0.0.1" && hostPart != "localhost") return false
+            if (portPart == null) return true
+            if (portPart.isEmpty() || !portPart.all { it.isDigit() }) return false
+            val port = portPart.toIntOrNull() ?: return false
+            if (port !in 1..65535) return false
+            return expectedPort <= 0 || port == expectedPort
+        }
 
         /**
          * Parses an RFC 9110 / RFC 7233 `Range` header against [total] plaintext bytes.

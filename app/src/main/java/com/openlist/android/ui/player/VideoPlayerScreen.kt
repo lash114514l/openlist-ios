@@ -173,6 +173,7 @@ import com.openlist.android.ui.theme.OpenListTheme
 import com.openlist.android.ui.theme.liquidGlass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -194,6 +195,7 @@ private data class ResolvedVideoSource(
     val effectiveThumb: String = "",
     val relatedFiles: List<OpenListObject> = emptyList(),
     val registeredCryptSession: RegisteredCryptSession? = null,
+    val archivePasswordStripped: Boolean = false,
 )
 
 private data class DiscoveredSubtitleCandidate(
@@ -465,6 +467,14 @@ private fun VideoPlayerContent(
         resumeBannerSeconds = null
     }
 
+    val ephemeralExportFiles = remember { mutableListOf<File>() }
+
+    fun isInsideCryptTemp(file: File): Boolean = runCatching {
+        val dirPath = container.previewFileCache.cryptTempDirectory.canonicalFile.path
+        val filePath = file.canonicalFile.path
+        filePath == dirPath || filePath.startsWith(dirPath + File.separator)
+    }.getOrDefault(false)
+
     // ExoPlayer state listener & deterministic release
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
@@ -520,6 +530,13 @@ private fun VideoPlayerContent(
             exoPlayer.release()
             latestResolvedSource?.registeredCryptSession?.session?.invalidate()
             container.appLockManager.setEncryptedContentActive(false, cryptLockToken)
+            val exportsToDelete = ephemeralExportFiles.toList()
+            ephemeralExportFiles.clear()
+            if (exportsToDelete.isNotEmpty()) {
+                container.appScope.launch(Dispatchers.IO) {
+                    exportsToDelete.forEach { container.previewFileCache.deleteEphemeralFile(it) }
+                }
+            }
             container.appScope.launch { container.appState.flushHistoryNow() }
         }
     }
@@ -708,7 +725,8 @@ private fun VideoPlayerContent(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            AppLogger.w("VideoPlayer", "Failed to resolve video source for $currentPath: ${t.message}")
+            val safePath = if (container.appState.cryptContext(server, currentPath) != null) "<crypt>" else currentPath
+            AppLogger.w("VideoPlayer", "Failed to resolve video source for $safePath: ${t.message}")
             isLoadingSource = false
             errorMessage = t.message ?: "无法加载视频播放地址"
         }
@@ -827,7 +845,8 @@ private fun VideoPlayerContent(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            AppLogger.w("VideoPlayer", "Subtitle load failed for ${candidate.name}: ${t.message}")
+            val safeSubName = if (container.appState.cryptContext(server, candidate.path) != null) "<crypt>" else candidate.name
+            AppLogger.w("VideoPlayer", "Subtitle load failed for $safeSubName: ${t.message}")
             activeSubtitleTrack = null
             subtitleError = "字幕加载失败：${t.message ?: "未知错误"}"
         } finally {
@@ -862,17 +881,28 @@ private fun VideoPlayerContent(
         }
     }
 
-    fun copyDirectLink(url: String?, label: String = "直链") {
+    fun copyDirectLink(
+        url: String?,
+        label: String = "直链",
+        archivePasswordAlreadyStripped: Boolean = false,
+    ) {
         if (url.isNullOrBlank() || ExternalPlayerLauncher.isBlockedLocalOrLoopbackUrl(url)) {
             scope.launch {
                 snackbarHostState.showSnackbar("本地/加密代理流无法复制外部直链")
             }
             return
         }
+        val strippedPass = archivePasswordAlreadyStripped || PathUtils.containsArchivePassword(url)
+        val safeUrl = PathUtils.sanitizedShareUrl(url)
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        clipboard?.setPrimaryClip(ClipData.newPlainText(label, url))
+        clipboard?.setPrimaryClip(ClipData.newPlainText(label, safeUrl))
         scope.launch {
-            snackbarHostState.showSnackbar("已复制$label")
+            val msg = if (strippedPass) {
+                "已复制$label（已自动移除压缩包密码）"
+            } else {
+                "已复制$label"
+            }
+            snackbarHostState.showSnackbar(msg)
         }
     }
 
@@ -881,11 +911,13 @@ private fun VideoPlayerContent(
         val src = resolvedSource ?: return
         isSavingToGallery = true
         scope.launch {
+            var ephemeralCryptTemp: File? = null
             try {
                 val localSourceFile: File = withContext(Dispatchers.IO) {
                     val existingLocal = (if (currentPath == normalizedInitialPath) localFile else null)
                         ?.takeIf { it.exists() }
                         ?: container.offlineManager.localFile(server.id, currentPath)
+                        ?: if (src.isLocalFile) parseLocalFileFromUri(src.playbackUrl)?.takeIf { it.exists() && it.isFile } else null
                     if (existingLocal != null) {
                         existingLocal
                     } else if (src.isCrypt) {
@@ -897,12 +929,9 @@ private fun VideoPlayerContent(
                             fileName = currentObj.name,
                             allowTailPrefetch = false,
                         ) ?: throw IllegalStateException("无法创建解密会话")
+                        val target = container.previewFileCache.createEphemeralCryptFile(currentObj.name)
+                        ephemeralCryptTemp = target
                         try {
-                            val ext = PathUtils.fileExtension(currentObj.name).ifEmpty { "mp4" }
-                            val target = container.previewFileCache.targetFile(
-                                "gallery-video|${server.id}|$currentPath|${currentObj.size}",
-                                ext,
-                            )
                             session.downloadDecryptedToFile(target)
                             target
                         } finally {
@@ -936,6 +965,11 @@ private fun VideoPlayerContent(
             } catch (t: Throwable) {
                 snackbarHostState.showSnackbar("保存失败：${t.message ?: "未知错误"}")
             } finally {
+                ephemeralCryptTemp?.let { tempFile ->
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        container.previewFileCache.deleteEphemeralFile(tempFile)
+                    }
+                }
                 isSavingToGallery = false
             }
         }
@@ -950,9 +984,19 @@ private fun VideoPlayerContent(
                 val existingLocal = (if (currentPath == normalizedInitialPath) localFile else null)
                     ?.takeIf { it.exists() }
                     ?: container.offlineManager.localFile(server.id, currentPath)
+                    ?: if (src.isLocalFile) parseLocalFileFromUri(src.playbackUrl)?.takeIf { it.exists() && it.isFile } else null
 
                 if (existingLocal != null) {
-                    val uri = container.previewFileCache.contentUri(context, existingLocal)
+                    val shareFile = if (isInsideCryptTemp(existingLocal)) {
+                        withContext(Dispatchers.IO) {
+                            container.previewFileCache.createShareExportFile(currentObj.name).also { dst ->
+                                existingLocal.copyTo(dst, overwrite = true)
+                            }
+                        }.also { ephemeralExportFiles.add(it) }
+                    } else {
+                        existingLocal
+                    }
+                    val uri = container.previewFileCache.contentUri(context, shareFile)
                     val mime = PathUtils.mimeTypeForName(currentObj.name)
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                         type = if (mime.startsWith("video/")) mime else "video/*"
@@ -969,15 +1013,20 @@ private fun VideoPlayerContent(
                 } else if (!src.externalUrl.isNullOrBlank() &&
                     !ExternalPlayerLauncher.isBlockedLocalOrLoopbackUrl(src.externalUrl)
                 ) {
+                    val strippedPass = src.archivePasswordStripped || PathUtils.containsArchivePassword(src.externalUrl)
+                    val safeShareUrl = PathUtils.sanitizedShareUrl(src.externalUrl)
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
                         putExtra(Intent.EXTRA_SUBJECT, currentObj.name)
-                        putExtra(Intent.EXTRA_TEXT, "${currentObj.name}\n${src.externalUrl}")
+                        putExtra(Intent.EXTRA_TEXT, "${currentObj.name}\n$safeShareUrl")
                     }
                     val chooser = Intent.createChooser(shareIntent, "分享视频链接").apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     context.startActivity(chooser)
+                    if (strippedPass) {
+                        snackbarHostState.showSnackbar("分享链接已自动移除压缩包密码")
+                    }
                 } else {
                     snackbarHostState.showSnackbar("加密流请先离线下载后再分享")
                 }
@@ -990,7 +1039,8 @@ private fun VideoPlayerContent(
     }
 
     fun launchExternalVideoPlayer(app: ExternalPlayerApp) {
-        val urlToLaunch = latestResolvedSource?.externalUrl
+        val rawUrl = latestResolvedSource?.externalUrl
+        val urlToLaunch = rawUrl?.let { PathUtils.sanitizedShareUrl(it) }
         if (urlToLaunch.isNullOrBlank() || ExternalPlayerLauncher.isBlockedLocalOrLoopbackUrl(urlToLaunch)) {
             scope.launch {
                 snackbarHostState.showSnackbar("离线/加密代理流不支持直接唤起外部播放器")
@@ -1343,7 +1393,13 @@ private fun VideoPlayerContent(
                 }
             },
             onSaveToGallery = { saveVideoToGallery() },
-            onCopyLink = { copyDirectLink(resolvedSource?.externalUrl, "视频直链") },
+            onCopyLink = {
+                copyDirectLink(
+                    url = resolvedSource?.externalUrl,
+                    label = "视频直链",
+                    archivePasswordAlreadyStripped = resolvedSource?.archivePasswordStripped == true,
+                )
+            },
             onShare = { shareCurrentVideo() },
         )
 
@@ -1907,6 +1963,21 @@ private fun PlayerDarkGlassDragHandle() {
     }
 }
 
+private fun parseLocalFileFromUri(rawUri: String): File? = runCatching {
+    if (rawUri.startsWith("file:", ignoreCase = true)) {
+        runCatching { File(java.net.URI(rawUri)) }.getOrNull()
+            ?: Uri.parse(rawUri).path?.takeIf { it.isNotBlank() }?.let { File(it) }
+    } else {
+        null
+    }
+}.getOrNull()
+
+private fun isInsideCryptTempDir(container: AppContainer, file: File): Boolean = runCatching {
+    val dirPath = container.previewFileCache.cryptTempDirectory.canonicalFile.path
+    val filePath = file.canonicalFile.path
+    filePath == dirPath || filePath.startsWith(dirPath + File.separator)
+}.getOrDefault(false)
+
 private suspend fun resolvePlaybackSource(
     container: AppContainer,
     server: ServerConfig,
@@ -1923,13 +1994,17 @@ private suspend fun resolvePlaybackSource(
     val offlineFile = explicitLocalFile?.takeIf { it.exists() && it.isFile }
         ?: container.offlineManager.localFile(server.id, normalizedPath)
     if (offlineFile != null) {
+        val archiveOuterPath = normalizedPath.substringBefore('!').ifBlank { normalizedPath }
+        val isCryptLocal = isInsideCryptTempDir(container, offlineFile) ||
+            container.appState.cryptContext(server, normalizedPath) != null ||
+            container.appState.cryptContext(server, archiveOuterPath) != null
         return ResolvedVideoSource(
             playbackUrl = Uri.fromFile(offlineFile).toString(),
             externalUrl = null,
             isLocalFile = true,
-            isCrypt = false,
+            isCrypt = isCryptLocal,
             isHlsTranscode = false,
-            provider = "离线缓存",
+            provider = if (isCryptLocal) "加密本地文件" else "离线缓存",
             effectiveSize = offlineFile.length().takeIf { it > 0L } ?: obj.size,
             effectiveSign = obj.sign,
             effectiveThumb = obj.thumb,
@@ -1938,11 +2013,33 @@ private suspend fun resolvePlaybackSource(
 
     // 2. Direct URL override (e.g., archive extract or media library pre-resolved URL)
     if (!preferTranscode && !explicitDirectUrl.isNullOrBlank()) {
-        val resolvedOverride = PathUtils.resolveMediaUrl(explicitDirectUrl, serverBase)
-            ?: explicitDirectUrl.trim()
+        val trimmedOverride = explicitDirectUrl.trim()
+        if (trimmedOverride.startsWith("file:", ignoreCase = true)) {
+            val localUriFile = parseLocalFileFromUri(trimmedOverride)
+            val isCryptTempFile = localUriFile != null && isInsideCryptTempDir(container, localUriFile)
+            val archiveOuterPath = normalizedPath.substringBefore('!').ifBlank { normalizedPath }
+            val hasCryptContext = container.appState.cryptContext(server, normalizedPath) != null ||
+                container.appState.cryptContext(server, archiveOuterPath) != null
+            val isCryptFile = isCryptTempFile || hasCryptContext
+            return ResolvedVideoSource(
+                playbackUrl = trimmedOverride,
+                externalUrl = null,
+                isLocalFile = true,
+                isCrypt = isCryptFile,
+                isHlsTranscode = false,
+                provider = if (isCryptFile) "加密本地文件" else "本地文件",
+                effectiveSize = localUriFile?.takeIf { it.exists() && it.isFile }?.length()?.takeIf { it > 0L } ?: obj.size,
+                effectiveSign = obj.sign,
+                effectiveThumb = obj.thumb,
+            )
+        }
+        val resolvedOverride = PathUtils.resolveMediaUrl(trimmedOverride, serverBase)
+            ?: trimmedOverride
+        val strippedPass = PathUtils.containsArchivePassword(resolvedOverride)
+        val safeExternalUrl = PathUtils.sanitizedShareUrl(resolvedOverride)
         return ResolvedVideoSource(
             playbackUrl = resolvedOverride,
-            externalUrl = resolvedOverride,
+            externalUrl = safeExternalUrl,
             isLocalFile = false,
             isCrypt = false,
             isHlsTranscode = false,
@@ -1950,6 +2047,7 @@ private suspend fun resolvePlaybackSource(
             effectiveSize = obj.size,
             effectiveSign = obj.sign,
             effectiveThumb = obj.thumb,
+            archivePasswordStripped = strippedPass,
         )
     }
 

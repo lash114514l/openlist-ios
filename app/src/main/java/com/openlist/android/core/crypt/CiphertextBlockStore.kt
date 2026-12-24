@@ -1,5 +1,6 @@
 package com.openlist.android.core.crypt
 
+import android.system.Os
 import com.openlist.android.core.util.AppLogger
 import com.openlist.android.core.util.PathUtils
 import java.io.File
@@ -273,7 +274,10 @@ class CiphertextBlockStore(
 
         if (!meta.isPinned) {
             val available = availableDiskBytesProvider()
-            if (available < MIN_EPHEMERAL_DISK_HEADROOM_BYTES) {
+            // Negative values (e.g. ResourcePolicySnapshot.UNAVAILABLE_BYTES = -1L) indicate an
+            // unavailable disk probe rather than low headroom; 0L is a valid full-disk reading and
+            // must still block opportunistic ephemeral writes.
+            if (available >= 0L && available < MIN_EPHEMERAL_DISK_HEADROOM_BYTES) {
                 AppLogger.d(
                     "CryptStore",
                     "Skipping ephemeral write for ${fileKey.take(12)}: low disk headroom ($available B)"
@@ -646,6 +650,7 @@ class CiphertextBlockStore(
         class EphemeralEntry(val fileKey: String) {
             var ctFile: File? = null
             var metaFile: File? = null
+            var parsedMeta: CachedCiphertextMeta? = null
             var bytes: Long = 0L
             var fallbackModMs: Long = Long.MIN_VALUE
         }
@@ -655,8 +660,6 @@ class CiphertextBlockStore(
         var totalUsage = 0L
 
         for (file in files) {
-            val size = maxOf(0L, file.length())
-            totalUsage += size
             val name = file.name
             val modMs = file.lastModified()
 
@@ -665,18 +668,40 @@ class CiphertextBlockStore(
                     val key = name.dropLast(META_EXTENSION.length)
                     val entry = entriesByKey.getOrPut(key) { EphemeralEntry(key) }
                     entry.metaFile = file
-                    entry.bytes += size
                     if (modMs > entry.fallbackModMs) entry.fallbackModMs = modMs
                 }
                 name.endsWith(CT_EXTENSION) -> {
                     val key = name.dropLast(CT_EXTENSION.length)
                     val entry = entriesByKey.getOrPut(key) { EphemeralEntry(key) }
                     entry.ctFile = file
-                    entry.bytes += size
                     if (modMs > entry.fallbackModMs) entry.fallbackModMs = modMs
                 }
-                else -> strayFiles.add(file to size)
+                else -> {
+                    val size = maxOf(0L, file.length())
+                    totalUsage += size
+                    strayFiles.add(file to size)
+                }
             }
+        }
+
+        for (entry in entriesByKey.values) {
+            val cached = metaCache[entry.fileKey]?.takeIf { !it.isPinned }
+            val resolvedMeta = cached ?: entry.metaFile?.let { mf ->
+                runCatching {
+                    json.decodeFromString<CachedCiphertextMeta>(mf.readText(Charsets.UTF_8))
+                }.getOrNull()
+            }
+            entry.parsedMeta = resolvedMeta
+
+            var entryBytes = 0L
+            entry.metaFile?.let { mf ->
+                entryBytes += maxOf(0L, mf.length())
+            }
+            entry.ctFile?.let { ct ->
+                entryBytes += physicalCtFileSizeBytes(ct, entry.fileKey, resolvedMeta)
+            }
+            entry.bytes = entryBytes
+            totalUsage += entryBytes
         }
 
         if (totalUsage <= effectiveCap) return@synchronized
@@ -696,17 +721,7 @@ class CiphertextBlockStore(
 
         val ranked = ArrayList<RankedEntry>(entriesByKey.size)
         for (entry in entriesByKey.values) {
-            val cached = metaCache[entry.fileKey]
-            val accessedMs = when {
-                cached != null && !cached.isPinned -> cached.lastAccessedMs
-                entry.metaFile != null -> {
-                    val parsed = runCatching {
-                        json.decodeFromString<CachedCiphertextMeta>(entry.metaFile!!.readText(Charsets.UTF_8))
-                    }.getOrNull()
-                    parsed?.lastAccessedMs ?: entry.fallbackModMs
-                }
-                else -> entry.fallbackModMs
-            }
+            val accessedMs = entry.parsedMeta?.lastAccessedMs ?: entry.fallbackModMs
             ranked.add(RankedEntry(entry, accessedMs))
         }
 
@@ -839,17 +854,82 @@ class CiphertextBlockStore(
     private fun directoryStats(dir: File): Pair<Long, Int> {
         val files = dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }
             ?: return 0L to 0
-        var totalBytes = 0L
+        val ctByKey = HashMap<String, File>()
+        val metaByKey = HashMap<String, File>()
         val keys = HashSet<String>()
+        var totalBytes = 0L
         for (file in files) {
-            totalBytes += maxOf(0L, file.length())
             val name = file.name
             when {
-                name.endsWith(META_EXTENSION) -> keys.add(name.dropLast(META_EXTENSION.length))
-                name.endsWith(CT_EXTENSION) -> keys.add(name.dropLast(CT_EXTENSION.length))
+                name.endsWith(META_EXTENSION) -> {
+                    val key = name.dropLast(META_EXTENSION.length)
+                    keys.add(key)
+                    metaByKey[key] = file
+                    totalBytes += maxOf(0L, file.length())
+                }
+                name.endsWith(CT_EXTENSION) -> {
+                    val key = name.dropLast(CT_EXTENSION.length)
+                    keys.add(key)
+                    ctByKey[key] = file
+                }
+                else -> totalBytes += maxOf(0L, file.length())
             }
         }
+        val isPinnedDir = dir == pinnedDir
+        for ((key, ctFile) in ctByKey) {
+            val cached = metaCache[key]?.takeIf { it.isPinned == isPinnedDir }
+            val resolvedMeta = cached ?: metaByKey[key]?.let { mf ->
+                runCatching {
+                    json.decodeFromString<CachedCiphertextMeta>(mf.readText(Charsets.UTF_8))
+                }.getOrNull()
+            }
+            totalBytes += physicalCtFileSizeBytes(ctFile, key, resolvedMeta)
+        }
         return totalBytes to keys.size
+    }
+
+    /**
+     * Returns allocated physical disk size for a sparse `.ct` ciphertext cache file.
+     * Uses `android.system.Os.stat(path).st_blocks * 512L` on Android, and falls back cleanly
+     * to `min(logicalLength, 32 + presentBlocks * 65552)` when `Os.stat` is unavailable
+     * (e.g. host JVM unit tests) or returns `st_blocks <= 0`.
+     */
+    private fun physicalCtFileSizeBytes(
+        ctFile: File,
+        fileKey: String,
+        metaHint: CachedCiphertextMeta?,
+    ): Long {
+        val logicalLength = maxOf(0L, ctFile.length())
+        if (logicalLength == 0L) return 0L
+
+        val statBlocksBytes: Long = try {
+            val stat = Os.stat(ctFile.path)
+            if (stat != null && stat.st_blocks > 0L) {
+                stat.st_blocks * 512L
+            } else {
+                -1L
+            }
+        } catch (_: Throwable) {
+            -1L
+        }
+        if (statBlocksBytes > 0L) {
+            return statBlocksBytes
+        }
+
+        val meta = metaHint ?: metaCache[fileKey]
+        if (meta != null) {
+            val presentBlocks = maxOf(0L, meta.bitmask.presentCount())
+            val blockSize = RcloneCryptCore.BLOCK_SIZE.toLong()
+            val headerSize = RcloneCryptCore.FILE_HEADER_SIZE.toLong()
+            val estimatedBytes = if (presentBlocks > (Long.MAX_VALUE - headerSize) / blockSize) {
+                logicalLength
+            } else {
+                headerSize + presentBlocks * blockSize
+            }
+            return minOf(logicalLength, estimatedBytes)
+        }
+
+        return logicalLength
     }
 
     private fun ensureDirectory(dir: File) {

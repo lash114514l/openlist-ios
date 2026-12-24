@@ -95,19 +95,35 @@ class RcloneCryptEngine private constructor(
     }
 
     /**
+     * Returns a fresh 80-byte copy of the scrypt-derived key material
+     * (`dataKey(32) || nameKey(32) || nameTweak(16)`) for VaultIndex key derivation.
+     * Callers MUST zero the returned byte array in a `finally` block after use.
+     */
+    fun deriveVaultIndexKeyMaterial(): ByteArray = keys.toCombined80Bytes()
+
+    /**
+     * Zeroes this engine's derived key material in memory.
+     */
+    fun wipeKeys() {
+        keys.wipe()
+    }
+
+    /**
      * Returns a decrypted display label for a raw encrypted remote path's final component.
      */
-    fun decryptedLastComponent(remotePath: String): String? {
+    fun decryptedLastComponent(remotePath: String, isDir: Boolean = false): String? {
         val rel = profile.remoteRelativePath(remotePath) ?: return null
         if (rel.isEmpty()) return null
         val last = rel.split('/').lastOrNull { it.isNotEmpty() } ?: return null
-        return decryptedObjectName(last, isDir = true)
+        return decryptedObjectName(last, isDir = isDir)
     }
 
     /**
      * Maps a plaintext virtual path under `profile.mountPath` to the underlying encrypted remote path.
+     * When [isDir] is `true`, the final segment is treated as a directory (no file suffix in `off`
+     * mode, and respects [CryptProfile.directoryNameEncryption] in `standard` mode).
      */
-    fun encryptedRemotePath(virtualPath: String): String? {
+    fun encryptedRemotePath(virtualPath: String, isDir: Boolean = false): String? {
         val rel = profile.relativePath(virtualPath) ?: return null
         if (rel.isEmpty()) return profile.normalizedRemotePath()
         val parts = rel.split('/').filter { it.isNotEmpty() }
@@ -118,15 +134,15 @@ class RcloneCryptEngine private constructor(
             "off" -> {
                 val suffix = effectiveEncryptedSuffix
                 parts.mapIndexed { idx, seg ->
-                    if (idx == parts.lastIndex) seg + suffix else seg
+                    if (!isDir && idx == parts.lastIndex) seg + suffix else seg
                 }
             }
             "standard" -> {
                 val list = ArrayList<String>(parts.size)
                 for (idx in parts.indices) {
                     val seg = parts[idx]
-                    val isFile = (idx == parts.lastIndex)
-                    if (isFile || profile.directoryNameEncryption) {
+                    val isFinalFile = !isDir && (idx == parts.lastIndex)
+                    if (isFinalFile || profile.directoryNameEncryption) {
                         val encrypted = encryptSegment(seg) ?: return null
                         list.add(encrypted)
                     } else {
@@ -149,23 +165,23 @@ class RcloneCryptEngine private constructor(
      * encrypted remote path (normalized as-is). When both prefixes match, the longer prefix wins
      * (ties favor `mountPath` over `remotePath`, matching iOS v1.9.3).
      */
-    fun resolveEncryptedRemotePath(path: String): String? {
-        val hasMount = profile.relativePath(path) != null
-        val hasRemote = profile.remoteRelativePath(path) != null
+    fun resolveEncryptedRemotePath(virtualPath: String, isDir: Boolean = false): String? {
+        val hasMount = profile.relativePath(virtualPath) != null
+        val hasRemote = profile.remoteRelativePath(virtualPath) != null
         if (hasMount && hasRemote) {
             val mountLen = profile.normalizedMountPath().length
             val remoteLen = profile.normalizedRemotePath().length
             return if (mountLen >= remoteLen) {
-                encryptedRemotePath(path)
+                encryptedRemotePath(virtualPath, isDir = isDir)
             } else {
-                PathUtils.normalizePath(path)
+                PathUtils.normalizePath(virtualPath)
             }
         }
         if (hasRemote) {
-            return PathUtils.normalizePath(path)
+            return PathUtils.normalizePath(virtualPath)
         }
         if (hasMount) {
-            return encryptedRemotePath(path)
+            return encryptedRemotePath(virtualPath, isDir = isDir)
         }
         return null
     }
@@ -366,6 +382,21 @@ class RcloneCryptEngine private constructor(
                 eldest: MutableMap.MutableEntry<String, RcloneCryptEngine>?,
             ): Boolean = size > MAX_CACHED_ENGINES
         }
+        private val vaultKeyMaterialCache = object : LinkedHashMap<String, CryptKeyMaterial>(
+            MAX_CACHED_ENGINES,
+            0.75f,
+            true,
+        ) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, CryptKeyMaterial>?,
+            ): Boolean {
+                if (size > MAX_CACHED_ENGINES) {
+                    eldest?.value?.wipe()
+                    return true
+                }
+                return false
+            }
+        }
 
         /**
          * Reveals an obfuscated credential ONLY when prefixed with `"___Obfuscated___"`.
@@ -399,6 +430,7 @@ class RcloneCryptEngine private constructor(
                 return null
             }
 
+            val vaultCacheKey = makeVaultMaterialCacheKey(revealedPw, revealedSalt)
             val created = RcloneCryptEngine(profile = profile, keys = keys)
             synchronized(cacheLock) {
                 engineCache[cacheKey]?.let { existing ->
@@ -406,16 +438,59 @@ class RcloneCryptEngine private constructor(
                     return existing
                 }
                 engineCache[cacheKey] = created
+                if (!vaultKeyMaterialCache.containsKey(vaultCacheKey)) {
+                    vaultKeyMaterialCache[vaultCacheKey] = keys.deepCopy()
+                }
             }
             return created
         }
 
         /**
-         * Clears the in-memory LRU engine cache.
+         * Returns a fresh 80-byte copy of the `scrypt(N=16384, r=8, p=1)` key material
+         * (`dataKey(32) || nameKey(32) || nameTweak(16)`) for [password] and [salt], using
+         * the wipeable in-memory cache so repeated VaultIndex lookups avoid redundant scrypt runs.
+         * Callers MUST zero the returned array in a `finally` block after use.
+         */
+        fun deriveVaultIndexKeyMaterial(password: String, salt: String): ByteArray {
+            val revealedPw = revealIfNeeded(password)
+            val revealedSalt = revealIfNeeded(salt)
+            val cacheKey = makeVaultMaterialCacheKey(revealedPw, revealedSalt)
+
+            synchronized(cacheLock) {
+                vaultKeyMaterialCache[cacheKey]?.let { return it.toCombined80Bytes() }
+            }
+
+            val derived = RcloneCryptCore.deriveKeys(revealedPw, revealedSalt)
+            val combined = derived.toCombined80Bytes()
+            synchronized(cacheLock) {
+                val existing = vaultKeyMaterialCache[cacheKey]
+                if (existing != null) {
+                    derived.wipe()
+                } else {
+                    vaultKeyMaterialCache[cacheKey] = derived
+                }
+            }
+            return combined
+        }
+
+        /**
+         * Clears the in-memory LRU engine and vault key-material caches and zeroes all derived
+         * key byte arrays (`dataKey`, `nameKey`, `nameTweak`).
          */
         fun clearCache() {
+            val enginesToWipe: List<RcloneCryptEngine>
+            val vaultKeysToWipe: List<CryptKeyMaterial>
             synchronized(cacheLock) {
+                enginesToWipe = engineCache.values.toList()
                 engineCache.clear()
+                vaultKeysToWipe = vaultKeyMaterialCache.values.toList()
+                vaultKeyMaterialCache.clear()
+            }
+            for (engine in enginesToWipe) {
+                engine.keys.wipe()
+            }
+            for (material in vaultKeysToWipe) {
+                material.wipe()
             }
         }
 
@@ -427,14 +502,18 @@ class RcloneCryptEngine private constructor(
             val digest = MessageDigest.getInstance("SHA-256")
             fun feed(value: String) {
                 val utf8 = value.toByteArray(Charsets.UTF_8)
-                val lenBuf = ByteArray(8)
-                val len = utf8.size.toLong()
-                for (i in 0 until 8) {
-                    lenBuf[i] = ((len ushr (i * 8)) and 0xFFL).toByte()
-                }
-                digest.update(lenBuf)
-                if (utf8.isNotEmpty()) {
-                    digest.update(utf8)
+                try {
+                    val lenBuf = ByteArray(8)
+                    val len = utf8.size.toLong()
+                    for (i in 0 until 8) {
+                        lenBuf[i] = ((len ushr (i * 8)) and 0xFFL).toByte()
+                    }
+                    digest.update(lenBuf)
+                    if (utf8.isNotEmpty()) {
+                        digest.update(utf8)
+                    }
+                } finally {
+                    utf8.fill(0)
                 }
             }
 
@@ -448,6 +527,32 @@ class RcloneCryptEngine private constructor(
             feed(profile.filenameEncoding)
             feed(profile.encryptedSuffix)
 
+            return bytesToLowerHex(digest.digest())
+        }
+
+        private fun makeVaultMaterialCacheKey(
+            revealedPw: String,
+            revealedSalt: String,
+        ): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            fun feed(value: String) {
+                val utf8 = value.toByteArray(Charsets.UTF_8)
+                try {
+                    val lenBuf = ByteArray(8)
+                    val len = utf8.size.toLong()
+                    for (i in 0 until 8) {
+                        lenBuf[i] = ((len ushr (i * 8)) and 0xFFL).toByte()
+                    }
+                    digest.update(lenBuf)
+                    if (utf8.isNotEmpty()) {
+                        digest.update(utf8)
+                    }
+                } finally {
+                    utf8.fill(0)
+                }
+            }
+            feed(revealedPw)
+            feed(revealedSalt)
             return bytesToLowerHex(digest.digest())
         }
 

@@ -139,6 +139,7 @@ import com.openlist.android.ui.theme.OpenListTheme
 import com.openlist.android.ui.theme.liquidGlass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -162,6 +163,7 @@ private class GalleryLoadedImage(
     val pixelHeight: Int?,
     val directUrl: String?,
     val isCrypt: Boolean,
+    val archivePasswordStripped: Boolean = false,
     val version: Long = System.nanoTime(),
 ) {
     val coilModel: Any?
@@ -294,13 +296,28 @@ private fun ImageGalleryContent(
         currentLoaded?.isCrypt ?: (container.appState.cryptContext(server, currentPath) != null)
     }
 
-    // Track encrypted viewing privacy flag
+    val ephemeralExportFiles = remember { mutableListOf<File>() }
+
+    fun isInsideCryptTemp(file: File): Boolean = runCatching {
+        val dirPath = container.previewFileCache.cryptTempDirectory.canonicalFile.path
+        val filePath = file.canonicalFile.path
+        filePath == dirPath || filePath.startsWith(dirPath + File.separator)
+    }.getOrDefault(false)
+
+    // Track encrypted viewing privacy flag and clean up ephemeral share exports on exit
     LaunchedEffect(isCurrentCrypt) {
         container.appLockManager.setEncryptedContentActive(isCurrentCrypt, cryptLockToken)
     }
     DisposableEffect(Unit) {
         onDispose {
             container.appLockManager.setEncryptedContentActive(false, cryptLockToken)
+            val exportsToDelete = ephemeralExportFiles.toList()
+            ephemeralExportFiles.clear()
+            if (exportsToDelete.isNotEmpty()) {
+                container.appScope.launch(Dispatchers.IO) {
+                    exportsToDelete.forEach { container.previewFileCache.deleteEphemeralFile(it) }
+                }
+            }
         }
     }
 
@@ -410,7 +427,8 @@ private fun ImageGalleryContent(
             }
             throw ce
         } catch (t: Throwable) {
-            AppLogger.w("ImageGallery", "Failed to load image $path: ${t.message}")
+            val safePath = if (container.appState.cryptContext(server, path) != null) "<crypt>" else path
+            AppLogger.w("ImageGallery", "Failed to load image $safePath: ${t.message}")
             pageStates[path] = GalleryPageState.Error(t.message ?: "图片加载失败")
         }
     }
@@ -477,15 +495,42 @@ private fun ImageGalleryContent(
         }
     }
 
-    suspend fun materializeFileForExportOrShare(loaded: GalleryLoadedImage, item: OpenListObject): File {
-        loaded.localFile?.takeIf { it.exists() }?.let { return it }
+    suspend fun materializeFileForExportOrShare(
+        loaded: GalleryLoadedImage,
+        item: OpenListObject,
+        forExternalShare: Boolean,
+    ): Pair<File, Boolean> {
+        loaded.localFile?.takeIf { it.exists() }?.let { local ->
+            if (forExternalShare && isInsideCryptTemp(local)) {
+                val exportCopy = withContext(Dispatchers.IO) {
+                    container.previewFileCache.createShareExportFile(item.name).also { dst ->
+                        local.copyTo(dst, overwrite = true)
+                    }
+                }
+                return exportCopy to true
+            }
+            return local to false
+        }
         val bytes = loaded.bytes ?: throw IllegalStateException("原图尚未加载完成")
+        if (loaded.isCrypt) {
+            val staged = withContext(Dispatchers.IO) {
+                val dst = if (forExternalShare) {
+                    container.previewFileCache.createShareExportFile(item.name)
+                } else {
+                    container.previewFileCache.createEphemeralCryptFile(item.name)
+                }
+                dst.writeBytes(bytes)
+                dst
+            }
+            return staged to true
+        }
         val ext = PathUtils.fileExtension(item.name).ifEmpty { "jpg" }
-        return container.previewFileCache.saveBytes(
+        val cached = container.previewFileCache.saveBytes(
             key = "gallery-export|${server.id}|${loaded.path}|${item.size}|${item.modified}",
             extension = ext,
             bytes = bytes,
         )
+        return cached to false
     }
 
     fun saveCurrentToGallery() {
@@ -497,8 +542,16 @@ private fun ImageGalleryContent(
         }
         isSavingToGallery = true
         scope.launch {
+            var ephemeralTemp: File? = null
             try {
-                val file = materializeFileForExportOrShare(loaded, currentItem)
+                val (file, isEphemeral) = materializeFileForExportOrShare(
+                    loaded = loaded,
+                    item = currentItem,
+                    forExternalShare = false,
+                )
+                if (isEphemeral) {
+                    ephemeralTemp = file
+                }
                 val result = container.offlineManager.saveFileToGallery(
                     file = file,
                     displayName = currentItem.name,
@@ -512,6 +565,11 @@ private fun ImageGalleryContent(
             } catch (t: Throwable) {
                 snackbarHostState.showSnackbar("保存失败：${t.message ?: "未知错误"}")
             } finally {
+                ephemeralTemp?.let { temp ->
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        container.previewFileCache.deleteEphemeralFile(temp)
+                    }
+                }
                 isSavingToGallery = false
             }
         }
@@ -527,7 +585,14 @@ private fun ImageGalleryContent(
         isPreparingShare = true
         scope.launch {
             try {
-                val file = materializeFileForExportOrShare(loaded, currentItem)
+                val (file, isEphemeral) = materializeFileForExportOrShare(
+                    loaded = loaded,
+                    item = currentItem,
+                    forExternalShare = true,
+                )
+                if (isEphemeral) {
+                    ephemeralExportFiles.add(file)
+                }
                 val contentUri = container.previewFileCache.contentUri(context, file)
                 val mime = PathUtils.mimeTypeForName(currentItem.name)
                 val intent = Intent(Intent.ACTION_SEND).apply {
@@ -997,10 +1062,15 @@ private fun ImageGalleryContent(
                         item = currentItem,
                         exif = currentLoaded?.exif,
                         decodedDimensions = currentLoaded?.dimensions,
-                        directUrl = currentLoaded?.directUrl,
+                        directUrl = currentLoaded?.directUrl?.let { PathUtils.sanitizedShareUrl(it) },
                         isCrypt = isCurrentCrypt,
                         onFeedback = { msg ->
-                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                            val finalMsg = if (currentLoaded?.archivePasswordStripped == true && msg.contains("图片直链")) {
+                                "$msg（已自动移除压缩包密码）"
+                            } else {
+                                msg
+                            }
+                            scope.launch { snackbarHostState.showSnackbar(finalMsg) }
                         },
                         onDismiss = { showExifSheet = false },
                     )
@@ -1016,10 +1086,15 @@ private fun ImageGalleryContent(
             item = currentItem,
             exif = currentLoaded?.exif,
             decodedDimensions = currentLoaded?.dimensions,
-            directUrl = currentLoaded?.directUrl,
+            directUrl = currentLoaded?.directUrl?.let { PathUtils.sanitizedShareUrl(it) },
             isCrypt = isCurrentCrypt,
             onFeedback = { msg ->
-                scope.launch { snackbarHostState.showSnackbar(msg) }
+                val finalMsg = if (currentLoaded?.archivePasswordStripped == true && msg.contains("图片直链")) {
+                    "$msg（已自动移除压缩包密码）"
+                } else {
+                    msg
+                }
+                scope.launch { snackbarHostState.showSnackbar(finalMsg) }
             },
             onDismiss = { showExifSheet = false },
         )
@@ -1482,8 +1557,9 @@ private suspend fun loadFullGalleryImage(
             exif = exif,
             pixelWidth = dims?.first ?: exif.width,
             pixelHeight = dims?.second ?: exif.height,
-            directUrl = resolvedUrl,
+            directUrl = PathUtils.sanitizedShareUrl(resolvedUrl),
             isCrypt = false,
+            archivePasswordStripped = PathUtils.containsArchivePassword(resolvedUrl),
         )
     }
 

@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.KeyStoreException
@@ -52,6 +53,12 @@ interface CredentialStore {
     }
 
     suspend fun clear()
+
+    /**
+     * Scrubs decrypted credentials held in RAM without modifying persisted encrypted storage.
+     * Invoked during AppLock transitions (AND-CORE-02).
+     */
+    fun clearMemoryCache() {}
 
     companion object {
         const val KEY_ALIAS: String = "openlist_master_aes_gcm_v1"
@@ -119,6 +126,10 @@ class AndroidSecureCredentialStore(
     private val dataStore: DataStore<Preferences> = context.applicationContext.secureCredsDataStore
     private val cache = ConcurrentHashMap<String, OptionalValue>()
     private val keyLock = Any()
+
+    override fun clearMemoryCache() {
+        cache.clear()
+    }
 
     override suspend fun preload() = withContext(Dispatchers.IO) {
         val prefs = try {
@@ -217,14 +228,13 @@ class AndroidSecureCredentialStore(
     }
 
     override suspend fun set(key: String, value: String) = withContext(Dispatchers.IO) {
-        cache[key] = OptionalValue.Present(value)
         val encoded = try {
             encryptWithRecovery(value)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             AppLogger.e("SecureStore", "Failed to encrypt credential key=$key: ${e.message}")
-            return@withContext
+            throw IOException("Failed to encrypt credential key=$key", e)
         }
         val prefKey = stringPreferencesKey(key)
         try {
@@ -235,7 +245,9 @@ class AndroidSecureCredentialStore(
             throw e
         } catch (e: Exception) {
             AppLogger.e("SecureStore", "Failed to persist credential key=$key: ${e.message}")
+            throw IOException("Failed to persist credential key=$key", e)
         }
+        cache[key] = OptionalValue.Present(value)
     }
 
     override suspend fun remove(key: String): Unit = withContext(Dispatchers.IO) {
@@ -397,18 +409,37 @@ class AndroidSecureCredentialStore(
             if (forceRegenerate) {
                 runCatching { keyStore.deleteEntry(CredentialStore.KEY_ALIAS) }
             } else {
-                val existing = try {
-                    keyStore.getKey(CredentialStore.KEY_ALIAS, null) as? SecretKey
-                } catch (e: UnrecoverableKeyException) {
-                    AppLogger.w("SecureStore", "Unrecoverable master key; deleting alias: ${e.message}")
-                    runCatching { keyStore.deleteEntry(CredentialStore.KEY_ALIAS) }
-                    null
+                val hasAlias = try {
+                    keyStore.containsAlias(CredentialStore.KEY_ALIAS)
                 } catch (e: KeyStoreException) {
-                    AppLogger.w("SecureStore", "KeyStoreException reading master key; deleting alias: ${e.message}")
-                    runCatching { keyStore.deleteEntry(CredentialStore.KEY_ALIAS) }
-                    null
+                    AppLogger.w(
+                        "SecureStore",
+                        "Transient KeyStoreException checking master key alias (preserving existing entry): ${e.message}",
+                    )
+                    throw e
                 }
-                if (existing != null) return existing
+                if (hasAlias) {
+                    val existing = try {
+                        keyStore.getKey(CredentialStore.KEY_ALIAS, null) as? SecretKey
+                    } catch (e: KeyPermanentlyInvalidatedException) {
+                        AppLogger.w("SecureStore", "Master key permanently invalidated: ${e.message}")
+                        throw e
+                    } catch (e: UnrecoverableKeyException) {
+                        AppLogger.w("SecureStore", "Master key unrecoverable: ${e.message}")
+                        throw e
+                    } catch (e: KeyStoreException) {
+                        // AND-CORE-04: Never delete the master key on transient Keymaster/TEE/Direct Boot errors.
+                        AppLogger.w(
+                            "SecureStore",
+                            "Transient KeyStoreException reading master key (preserving existing entry): ${e.message}",
+                        )
+                        throw e
+                    }
+                    if (existing != null) return existing
+                    throw UnrecoverableKeyException(
+                        "KeyStore alias ${CredentialStore.KEY_ALIAS} resolved to null SecretKey",
+                    )
+                }
             }
 
             val keyGenerator = KeyGenerator.getInstance(

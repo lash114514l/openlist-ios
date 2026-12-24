@@ -1,10 +1,16 @@
 package com.openlist.android.ui.settings
 
+import android.app.Activity
 import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import com.openlist.android.core.util.AppLogger
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -196,6 +202,121 @@ fun SettingsScreen(
     var showClearFavoritesConfirm by remember { mutableStateOf(false) }
     var infoAlertMessage by remember { mutableStateOf<String?>(null) }
     var selectedCategory by remember { mutableStateOf(SettingsCategory.SERVERS) }
+    var isVerifyingAppLockDisable by remember { mutableStateOf(false) }
+    val fragmentActivity = remember(context) { context.findFragmentActivity() }
+
+    fun commitDisableAppLock() {
+        isVerifyingAppLockDisable = false
+        container.appState.updateSettings { it.copy(appLockEnabled = false) }
+        container.appLockManager.syncInitialEnabled(false)
+    }
+
+    val confirmDisableAppLockLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            commitDisableAppLock()
+        } else {
+            isVerifyingAppLockDisable = false
+            infoAlertMessage = "已取消身份验证，应用锁保持开启。"
+        }
+    }
+
+    fun launchLegacyDisableCredentialPrompt(activity: androidx.fragment.app.FragmentActivity) {
+        @Suppress("DEPRECATION")
+        val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        @Suppress("DEPRECATION")
+        val intent = km?.createConfirmDeviceCredentialIntent(
+            "关闭应用锁",
+            "请验证设备锁屏密码以关闭应用锁",
+        )
+        if (intent != null) {
+            runCatching {
+                confirmDisableAppLockLauncher.launch(intent)
+            }.onFailure { ex ->
+                AppLogger.w("SettingsScreen", "Keyguard confirm intent for disabling AppLock failed: ${ex.message}")
+                isVerifyingAppLockDisable = false
+                infoAlertMessage = "无法拉起设备锁屏验证，应用锁保持开启。"
+            }
+        } else {
+            isVerifyingAppLockDisable = false
+            infoAlertMessage = "当前设备未启用锁屏密码或生物识别，无法验证身份以关闭应用锁。"
+        }
+    }
+
+    fun requestDisableAppLock() {
+        if (isVerifyingAppLockDisable) return
+        val activity = fragmentActivity
+        if (activity == null) {
+            infoAlertMessage = "无法获取活动窗口，无法验证身份以关闭应用锁，请重启应用后重试。"
+            return
+        }
+        val bm = BiometricManager.from(activity)
+        val allowedAuthenticators = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        }
+
+        val canUseBiometricPrompt = runCatching {
+            bm.canAuthenticate(allowedAuthenticators) == BiometricManager.BIOMETRIC_SUCCESS
+        }.getOrDefault(false)
+
+        if (!canUseBiometricPrompt) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                isVerifyingAppLockDisable = true
+                launchLegacyDisableCredentialPrompt(activity)
+            } else {
+                infoAlertMessage = "当前设备未启用生物识别或锁屏密码，无法完成关闭应用锁所需的身份验证。"
+            }
+            return
+        }
+
+        isVerifyingAppLockDisable = true
+        try {
+            val prompt = BiometricPrompt(
+                activity,
+                ContextCompat.getMainExecutor(activity),
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        commitDisableAppLock()
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        isVerifyingAppLockDisable = false
+                        infoAlertMessage = when (errorCode) {
+                            BiometricPrompt.ERROR_USER_CANCELED,
+                            BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                            BiometricPrompt.ERROR_CANCELED,
+                            -> "已取消身份验证，应用锁保持开启。"
+                            else -> errString.toString().ifBlank { "身份验证失败，应用锁保持开启。" }
+                        }
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        // System prompt remains visible for retry; keep AppLock enabled.
+                    }
+                },
+            )
+            val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("关闭应用锁")
+                .setSubtitle("请验证生物识别或设备锁屏密码以关闭应用锁")
+                .setAllowedAuthenticators(allowedAuthenticators)
+                .build()
+            prompt.authenticate(promptInfo)
+        } catch (ex: Exception) {
+            AppLogger.w("SettingsScreen", "BiometricPrompt for disabling AppLock failed: ${ex.message}")
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                launchLegacyDisableCredentialPrompt(activity)
+            } else {
+                isVerifyingAppLockDisable = false
+                infoAlertMessage = ex.message?.takeIf { it.isNotBlank() } ?: "无法拉起身份验证，应用锁保持开启。"
+            }
+        }
+    }
 
     // Clear COMPACT floating tab bar + optional MiniAudioPlayerBar cleanly
     val bottomBarClearance = when (layoutInfo.widthTier) {
@@ -519,8 +640,7 @@ fun SettingsScreen(
                             infoAlertMessage = check.message ?: "当前设备未启用锁屏密码或生物识别，无法开启应用锁。"
                         }
                     } else {
-                        container.appState.updateSettings { it.copy(appLockEnabled = false) }
-                        container.appLockManager.syncInitialEnabled(false)
+                        requestDisableAppLock()
                     }
                 },
             )

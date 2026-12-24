@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -191,6 +192,13 @@ fun OpenListRootApp(
         val offlineError by container.offlineManager.lastErrorMessage.collectAsState()
         val currentAudioTrack by container.audioPlayerManager.currentTrack.collectAsState()
 
+        var hasUnlockedSinceLaunch by remember { mutableStateOf(false) }
+        LaunchedEffect(isLoaded, isLocked) {
+            if (isLoaded && !isLocked) {
+                hasUnlockedSinceLaunch = true
+            }
+        }
+
         var selectedTab by remember { mutableIntStateOf(0) }
         var padSidebarExpanded by remember { mutableStateOf(true) }
         // Keyed by target serverId so cross-server folder jumps survive navResetNonce increments cleanly
@@ -259,13 +267,15 @@ fun OpenListRootApp(
         val ambientBackdrop = rememberLayerBackdrop()
         val rootContentBackdrop = rememberLayerBackdrop()
         val appLockBackdrop = rememberLayerBackdrop()
+        val isLockScreenBlocking = isLocked || isPrivacyShieldActive
 
         Box(modifier = Modifier.fillMaxSize()) {
-            // Everything beneath AppLockOverlay is recorded into appLockBackdrop so the lock screen
-            // renders genuine heavy-blur Liquid Glass over live app content with zero self-sampling.
+            // Underlying app content: isolate TalkBack semantics while locked/shielded and avoid
+            // composing authenticated tabs on cold-start launch until the first unlock completes.
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .then(if (isLockScreenBlocking) Modifier.clearAndSetSemantics {} else Modifier)
                     .layerBackdrop(appLockBackdrop),
             ) {
                 CompositionLocalProvider(
@@ -275,25 +285,27 @@ fun OpenListRootApp(
                 ) {
                     val currentServer = activeServer
                     when {
-                        !isLoaded -> {
+                        !isLoaded || (isLocked && !hasUnlockedSinceLaunch) -> {
                             AmbientGlassBackground(
                                 modifier = Modifier.layerBackdrop(ambientBackdrop),
                             )
-                            CompositionLocalProvider(LocalContentBackdrop provides ambientBackdrop) {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    GlassCircle(
-                                        size = 76.dp,
-                                        backdrop = ambientBackdrop,
-                                        chromaticAberration = true,
+                            if (!isLoaded) {
+                                CompositionLocalProvider(LocalContentBackdrop provides ambientBackdrop) {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center,
                                     ) {
-                                        CircularProgressIndicator(
-                                            color = colors.accent,
-                                            strokeWidth = 2.5.dp,
-                                            modifier = Modifier.size(30.dp),
-                                        )
+                                        GlassCircle(
+                                            size = 76.dp,
+                                            backdrop = ambientBackdrop,
+                                            chromaticAberration = true,
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = colors.accent,
+                                                strokeWidth = 2.5.dp,
+                                                modifier = Modifier.size(30.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -827,8 +839,9 @@ fun OpenListRootApp(
                 }
             }
 
-            // Top-level AppLock / Privacy Shield overlay always composed strictly OUTSIDE
-            // appLockBackdrop so it blurs the live underlying app screen with zero recursion.
+            // Top-level AppLock / Privacy Shield overlay mounts immediately in a non-dismissible
+            // full-screen FLAG_SECURE Dialog window so it renders above all ModalBottomSheet,
+            // AlertDialog, Dialog, and DropdownMenu child windows.
             CompositionLocalProvider(
                 LocalContentBackdrop provides appLockBackdrop,
                 LocalAmbientBackdrop provides ambientBackdrop,

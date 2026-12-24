@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <cache-path name="cache" path="." />
-    <files-path name="files" path="." />
-    <external-cache-path name="external_cache" path="." />
-    <external-files-path name="external_files" path="." />
+    <files-path name="offline_media" path="openlist_offline/" />
+    <cache-path name="preview_cache" path="openlist_preview_cache/" />
+    <cache-path name="log_exports" path="openlist_logs/" />
+    <cache-path name="exports" path="openlist_exports/" />
 </paths>

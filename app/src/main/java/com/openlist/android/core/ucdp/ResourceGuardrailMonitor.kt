@@ -38,7 +38,7 @@ data class ResourcePolicySnapshot(
     val allowOpportunisticPrefetch: Boolean
         get() = !isOffline &&
             !isThrottled &&
-            (availableOpportunisticBytes <= 0L || availableOpportunisticBytes >= MIN_PREFETCH_HEADROOM_BYTES)
+            (availableOpportunisticBytes < 0L || availableOpportunisticBytes >= MIN_PREFETCH_HEADROOM_BYTES)
 
     val allowAggressiveGalleryPeeking: Boolean
         get() = !isOffline && !isThrottled
@@ -59,7 +59,7 @@ data class ResourcePolicySnapshot(
 
     val recommendedEphemeralCacheCapBytes: Long
         get() = when {
-            availableOpportunisticBytes <= 0L -> 512L * 1024L * 1024L
+            availableOpportunisticBytes < 0L -> 512L * 1024L * 1024L
             availableOpportunisticBytes < 512L * 1024L * 1024L -> 128L * 1024L * 1024L
             availableOpportunisticBytes < 2L * 1024L * 1024L * 1024L -> 256L * 1024L * 1024L
             else -> 1024L * 1024L * 1024L
@@ -74,6 +74,7 @@ data class ResourcePolicySnapshot(
         }
 
     companion object {
+        const val UNAVAILABLE_BYTES: Long = -1L
         const val DEFAULT_OPPORTUNISTIC_BYTES: Long = 2L * 1024L * 1024L * 1024L
         const val MIN_PREFETCH_HEADROOM_BYTES: Long = 256L * 1024L * 1024L
     }
@@ -297,6 +298,16 @@ class ResourceGuardrailMonitor(
                             _policy.value = current.copy(availableOpportunisticBytes = available)
                         }
                     }
+                } else if (lastDiskProbeMs.get() == 0L) {
+                    cachedAvailableBytes.set(ResourcePolicySnapshot.UNAVAILABLE_BYTES)
+                    if (!testOverrideActive.get()) {
+                        val current = _policy.value
+                        if (current.availableOpportunisticBytes != ResourcePolicySnapshot.UNAVAILABLE_BYTES) {
+                            _policy.value = current.copy(
+                                availableOpportunisticBytes = ResourcePolicySnapshot.UNAVAILABLE_BYTES,
+                            )
+                        }
+                    }
                 }
             } finally {
                 diskProbeInFlight.set(false)
@@ -306,14 +317,31 @@ class ResourceGuardrailMonitor(
 
     private fun probeAvailableBytes(dir: File): Long {
         val target = if (dir.exists()) dir else (dir.parentFile ?: dir)
-        val statFsBytes = runCatching { StatFs(target.path).availableBytes }.getOrDefault(-1L)
-        if (statFsBytes > 0L) {
+        val statFsBytes = try {
+            val statFs = StatFs(target.path)
+            // Guard against JVM unit-test stubs (isReturnDefaultValues = true) where totalBytes == 0L.
+            if (statFs.totalBytes > 0L) {
+                maxOf(0L, statFs.availableBytes)
+            } else {
+                ResourcePolicySnapshot.UNAVAILABLE_BYTES
+            }
+        } catch (_: Throwable) {
+            ResourcePolicySnapshot.UNAVAILABLE_BYTES
+        }
+        if (statFsBytes >= 0L) {
             return statFsBytes
         }
-        return runCatching {
-            val usable = target.usableSpace
-            if (usable > 0L) usable else -1L
-        }.getOrDefault(-1L)
+        return try {
+            if (!target.exists()) {
+                ResourcePolicySnapshot.UNAVAILABLE_BYTES
+            } else if (target.totalSpace > 0L) {
+                maxOf(0L, target.usableSpace)
+            } else {
+                ResourcePolicySnapshot.UNAVAILABLE_BYTES
+            }
+        } catch (_: Throwable) {
+            ResourcePolicySnapshot.UNAVAILABLE_BYTES
+        }
     }
 
     companion object {

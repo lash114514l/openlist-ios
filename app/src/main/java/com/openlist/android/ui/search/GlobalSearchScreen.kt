@@ -178,6 +178,7 @@ fun GlobalSearchScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by container.appState.settings.collectAsState()
+    val cryptProfiles by container.appState.cryptProfiles.collectAsState()
     val favorites by container.appState.favorites.collectAsState()
     val offlineRecords by container.offlineManager.records.collectAsState()
     val activeDownloads by container.offlineManager.activeTasks.collectAsState()
@@ -214,6 +215,20 @@ fun GlobalSearchScreen(
         if (restrictToSubtree && normalizedInitialScope != null) normalizedInitialScope else rootPath
     }
 
+    // Fail-closed Crypt scope check: never send plaintext keywords or Crypt paths to remote /api/fs/search.
+    val isActiveScopeCrypt = remember(cryptProfiles, server.id, activeSearchParent) {
+        container.appState.cryptContext(server, activeSearchParent) != null ||
+            cryptProfiles.any { profile ->
+                profile.isEnabled &&
+                    profile.serverId == server.id &&
+                    (profile.relativePath(activeSearchParent) != null ||
+                        profile.remoteRelativePath(activeSearchParent) != null)
+            }
+    }
+    val hasEnabledCryptProfiles = remember(cryptProfiles, server.id) {
+        cryptProfiles.any { it.isEnabled && it.serverId == server.id }
+    }
+
     val offlinePathSet = remember(offlineRecords, server.id) {
         offlineRecords.filter { it.serverId == server.id }.map { it.path }.toSet()
     }
@@ -244,7 +259,14 @@ fun GlobalSearchScreen(
     }
 
     // 320ms debounced concurrent search (cancels stale requests cleanly without re-fetching on client mediaFilter taps)
-    LaunchedEffect(server.id, query, serverScope, activeSearchParent, settings.enableEncryptedVaultIndex) {
+    LaunchedEffect(
+        server.id,
+        query,
+        serverScope,
+        activeSearchParent,
+        isActiveScopeCrypt,
+        settings.enableEncryptedVaultIndex,
+    ) {
         loadMoreJob?.cancel()
         loadMoreJob = null
         isLoadingMore = false
@@ -268,34 +290,40 @@ fun GlobalSearchScreen(
 
         try {
             coroutineScope {
-                val remoteDeferred = async(Dispatchers.IO) {
-                    suspend fun fetchPage1(): SearchPageResponse {
-                        val api = container.appState.api(server)
-                        val pwd = container.appState.folderPassword(server.id, activeSearchParent)
-                        return api.search(
-                            parent = activeSearchParent,
-                            keywords = trimmed,
-                            scope = serverScope,
-                            page = 1,
-                            perPage = SEARCH_PAGE_SIZE,
-                            password = pwd,
-                        )
-                    }
-                    try {
-                        val page = try {
-                            fetchPage1()
-                        } catch (e: OpenListApiError.Unauthorized) {
-                            if (container.appState.reauthenticateIfNeeded(server)) {
-                                fetchPage1()
-                            } else {
-                                throw e
-                            }
+                val skipRemoteForCrypt = isActiveScopeCrypt ||
+                    container.appState.cryptContext(server, activeSearchParent) != null
+                val remoteDeferred = if (skipRemoteForCrypt) {
+                    null
+                } else {
+                    async(Dispatchers.IO) {
+                        suspend fun fetchPage1(): SearchPageResponse {
+                            val api = container.appState.api(server)
+                            val pwd = container.appState.folderPassword(server.id, activeSearchParent)
+                            return api.search(
+                                parent = activeSearchParent,
+                                keywords = trimmed,
+                                scope = serverScope,
+                                page = 1,
+                                perPage = SEARCH_PAGE_SIZE,
+                                password = pwd,
+                            )
                         }
-                        Result.success(page)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Result.failure(e)
+                        try {
+                            val page = try {
+                                fetchPage1()
+                            } catch (e: OpenListApiError.Unauthorized) {
+                                if (container.appState.reauthenticateIfNeeded(server)) {
+                                    fetchPage1()
+                                } else {
+                                    throw e
+                                }
+                            }
+                            Result.success(page)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
                     }
                 }
                 val vaultDeferred = async(Dispatchers.IO) {
@@ -325,27 +353,33 @@ fun GlobalSearchScreen(
                     }
                 }
 
-                val remoteOutcome = remoteDeferred.await()
+                val remoteOutcome = remoteDeferred?.await()
                 val vaultHits = vaultDeferred.await()
 
                 if (gen != searchGeneration) return@coroutineScope
 
                 vaultResults = vaultHits
-                remoteOutcome.onSuccess { pageResp ->
-                    remoteResults = pageResp.safeContent
-                    remoteTotal = pageResp.total
-                }.onFailure { err ->
+                if (remoteOutcome == null) {
                     remoteResults = emptyList()
                     remoteTotal = 0L
-                    val rawMsg = err.message.orEmpty()
-                    remoteError = if (
-                        rawMsg.contains("index", ignoreCase = true) ||
-                        rawMsg.contains("500") ||
-                        rawMsg.contains("not enabled", ignoreCase = true)
-                    ) {
-                        "服务端搜索索引未开启或尚未构建"
-                    } else {
-                        rawMsg.takeIf { it.isNotBlank() } ?: "服务端搜索不可用"
+                    remoteError = null
+                } else {
+                    remoteOutcome.onSuccess { pageResp ->
+                        remoteResults = pageResp.safeContent
+                        remoteTotal = pageResp.total
+                    }.onFailure { err ->
+                        remoteResults = emptyList()
+                        remoteTotal = 0L
+                        val rawMsg = err.message.orEmpty()
+                        remoteError = if (
+                            rawMsg.contains("index", ignoreCase = true) ||
+                            rawMsg.contains("500") ||
+                            rawMsg.contains("not enabled", ignoreCase = true)
+                        ) {
+                            "服务端搜索索引未开启或尚未构建"
+                        } else {
+                            rawMsg.takeIf { it.isNotBlank() } ?: "服务端搜索不可用"
+                        }
                     }
                 }
             }
@@ -375,7 +409,10 @@ fun GlobalSearchScreen(
         list
     }
 
-    val hasMoreRemote = remoteResults.size < remoteTotal && remoteResults.isNotEmpty() && remoteError == null
+    val hasMoreRemote = !isActiveScopeCrypt &&
+        remoteResults.size < remoteTotal &&
+        remoteResults.isNotEmpty() &&
+        remoteError == null
 
     fun loadMoreRemote() {
         val trimmed = query.trim()
@@ -384,6 +421,7 @@ fun GlobalSearchScreen(
         val capturedGen = searchGeneration
         val capturedScope = serverScope
         val capturedParent = activeSearchParent
+        if (isActiveScopeCrypt || container.appState.cryptContext(server, capturedParent) != null) return
         loadMoreJob?.cancel()
         loadMoreJob = scope.launch {
             isLoadingMore = true
@@ -438,14 +476,15 @@ fun GlobalSearchScreen(
                 val info = api.getFile(node.fullPath, password = pwd)
                 val raw = info.rawUrl.trim()
                 if (raw.isNotEmpty()) {
-                    PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                    PathUtils.resolveMediaUrl(raw, server.baseUrlString)
                 } else {
                     PathUtils.directFileUrl(server.baseUrlString, node.fullPath, info.sign)
                 }
             }.getOrNull() ?: PathUtils.directFileUrl(server.baseUrlString, node.fullPath, "")
-            if (!url.isNullOrBlank()) {
+            val sanitized = url.takeIf { it.isNotBlank() }?.let { PathUtils.sanitizedShareUrl(it) }
+            if (!sanitized.isNullOrBlank()) {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("OpenList直链", url))
+                cm?.setPrimaryClip(ClipData.newPlainText("OpenList直链", sanitized))
                 snackbarHostState.showSnackbar("已复制文件直链")
             } else {
                 snackbarHostState.showSnackbar("无法获取文件直链")
@@ -477,11 +516,19 @@ fun GlobalSearchScreen(
                             val info = api.getFile(path, password = pwd)
                             val raw = info.rawUrl.trim()
                             if (raw.isNotEmpty()) {
-                                PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                                PathUtils.resolveMediaUrl(raw, server.baseUrlString)
                             } else {
-                                PathUtils.directFileUrl(server.baseUrlString, path, info.sign)
+                                PathUtils.resolveMediaUrl(
+                                    PathUtils.directFileUrl(server.baseUrlString, path, info.sign),
+                                    server.baseUrlString,
+                                )
                             }
-                        }.getOrNull() ?: PathUtils.directFileUrl(server.baseUrlString, path, "")
+                        }.getOrElse {
+                            PathUtils.resolveMediaUrl(
+                                PathUtils.directFileUrl(server.baseUrlString, path, ""),
+                                server.baseUrlString,
+                            )
+                        }
                         val launched = if (!url.isNullOrBlank()) {
                             ExternalPlayerLauncher.launch(context, preferred, url, obj.name).isSuccess
                         } else {
@@ -536,7 +583,7 @@ fun GlobalSearchScreen(
                                     val info = api.getFile(path, password = pwd)
                                     val raw = info.rawUrl.trim()
                                     if (raw.isNotEmpty()) {
-                                        PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                                        PathUtils.resolveMediaUrl(raw, server.baseUrlString)
                                     } else {
                                         PathUtils.directFileUrl(server.baseUrlString, path, info.sign)
                                     }
@@ -685,7 +732,61 @@ fun GlobalSearchScreen(
             }
         }
 
-        if (remoteError != null && query.isNotBlank()) {
+        if (isActiveScopeCrypt) {
+            Box(
+                modifier = Modifier.padding(
+                    horizontal = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 14.dp,
+                    vertical = 3.dp,
+                ),
+            ) {
+                GlassPill(
+                    tint = colors.accent,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "加密盘隐私保护：当前目录仅检索本地加密索引，不会向服务器发送明文搜索词。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        } else if (hasEnabledCryptProfiles) {
+            Box(
+                modifier = Modifier.padding(
+                    horizontal = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 14.dp,
+                    vertical = 3.dp,
+                ),
+            ) {
+                GlassPill(
+                    tint = colors.warning,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
+                        tint = colors.warning,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "隐私提示：全局搜索仅向服务器查询非加密目录；加密盘内容仅在本地索引中检索，不上传加密路径。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.warning,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        if (!isActiveScopeCrypt && remoteError != null && query.isNotBlank()) {
             Box(
                 modifier = Modifier.padding(
                     horizontal = if (layoutInfo.isTabletOrWide) layoutInfo.contentHorizontalPadding else 14.dp,

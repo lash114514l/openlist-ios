@@ -133,6 +133,7 @@ import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -243,11 +244,27 @@ internal fun ArchiveBrowserScreen(
     var autoComicTriggered by remember(normalizedArchivePath) { mutableStateOf(false) }
     var isExtractingInner by remember { mutableStateOf(false) }
     var activeAuxJob by remember { mutableStateOf<Job?>(null) }
+    val ephemeralCryptFiles = remember { mutableListOf<File>() }
+    val ephemeralExportFiles = remember { mutableListOf<File>() }
+
+    fun isInsideCryptTemp(file: File): Boolean = runCatching {
+        val dirPath = container.previewFileCache.cryptTempDirectory.canonicalFile.path
+        val filePath = file.canonicalFile.path
+        filePath == dirPath || filePath.startsWith(dirPath + File.separator)
+    }.getOrDefault(false)
 
     DisposableEffect(Unit) {
         onDispose {
             activeAuxJob?.cancel()
             activeAuxJob = null
+            val toDelete = ephemeralCryptFiles.toList() + ephemeralExportFiles.toList()
+            ephemeralCryptFiles.clear()
+            ephemeralExportFiles.clear()
+            if (toDelete.isNotEmpty()) {
+                container.appScope.launch(Dispatchers.IO) {
+                    toDelete.forEach { container.previewFileCache.deleteEphemeralFile(it) }
+                }
+            }
         }
     }
 
@@ -260,10 +277,70 @@ internal fun ArchiveBrowserScreen(
         }
     }
 
-    suspend fun downloadArchiveToLocalCache(): File {
-        localFile?.takeIf { it.exists() && it.isFile }?.let { return it }
+    suspend fun downloadArchiveToLocalCache(forExternalExport: Boolean = false): File {
+        localFile?.takeIf { it.exists() && it.isFile }?.let { existing ->
+            if (forExternalExport && isInsideCryptTemp(existing)) {
+                val exportCopy = withContext(Dispatchers.IO) {
+                    container.previewFileCache.createShareExportFile(obj.name).also { dst ->
+                        existing.copyTo(dst, overwrite = true)
+                    }
+                }
+                ephemeralExportFiles.add(exportCopy)
+                return exportCopy
+            }
+            return existing
+        }
         val offlineFile = container.offlineManager.localFile(server.id, normalizedArchivePath)
         if (offlineFile != null && offlineFile.exists() && offlineFile.isFile) return offlineFile
+
+        if (cryptContext != null) {
+            if (!forExternalExport && obj.size > MAX_AUTO_LOCAL_DOWNLOAD_BYTES) {
+                throw IllegalStateException(
+                    "加密压缩包超过 ${Formatters.formatBytes(MAX_AUTO_LOCAL_DOWNLOAD_BYTES)} 本地预览上限，请加入离线下载后再查看",
+                )
+            }
+            val session = container.cryptProxyServer.createDirectSession(
+                context = cryptContext,
+                virtualOrRemotePath = normalizedArchivePath,
+                fileName = obj.name,
+                allowTailPrefetch = false,
+            ) ?: throw IllegalStateException("无法初始化加密直连会话")
+            var target: File? = null
+            try {
+                if (!forExternalExport) {
+                    val meta = session.ensureMetadata()
+                    if (meta.plaintextSize > MAX_AUTO_LOCAL_DOWNLOAD_BYTES) {
+                        throw IllegalStateException(
+                            "加密压缩包超过 ${Formatters.formatBytes(MAX_AUTO_LOCAL_DOWNLOAD_BYTES)} 本地预览上限，请加入离线下载后再查看",
+                        )
+                    }
+                }
+                val allocated = withContext(Dispatchers.IO) {
+                    if (forExternalExport) {
+                        container.previewFileCache.createShareExportFile(obj.name)
+                    } else {
+                        container.previewFileCache.createEphemeralCryptFile(obj.name)
+                    }
+                }
+                target = allocated
+                session.downloadDecryptedToFile(allocated)
+                if (forExternalExport) {
+                    ephemeralExportFiles.add(allocated)
+                } else {
+                    ephemeralCryptFiles.add(allocated)
+                }
+                return allocated
+            } catch (ex: Throwable) {
+                target?.let { failed ->
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        container.previewFileCache.deleteEphemeralFile(failed)
+                    }
+                }
+                throw ex
+            } finally {
+                session.invalidate()
+            }
+        }
 
         val cacheKey = previewCacheKey(server, normalizedArchivePath, obj, null)
         val cached = withContext(Dispatchers.IO) {
@@ -271,29 +348,13 @@ internal fun ArchiveBrowserScreen(
         }
         if (cached != null) return cached
 
-        return if (cryptContext != null) {
-            val session = container.cryptProxyServer.createDirectSession(
-                context = cryptContext,
-                virtualOrRemotePath = normalizedArchivePath,
-                fileName = obj.name,
-                allowTailPrefetch = false,
-            ) ?: throw IllegalStateException("无法初始化加密直连会话")
-            val target = container.previewFileCache.targetFile(cacheKey, ext.ifBlank { "zip" })
-            try {
-                session.downloadDecryptedToFile(target)
-                target
-            } finally {
-                session.invalidate()
-            }
-        } else {
-            val remote = resolveRemoteFileTarget(container, server, normalizedArchivePath, obj, null)
-            container.previewFileCache.downloadToCache(
-                key = cacheKey,
-                extension = ext.ifBlank { "zip" },
-                url = remote.url,
-                headers = remote.headers,
-            )
-        }
+        val remote = resolveRemoteFileTarget(container, server, normalizedArchivePath, obj, null)
+        return container.previewFileCache.downloadToCache(
+            key = cacheKey,
+            extension = ext.ifBlank { "zip" },
+            url = remote.url,
+            headers = remote.headers,
+        )
     }
 
     // Load archive metadata + current directory entries (local ZipFile or OpenList Archive API)
@@ -441,22 +502,25 @@ internal fun ArchiveBrowserScreen(
                 errorMessage = "该压缩包已加密，请输入解压密码。"
             }
         } catch (ex: Exception) {
-            // Auto-fallback to local ZIP/CBZ parser for bounded files when server archive API is unavailable
+            // Auto-fallback to local ZIP/CBZ parser for bounded files (<= 80 MiB, including Crypt)
             val canAutoFallbackLocal = !preferLocalDownload &&
                 localZipIndex == null &&
                 isZipLikeExt &&
-                (obj.size in 1L..MAX_AUTO_LOCAL_DOWNLOAD_BYTES || cryptContext != null)
+                obj.size in 1L..MAX_AUTO_LOCAL_DOWNLOAD_BYTES
             if (canAutoFallbackLocal) {
                 AppLogger.i("Archive", "Server archive API failed (${ex.message}); falling back to local ZIP parser")
                 preferLocalDownload = true
                 return@LaunchedEffect
             }
-            AppLogger.e("Archive", "Failed loading archive $normalizedArchivePath ($currentInnerPath): ${ex.message}")
+            val safePath = if (cryptContext != null) "<crypt>" else "$normalizedArchivePath ($currentInnerPath)"
+            AppLogger.e("Archive", "Failed loading archive $safePath: ${ex.message}")
             isLoading = false
             forceRefresh = false
             errorMessage = buildString {
                 append(ex.message ?: "压缩包加载失败")
-                if (!isZipLikeExt) {
+                if (isZipLikeExt && obj.size > MAX_AUTO_LOCAL_DOWNLOAD_BYTES) {
+                    append("\n\n该压缩包超过 ${Formatters.formatBytes(MAX_AUTO_LOCAL_DOWNLOAD_BYTES)} 本地自动解析上限，请加入离线下载后再查看。")
+                } else if (!isZipLikeExt) {
                     append("\n\n服务端未开启在线解压或当前格式（.")
                     append(ext.uppercase(Locale.ROOT).ifBlank { "ARCHIVE" })
                     append("）暂不支持在线解析，可下载后用外部解压应用打开。")
@@ -494,7 +558,7 @@ internal fun ArchiveBrowserScreen(
                 obj = activeNested.obj,
                 localFile = activeNested.extractedLocalFile,
                 directUrlOverride = activeNested.extractUrl,
-                cryptContext = null,
+                cryptContext = cryptContext,
                 onOpenAsText = {
                     nestedPreview = activeNested.copy(forceFallbackDetail = false)
                 },
@@ -545,6 +609,7 @@ internal fun ArchiveBrowserScreen(
             activeAuxJob?.cancel()
             activeAuxJob = scope.launch {
                 try {
+                    val isCryptZip = cryptContext != null || isInsideCryptTemp(localIdx.file)
                     val extracted = withContext(Dispatchers.IO) {
                         extractLocalZipEntryToCache(
                             container = container,
@@ -552,7 +617,11 @@ internal fun ArchiveBrowserScreen(
                             rawEntryName = rawEntryName,
                             itemName = item.name,
                             cacheKey = "zip|${localIdx.file.absolutePath}|${localIdx.file.lastModified()}|$itemInnerPath",
+                            isCrypt = isCryptZip,
                         )
+                    }
+                    if (isCryptZip) {
+                        ephemeralCryptFiles.add(extracted)
                     }
                     isExtractingInner = false
                     val virtualPath = "$normalizedArchivePath!$itemInnerPath"
@@ -589,7 +658,8 @@ internal fun ArchiveBrowserScreen(
                     isExtractingInner = false
                 } catch (ex: Exception) {
                     isExtractingInner = false
-                    AppLogger.e("Archive", "Local zip extract failed for $itemInnerPath: ${ex.message}")
+                    val safeEntry = if (cryptContext != null) "<crypt>" else itemInnerPath
+                    AppLogger.e("Archive", "Local zip extract failed for $safeEntry: ${ex.message}")
                     Toast.makeText(context, "解压条目失败：${ex.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
                 }
             }
@@ -735,7 +805,7 @@ internal fun ArchiveBrowserScreen(
                                         activeAuxJob = scope.launch {
                                             try {
                                                 Toast.makeText(context, "正在准备外部打开…", Toast.LENGTH_SHORT).show()
-                                                val file = downloadArchiveToLocalCache()
+                                                val file = downloadArchiveToLocalCache(forExternalExport = true)
                                                 openLocalFileExternally(context, container, file, obj.name)
                                             } catch (_: CancellationException) {
                                                 // User cancelled
@@ -1445,6 +1515,7 @@ private fun extractLocalZipEntryToCache(
     rawEntryName: String,
     itemName: String,
     cacheKey: String,
+    isCrypt: Boolean = false,
 ): File {
     val sanitized = sanitizeZipEntryPath(rawEntryName)
         ?: throw SecurityException("拦截到不安全的压缩包路径：$rawEntryName")
@@ -1452,9 +1523,15 @@ private fun extractLocalZipEntryToCache(
         throw IllegalArgumentException("无法解压目录条目")
     }
     val ext = PathUtils.fileExtension(itemName).lowercase(Locale.ROOT)
-    container.previewFileCache.existingFile(cacheKey, ext)?.let { return it }
+    if (!isCrypt) {
+        container.previewFileCache.existingFile(cacheKey, ext)?.let { return it }
+    }
 
-    val target = container.previewFileCache.targetFile(cacheKey, ext)
+    val target = if (isCrypt) {
+        container.previewFileCache.createEphemeralCryptFile(itemName)
+    } else {
+        container.previewFileCache.targetFile(cacheKey, ext)
+    }
     val parentCanon = target.parentFile?.canonicalFile
         ?: throw IllegalStateException("无效缓存目录")
     if (!target.canonicalFile.path.startsWith(parentCanon.path + File.separator)) {
@@ -1490,8 +1567,11 @@ private fun extractLocalZipEntryToCache(
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
             }
-        } catch (ex: Exception) {
+        } catch (ex: Throwable) {
             runCatching { tmp.delete() }
+            if (isCrypt) {
+                container.previewFileCache.deleteEphemeralFile(target)
+            }
             throw ex
         }
     }

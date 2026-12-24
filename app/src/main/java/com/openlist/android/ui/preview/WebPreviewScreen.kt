@@ -92,10 +92,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 
 private const val WEB_PREVIEW_MAX_BYTES: Long = 10L * 1024L * 1024L // 10 MiB
+private const val MAX_WEB_SUBRESOURCE_BYTES: Long = 4L * 1024L * 1024L // 4 MiB
+private const val MAX_WEB_SUBRESOURCE_REDIRECTS: Int = 3
 
 @Composable
 internal fun WebPreviewScreen(
@@ -115,8 +118,28 @@ internal fun WebPreviewScreen(
     val scope = rememberCoroutineScope()
     val settings by container.appState.settings.collectAsState()
     val api = remember(server.id, server.baseUrlString) { container.appState.api(server) }
-    val serverBase = remember(server.id, server.baseUrlString) {
-        server.normalizedBaseUrl ?: server.baseUrlString
+
+    fun isInsideCryptTemp(file: File): Boolean = runCatching {
+        val dirPath = container.previewFileCache.cryptTempDirectory.canonicalFile.path
+        val filePath = file.canonicalFile.path
+        filePath == dirPath || filePath.startsWith(dirPath + File.separator)
+    }.getOrDefault(false)
+
+    val isEncryptedPreview = remember(cryptContext, localFile) {
+        cryptContext != null || (localFile != null && isInsideCryptTemp(localFile))
+    }
+    val ephemeralExportFiles = remember { mutableListOf<File>() }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val exportsToDelete = ephemeralExportFiles.toList()
+            ephemeralExportFiles.clear()
+            if (exportsToDelete.isNotEmpty()) {
+                container.appScope.launch(Dispatchers.IO) {
+                    exportsToDelete.forEach { container.previewFileCache.deleteEphemeralFile(it) }
+                }
+            }
+        }
     }
 
     var allowJs by remember(settings.allowWebPreviewJs) {
@@ -227,7 +250,8 @@ internal fun WebPreviewScreen(
             if (ex.message == "FILE_TOO_LARGE") {
                 exceedsSizeCap = true
             } else {
-                AppLogger.e("WebPreview", "Load failed for ${obj.name}: ${ex.message}")
+                val safeName = if (isEncryptedPreview) "<crypt>" else obj.name
+                AppLogger.e("WebPreview", "Load failed for $safeName: ${ex.message}")
                 errorMessage = ex.message ?: "网页加载失败"
             }
             isLoading = false
@@ -237,7 +261,30 @@ internal fun WebPreviewScreen(
     fun prepareAndRunExternal(openExternally: Boolean) {
         val bytes = rawBytes
         if (localFile != null && localFile.exists()) {
-            if (openExternally) {
+            if (isInsideCryptTemp(localFile)) {
+                scope.launch {
+                    try {
+                        val exportFile = withContext(Dispatchers.IO) {
+                            container.previewFileCache.createShareExportFile(obj.name).also { dst ->
+                                localFile.copyTo(dst, overwrite = true)
+                            }
+                        }
+                        ephemeralExportFiles.add(exportFile)
+                        if (openExternally) {
+                            openLocalFileExternally(context, container, exportFile, obj.name)
+                        } else {
+                            shareLocalFile(context, container, exportFile, obj.name)
+                        }
+                    } catch (ex: Exception) {
+                        AppLogger.w("WebPreview", "Prepare encrypted web file failed: ${ex.message}")
+                        Toast.makeText(
+                            context,
+                            if (openExternally) "外部打开失败" else "准备分享文件失败",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            } else if (openExternally) {
                 openLocalFileExternally(context, container, localFile, obj.name)
             } else {
                 shareLocalFile(context, container, localFile, obj.name)
@@ -245,15 +292,23 @@ internal fun WebPreviewScreen(
         } else if (bytes != null) {
             scope.launch {
                 try {
-                    val cached = container.previewFileCache.saveBytes(
-                        key = previewCacheKey(server, path, obj, directUrlOverride) + "|web",
-                        extension = obj.extension.ifEmpty { "html" },
-                        bytes = bytes,
-                    )
-                    if (openExternally) {
-                        openLocalFileExternally(context, container, cached, obj.name)
+                    val targetFile = if (isEncryptedPreview) {
+                        withContext(Dispatchers.IO) {
+                            container.previewFileCache.createShareExportFile(obj.name).also { dst ->
+                                dst.writeBytes(bytes)
+                            }
+                        }.also { ephemeralExportFiles.add(it) }
                     } else {
-                        shareLocalFile(context, container, cached, obj.name)
+                        container.previewFileCache.saveBytes(
+                            key = previewCacheKey(server, path, obj, directUrlOverride) + "|web",
+                            extension = obj.extension.ifEmpty { "html" },
+                            bytes = bytes,
+                        )
+                    }
+                    if (openExternally) {
+                        openLocalFileExternally(context, container, targetFile, obj.name)
+                    } else {
+                        shareLocalFile(context, container, targetFile, obj.name)
                     }
                 } catch (ex: Exception) {
                     AppLogger.w("WebPreview", "Prepare web file failed: ${ex.message}")
@@ -311,13 +366,12 @@ internal fun WebPreviewScreen(
 
                         htmlPayload != null -> {
                             val contentToRender = htmlPayload ?: ""
-                            // Cleanly recreate WebView whenever allowJs toggles
-                            key(allowJs) {
+                            // Cleanly recreate WebView whenever allowJs or encryption mode changes
+                            key(allowJs, isEncryptedPreview) {
                                 SandboxedWebView(
                                     html = contentToRender,
                                     allowJs = allowJs,
-                                    api = api,
-                                    serverBase = serverBase,
+                                    isEncrypted = isEncryptedPreview,
                                     onWebViewReady = { wv -> webViewRef = wv },
                                     onProgressChanged = { p -> webLoadProgress = p },
                                     onCanGoBackChanged = { back -> canGoBack = back },
@@ -551,8 +605,7 @@ internal fun WebPreviewScreen(
 private fun SandboxedWebView(
     html: String,
     allowJs: Boolean,
-    api: OpenListApi,
-    serverBase: String,
+    isEncrypted: Boolean,
     onWebViewReady: (WebView?) -> Unit,
     onProgressChanged: (Int) -> Unit,
     onCanGoBackChanged: (Boolean) -> Unit,
@@ -636,45 +689,51 @@ private fun SandboxedWebView(
                         request: WebResourceRequest?,
                     ): Boolean {
                         val uri = request?.url ?: return true
-                        return handleSandboxedNavigation(context, uri)
+                        return handleSandboxedNavigation(
+                            context = context,
+                            uri = uri,
+                            hasGesture = request.hasGesture(),
+                        )
                     }
 
                     @Suppress("DEPRECATION")
                     override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                         val parsed = url?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return true
-                        return handleSandboxedNavigation(context, parsed)
+                        return handleSandboxedNavigation(
+                            context = context,
+                            uri = parsed,
+                            hasGesture = false,
+                        )
                     }
 
                     override fun shouldInterceptRequest(
                         view: WebView?,
                         request: WebResourceRequest?,
                     ): WebResourceResponse? {
-                        val uri = request?.url ?: return null
+                        val uri = request?.url ?: return forbiddenWebResponse()
                         val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-                        // Strictly block local filesystem/content subresource reads
-                        if (scheme == "file" || scheme == "content") {
-                            return WebResourceResponse(
-                                "text/plain",
-                                "UTF-8",
-                                403,
-                                "Forbidden",
-                                emptyMap(),
-                                ByteArrayInputStream(ByteArray(0)),
-                            )
+                        // Permit only the inline sandboxed document base itself
+                        if (scheme == "about" && uri.toString().equals("about:blank", ignoreCase = true)) {
+                            return null
                         }
-                        // Attach OpenList auth headers ONLY for exact same-origin server subresources
-                        if ((scheme == "http" || scheme == "https") &&
-                            request.method.equals("GET", ignoreCase = true)
-                        ) {
-                            val reqUrl = uri.toString()
-                            if (PathUtils.isSameOrigin(reqUrl, serverBase)) {
-                                val authHeaders = api.authHeadersForUrl(reqUrl)
-                                if (authHeaders.isNotEmpty()) {
-                                    return fetchSameOriginSubresource(reqUrl, authHeaders)
-                                }
-                            }
+                        // Unconditionally block non-http(s) schemes (file:, content:, data:, javascript:, intent:, blob:, etc.)
+                        if (scheme != "http" && scheme != "https") {
+                            return forbiddenWebResponse()
                         }
-                        return null
+                        val host = uri.host.orEmpty()
+                        // Unconditionally block loopback (127.0.0.1, localhost, ::1) and RFC1918/private/local hosts
+                        if (host.isBlank() || PathUtils.isLoopbackHost(host) || PathUtils.isLocalOrPrivateHost(host)) {
+                            return forbiddenWebResponse()
+                        }
+                        // Block ALL remote http/https subresources when viewing Crypt files or when JS is disabled
+                        if (isEncrypted || !allowJs) {
+                            return forbiddenWebResponse()
+                        }
+                        // Allow only unauthenticated, strictly byte-bounded GET subresources when non-Crypt and JS is enabled
+                        if (!request.method.equals("GET", ignoreCase = true)) {
+                            return forbiddenWebResponse()
+                        }
+                        return fetchBoundedUnauthenticatedSubresource(uri.toString())
                     }
                 }
                 tag = html
@@ -704,56 +763,144 @@ private fun SandboxedWebView(
     )
 }
 
-private fun fetchSameOriginSubresource(
-    url: String,
-    authHeaders: Map<String, String>,
-): WebResourceResponse? {
+private fun forbiddenWebResponse(): WebResourceResponse = WebResourceResponse(
+    "text/plain",
+    "utf-8",
+    403,
+    "Forbidden",
+    mapOf("Cache-Control" to "no-store"),
+    ByteArrayInputStream(ByteArray(0)),
+)
+
+private val unauthenticatedSubresourceClient by lazy {
+    OpenListApi.defaultClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+}
+
+private fun fetchBoundedUnauthenticatedSubresource(initialUrl: String): WebResourceResponse {
     return try {
-        val reqBuilder = Request.Builder().url(url).get()
-        for ((k, v) in authHeaders) {
-            reqBuilder.header(k, v)
-        }
-        OpenListApi.defaultClient.newCall(reqBuilder.build()).execute().use { resp ->
-            val contentTypeHeader = resp.header("Content-Type").orEmpty()
-            val mime = contentTypeHeader.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
-            val charset = contentTypeHeader
-                .substringAfter("charset=", "")
-                .substringBefore(';')
-                .trim()
-                .ifEmpty { "UTF-8" }
-            val bytes = resp.body?.bytes() ?: ByteArray(0)
-            WebResourceResponse(
-                mime,
-                charset,
-                resp.code.coerceIn(100, 599),
-                resp.message.ifBlank { "OK" },
-                emptyMap(),
-                ByteArrayInputStream(bytes),
-            )
+        var currentUrl = initialUrl
+        var redirects = 0
+        while (true) {
+            val parsed = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return forbiddenWebResponse()
+            val scheme = parsed.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val host = parsed.host.orEmpty()
+            if ((scheme != "http" && scheme != "https") ||
+                host.isBlank() ||
+                PathUtils.isLoopbackHost(host) ||
+                PathUtils.isLocalOrPrivateHost(host)
+            ) {
+                return forbiddenWebResponse()
+            }
+
+            // Never attach Authorization or Cookie headers to untrusted WebView subresources
+            val request = Request.Builder()
+                .url(currentUrl)
+                .get()
+                .build()
+
+            unauthenticatedSubresourceClient.newCall(request).execute().use { resp ->
+                if (resp.isRedirect) {
+                    if (redirects >= MAX_WEB_SUBRESOURCE_REDIRECTS) {
+                        return forbiddenWebResponse()
+                    }
+                    val location = resp.header("Location")?.trim().orEmpty()
+                    if (location.isEmpty()) return forbiddenWebResponse()
+                    val resolved = resp.request.url.resolve(location)?.toString()
+                        ?: return forbiddenWebResponse()
+                    currentUrl = resolved
+                    redirects += 1
+                } else {
+                    val body = resp.body ?: return forbiddenWebResponse()
+                    val declaredLen = body.contentLength()
+                    if (declaredLen > MAX_WEB_SUBRESOURCE_BYTES) {
+                        return forbiddenWebResponse()
+                    }
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n.toLong()
+                            if (total > MAX_WEB_SUBRESOURCE_BYTES) {
+                                return forbiddenWebResponse()
+                            }
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    val contentTypeHeader = resp.header("Content-Type").orEmpty()
+                    val mime = contentTypeHeader.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
+                    val charset = contentTypeHeader
+                        .substringAfter("charset=", "")
+                        .substringBefore(';')
+                        .trim()
+                        .ifEmpty { "UTF-8" }
+                    return WebResourceResponse(
+                        mime,
+                        charset,
+                        resp.code.coerceIn(100, 599),
+                        resp.message.ifBlank { "OK" },
+                        mapOf("Cache-Control" to "no-store"),
+                        ByteArrayInputStream(out.toByteArray()),
+                    )
+                }
+            }
         }
     } catch (ex: Exception) {
-        AppLogger.d("WebPreview", "Same-origin subresource fetch failed: ${ex.message}")
-        null
+        AppLogger.d("WebPreview", "Sandboxed subresource fetch blocked: ${ex.message}")
+        forbiddenWebResponse()
     }
 }
 
-private fun handleSandboxedNavigation(context: Context, uri: Uri): Boolean {
+internal fun isBlockedSandboxedNavigationUri(uri: Uri): Boolean {
     val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-    if (scheme == "about" || scheme == "data") {
+    if (scheme == "about") {
+        return !uri.toString().equals("about:blank", ignoreCase = true)
+    }
+    if (scheme == "http" || scheme == "https") {
+        val host = uri.host.orEmpty()
+        return host.isBlank() || PathUtils.isLoopbackHost(host) || PathUtils.isLocalOrPrivateHost(host)
+    }
+    if (scheme == "mailto") {
         return false
     }
-    if (scheme == "http" || scheme == "https" || scheme == "mailto") {
-        runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        }.onFailure {
-            Toast.makeText(context, "无法在外部浏览器打开链接", Toast.LENGTH_SHORT).show()
-        }
+    // Unconditionally block data:, javascript:, file:, content:, intent:, blob:, and unknown schemes
+    return true
+}
+
+private fun handleSandboxedNavigation(
+    context: Context,
+    uri: Uri,
+    hasGesture: Boolean,
+): Boolean {
+    val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+    if (scheme == "about" && uri.toString().equals("about:blank", ignoreCase = true)) {
+        return false
+    }
+    if (isBlockedSandboxedNavigationUri(uri)) {
         return true
     }
-    // Block all other schemes (file:, content:, javascript:, intent:, etc.)
+    // Require an explicit user gesture to prevent <meta http-equiv="refresh"> / zero-click external launches
+    if (!hasGesture) {
+        return true
+    }
+    val launchUri = if (scheme == "http" || scheme == "https") {
+        Uri.parse(PathUtils.sanitizedShareUrl(uri.toString()))
+    } else {
+        uri
+    }
+    runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, launchUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }.onFailure {
+        Toast.makeText(context, "无法在外部浏览器打开链接", Toast.LENGTH_SHORT).show()
+    }
     return true
 }
 

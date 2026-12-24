@@ -2,6 +2,7 @@ package com.openlist.android.service
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.os.Process
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -22,12 +23,45 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Foreground-capable Media3 [MediaSessionService] backing background audio playback
  * with audio-focus management, noisy-output auto-pause, per-URL same-origin header injection,
- * and automatic cross-origin redirect Authorization stripping.
+ * automatic cross-origin redirect Authorization stripping, and strict MediaSession controller
+ * access control (AND-CORE-06).
  */
 @UnstableApi
 class OpenListAudioService : MediaSessionService() {
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
+
+    private val sessionCallback = object : MediaSession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            val callerPkg = controller.packageName
+            if (callerPkg == packageName) {
+                return super.onConnect(session, controller)
+            }
+
+            val isTrustedSystemController =
+                session.isMediaNotificationController(controller) ||
+                    controller.uid == Process.SYSTEM_UID ||
+                    isTrustedSystemControllerPackage(callerPkg)
+
+            if (isTrustedSystemController) {
+                val restrictedPlayerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
+                    .buildUpon()
+                    .remove(Player.COMMAND_SET_MEDIA_ITEM)
+                    .remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
+                    .build()
+                return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                    .setAvailableSessionCommands(MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS)
+                    .setAvailablePlayerCommands(restrictedPlayerCommands)
+                    .build()
+            }
+
+            AppLogger.w("AudioService", "Rejected untrusted MediaSession controller: pkg=$callerPkg")
+            return MediaSession.ConnectionResult.reject()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -50,6 +84,7 @@ class OpenListAudioService : MediaSessionService() {
 
         player = exoPlayer
         val sessionBuilder = MediaSession.Builder(this, exoPlayer)
+            .setCallback(sessionCallback)
         packageManager.getLaunchIntentForPackage(packageName)?.let { launchIntent ->
             val pendingIntent = PendingIntent.getActivity(
                 this,
@@ -94,6 +129,20 @@ class OpenListAudioService : MediaSessionService() {
 
     companion object {
         private val urlHeaders = ConcurrentHashMap<String, Map<String, String>>()
+
+        internal val TRUSTED_SYSTEM_CONTROLLER_PACKAGES: Set<String> = setOf(
+            "com.android.systemui",
+            "com.google.android.projection.gearhead",
+            "com.android.bluetooth",
+            "com.google.android.bluetooth",
+            "com.android.wearable.app",
+            "com.google.android.wearable.app",
+        )
+
+        internal fun isTrustedSystemControllerPackage(packageName: String?): Boolean {
+            if (packageName.isNullOrBlank()) return false
+            return packageName in TRUSTED_SYSTEM_CONTROLLER_PACKAGES
+        }
 
         fun registerHeaders(url: String, headers: Map<String, String>) {
             val canonical = url.toHttpUrlOrNull()?.toString()

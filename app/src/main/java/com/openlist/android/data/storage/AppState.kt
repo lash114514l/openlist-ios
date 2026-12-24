@@ -75,7 +75,7 @@ class AppState(
 
     private val reauthMutexes = ConcurrentHashMap<String, Mutex>()
 
-    suspend fun load() {
+    suspend fun load(onBeforeLoaded: ((AppSettings) -> Unit)? = null) {
         try {
             try {
                 credentialStore.preload()
@@ -122,11 +122,12 @@ class AppState(
             }
             val uniqueFavorites = deduplicatedFavorites.values.toList()
 
+            val sanitizedSettings = data.settings.sanitized()
             synchronized(stateLock) {
                 _servers.value = data.servers
                 _activeServer.value = data.servers.firstOrNull { it.id == data.activeServerId }
                     ?: data.servers.firstOrNull()
-                _settings.value = data.settings.sanitized()
+                _settings.value = sanitizedSettings
                 favoriteIds.clear()
                 for (fav in uniqueFavorites) {
                     favoriteIds.add(fav.id)
@@ -143,11 +144,13 @@ class AppState(
                 _history.value = cappedHistory
                 historyDirty.set(false)
             }
+            runCatching { onBeforeLoaded?.invoke(sanitizedSettings) }
             _isLoaded.value = true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             AppLogger.e("AppState", "Unexpected error hydrating AppState: ${e.message}")
+            runCatching { onBeforeLoaded?.invoke(_settings.value) }
             _isLoaded.value = true
         }
     }

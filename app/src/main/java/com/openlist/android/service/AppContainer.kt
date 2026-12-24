@@ -82,6 +82,8 @@ class AppContainer(
 
     val previewFileCache: PreviewFileCache = PreviewFileCache(
         cacheDir = File(applicationContext.cacheDir, "openlist_preview_cache"),
+        cryptTempDir = File(applicationContext.cacheDir, PreviewFileCache.CRYPT_TEMP_DIR_NAME),
+        shareExportDir = File(applicationContext.cacheDir, PreviewFileCache.SHARE_EXPORT_DIR_NAME),
     )
 
     val thumbnailLoader: ThumbnailLoader = ThumbnailLoader(
@@ -106,6 +108,7 @@ class AppContainer(
     )
 
     private val imageLoaderCreated = AtomicBoolean(false)
+    private val credentialsScrubbed = AtomicBoolean(false)
 
     val imageLoader: ImageLoader by lazy {
         imageLoaderCreated.set(true)
@@ -130,9 +133,12 @@ class AppContainer(
         onLockMemoryScrub = {
             vaultIndex.lockMemoryCache()
             appState.clearFolderPasswords()
+            cryptProxyServer.scrubForAppLock()
             RcloneCryptEngine.clearCache()
-            cryptProxyServer.clearDirectLinkCache()
-            diskImageCache.clearMemory()
+            diskImageCache.clearMemoryCache()
+            previewFileCache.purgeCryptTempFiles()
+            appState.credentialStore.clearMemoryCache()
+            credentialsScrubbed.set(true)
         },
         onPrivacyFlagChanged = { secure ->
             privacyFlagListener?.invoke(secure)
@@ -172,12 +178,26 @@ class AppContainer(
             if (Build.FINGERPRINT != null) {
                 runCatching { SingletonImageLoader.setSafe { imageLoader } }
             }
-            appState.load()
-            appLockManager.syncInitialEnabled(appState.settings.value.appLockEnabled)
+            appState.load(
+                onBeforeLoaded = { loadedSettings ->
+                    appLockManager.syncInitialEnabled(loadedSettings.appLockEnabled)
+                },
+            )
+            startUnlockCredentialRehydrator()
             guardrailMonitor.refreshNow()
             offlineManager.load()
             audioPlayerManager.refreshNowPlayingPrivacy()
             initialized.set(true)
+        }
+    }
+
+    private fun startUnlockCredentialRehydrator() {
+        appScope.launch {
+            appLockManager.isLocked.collect { locked ->
+                if (!locked && credentialsScrubbed.compareAndSet(true, false)) {
+                    runCatching { appState.credentialStore.preload() }
+                }
+            }
         }
     }
 
@@ -196,6 +216,11 @@ class AppContainer(
         guardrailMonitor.refreshNow()
         runCatching { cryptProxyServer.ensureListeningIfHasSessions() }
         appLockManager.onAppResumed(appState.settings.value)
+        if (!appLockManager.isLocked.value && credentialsScrubbed.compareAndSet(true, false)) {
+            appScope.launch {
+                runCatching { appState.credentialStore.preload() }
+            }
+        }
         audioPlayerManager.refreshNowPlayingPrivacy()
     }
 
@@ -206,6 +231,9 @@ class AppContainer(
         runCatching { guardrailMonitor.close() }
         runCatching { vaultIndex.lockMemoryCache() }
         runCatching { RcloneCryptEngine.clearCache() }
+        runCatching { diskImageCache.clearMemoryCache() }
+        runCatching { previewFileCache.purgeCryptTempFiles() }
+        runCatching { appState.credentialStore.clearMemoryCache() }
         if (imageLoaderCreated.get()) {
             runCatching { imageLoader.shutdown() }
         }

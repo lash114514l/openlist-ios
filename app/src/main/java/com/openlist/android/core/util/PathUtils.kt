@@ -73,8 +73,6 @@ object PathUtils {
 
     val siblingCoverPriority: List<String> = listOf("jpg", "jpeg", "webp", "png")
 
-    private val rfc1918ClassBRegex = Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\.")
-
     private val hexDigits = charArrayOf(
         '0', '1', '2', '3', '4', '5', '6', '7',
         '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
@@ -289,6 +287,95 @@ object PathUtils {
         return "application/octet-stream"
     }
 
+    private val archivePasswordQueryKeys: Set<String> = setOf("pass", "archive_pass")
+
+    private val blockedSchemePrefixes: List<String> = listOf(
+        "file:", "content:", "javascript:", "data:", "blob:", "intent:", "android-app:",
+    )
+
+    fun isLocalOrPrivateHost(host: String): Boolean {
+        val cleaned = host.trim()
+            .removePrefix("[")
+            .removeSuffix("]")
+            .substringBefore('%')
+            .trimEnd('.')
+            .lowercase(Locale.ROOT)
+        if (cleaned.isEmpty()) return false
+
+        if (cleaned == "localhost" ||
+            cleaned.endsWith(".localhost") ||
+            cleaned.endsWith(".local")
+        ) {
+            return true
+        }
+
+        // Single-label local hostnames (no dot and no colon)
+        if (!cleaned.contains('.') && !cleaned.contains(':')) {
+            return true
+        }
+
+        // IPv4 address checks: 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12,
+        // 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 (CGNAT/Tailscale)
+        parseIpv4Octets(cleaned)?.let { (o0, o1, _, _) ->
+            return isLocalOrPrivateIpv4(o0, o1)
+        }
+
+        // IPv6 address checks: ::1, IPv4-mapped ::ffff:a.b.c.d, ULA fc00::/7, link-local fe80::/10
+        if (cleaned.contains(':')) {
+            if (isIpv6Loopback(cleaned)) return true
+            if (cleaned.startsWith("::ffff:")) {
+                val mappedV4 = cleaned.removePrefix("::ffff:")
+                parseIpv4Octets(mappedV4)?.let { (o0, o1, _, _) ->
+                    return isLocalOrPrivateIpv4(o0, o1)
+                }
+            }
+            val firstGroup = cleaned.substringBefore(':')
+            if (firstGroup.length == 4) {
+                val firstValue = firstGroup.toIntOrNull(16)
+                if (firstValue != null) {
+                    if ((firstValue and 0xFE00) == 0xFC00) return true // fc00::/7 ULA
+                    if ((firstValue and 0xFFC0) == 0xFE80) return true // fe80::/10 link-local
+                }
+            }
+        }
+
+        return false
+    }
+
+    private fun parseIpv4Octets(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3) return null
+            val v = part.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            octets[i] = v
+        }
+        return octets
+    }
+
+    private fun isLocalOrPrivateIpv4(o0: Int, o1: Int): Boolean =
+        o0 == 127 ||
+            o0 == 10 ||
+            (o0 == 172 && o1 in 16..31) ||
+            (o0 == 192 && o1 == 168) ||
+            (o0 == 169 && o1 == 254) ||
+            (o0 == 100 && o1 in 64..127)
+
+    private fun isIpv6Loopback(cleaned: String): Boolean {
+        if (cleaned == "::1" || cleaned == "0:0:0:0:0:0:0:1") return true
+        val groups = cleaned.split(':')
+        if (groups.size == 8 &&
+            groups.take(7).all { it.isNotEmpty() && it.toIntOrNull(16) == 0 } &&
+            groups[7].toIntOrNull(16) == 1
+        ) {
+            return true
+        }
+        return false
+    }
+
     fun normalizeServerBaseUrl(raw: String): String? {
         var trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
@@ -300,22 +387,9 @@ object PathUtils {
             } else {
                 hostPort.substringBefore(':')
             }
-            val explicitPort = if (!hostPort.startsWith("[") && hostPort.contains(':')) {
-                hostPort.substringAfterLast(':').toIntOrNull()
-            } else if (hostPort.contains("]:")) {
-                hostPort.substringAfterLast("]:").toIntOrNull()
-            } else {
-                null
-            }
-            val isTailscale = Regex("^100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.").containsMatchIn(hostOnly)
-            val looksLocal = hostOnly == "localhost" ||
-                hostOnly.endsWith(".local") ||
-                hostOnly.startsWith("127.") ||
-                hostOnly.startsWith("192.168.") ||
-                hostOnly.startsWith("10.") ||
-                rfc1918ClassBRegex.containsMatchIn(hostOnly) ||
-                isTailscale ||
-                (explicitPort != null && explicitPort != 443)
+            // Only default to http:// for verified local/private hosts; public domains
+            // (including custom ports like files.example.com:5244) MUST default to https://.
+            val looksLocal = isLocalOrPrivateHost(hostOnly)
             trimmed = (if (looksLocal) "http://" else "https://") + trimmed
         }
         trimmed = trimmed.trimEnd('/')
@@ -329,6 +403,98 @@ object PathUtils {
         } else {
             trimmed
         }
+    }
+
+    /**
+     * Returns `true` when [url] uses cleartext `http://` targeting a public (non-local, non-private) host.
+     */
+    fun isCleartextPublicUrl(url: String): Boolean {
+        val normalized = normalizeServerBaseUrl(url) ?: return false
+        val uri = parseUriOrNull(normalized) ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (scheme != "http") return false
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return false
+        return !isLocalOrPrivateHost(host)
+    }
+
+    /**
+     * Strips sensitive archive password query parameters (`pass`, `archive_pass`, case-insensitive)
+     * from [rawUrl] while preserving all other query parameters, percent-encoding, and fragments.
+     */
+    fun sanitizedShareUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return rawUrl
+        val hashIdx = trimmed.indexOf('#')
+        val beforeFragment = if (hashIdx >= 0) trimmed.substring(0, hashIdx) else trimmed
+        val fragment = if (hashIdx >= 0) trimmed.substring(hashIdx) else ""
+        val queryIdx = beforeFragment.indexOf('?')
+        if (queryIdx < 0) return rawUrl
+
+        val base = beforeFragment.substring(0, queryIdx)
+        val rawQuery = beforeFragment.substring(queryIdx + 1)
+        if (rawQuery.isEmpty()) return base + fragment
+
+        val kept = ArrayList<String>()
+        for (part in rawQuery.split('&')) {
+            if (part.isEmpty()) continue
+            val rawKey = part.substringBefore('=')
+            val decodedKey = decodeQueryKeyLower(rawKey)
+            if (decodedKey in archivePasswordQueryKeys) {
+                continue
+            }
+            kept.add(part)
+        }
+
+        return if (kept.isEmpty()) {
+            base + fragment
+        } else {
+            "$base?${kept.joinToString("&")}$fragment"
+        }
+    }
+
+    /**
+     * Returns `true` when [rawUrl] carries a non-empty `pass` or `archive_pass` query parameter
+     * (case-insensitive).
+     */
+    fun containsArchivePassword(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        val beforeFragment = trimmed.substringBefore('#')
+        val queryIdx = beforeFragment.indexOf('?')
+        if (queryIdx < 0) return false
+        val rawQuery = beforeFragment.substring(queryIdx + 1)
+        for (part in rawQuery.split('&')) {
+            if (part.isEmpty()) continue
+            val eqIdx = part.indexOf('=')
+            val rawKey = if (eqIdx >= 0) part.substring(0, eqIdx) else part
+            val rawValue = if (eqIdx >= 0) part.substring(eqIdx + 1) else ""
+            if (decodeQueryKeyLower(rawKey) in archivePasswordQueryKeys && rawValue.isNotEmpty()) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun decodeQueryKeyLower(rawKey: String): String {
+        if (!rawKey.contains('%') && !rawKey.contains('+')) {
+            return rawKey.lowercase(Locale.ROOT)
+        }
+        val out = StringBuilder(rawKey.length)
+        var i = 0
+        while (i < rawKey.length) {
+            val ch = rawKey[i]
+            if (ch == '%' && i + 2 < rawKey.length) {
+                val hex = rawKey.substring(i + 1, i + 3).toIntOrNull(16)
+                if (hex != null) {
+                    out.append(hex.toChar())
+                    i += 3
+                    continue
+                }
+            }
+            out.append(if (ch == '+') ' ' else ch)
+            i += 1
+        }
+        return out.toString().lowercase(Locale.ROOT)
     }
 
     fun apiUrl(baseUrl: String, endpoint: String): String {
@@ -376,6 +542,12 @@ object PathUtils {
         var trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
 
+        // Explicitly reject dangerous non-HTTP(S) schemes before URI parsing or relative fallback.
+        val lowered = trimmed.lowercase(Locale.ROOT)
+        if (blockedSchemePrefixes.any { lowered.startsWith(it) }) {
+            return null
+        }
+
         val normalizedBase = normalizeServerBaseUrl(serverBase) ?: return null
         val serverUri = parseUriOrNull(normalizedBase) ?: return null
         val serverScheme = serverUri.scheme?.lowercase(Locale.ROOT) ?: "https"
@@ -388,13 +560,20 @@ object PathUtils {
             ?: parseUriOrNull(percentEncodeFallbackUrl(trimmed))
             ?: return null
 
-        // Relative URL -> resolve against server origin (preserving reverse-proxy sub-path if absent)
-        if (parsed.host.isNullOrEmpty()) {
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+        if (scheme != null && scheme != "http" && scheme != "https") {
+            return null
+        }
+
+        // Relative URL (no scheme) -> resolve against server origin (preserving reverse-proxy sub-path if absent)
+        if (scheme == null) {
             return rewriteToServerOrigin(parsed, serverUri)
         }
 
+        // Absolute http/https URL must carry a non-empty host
+        val targetHost = parsed.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+
         // OpenList behind reverse proxy without site_url may return loopback host in thumb/raw_url
-        val targetHost = parsed.host.lowercase(Locale.ROOT)
         val serverHost = serverUri.host?.lowercase(Locale.ROOT).orEmpty()
         if (isLoopbackHost(targetHost) && !isLoopbackHost(serverHost)) {
             return rewriteToServerOrigin(parsed, serverUri)

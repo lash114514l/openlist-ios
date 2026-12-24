@@ -78,7 +78,12 @@ class ThumbnailLoader(
         val key = cacheKey(server.id, normalizedPath, item)
 
         if (!forceRegenerate) {
-            diskCache.get(key)?.takeIf { it.isNotEmpty() }?.let { return it }
+            val cached = if (cryptContext != null) {
+                diskCache.getMemoryOnly(key)
+            } else {
+                diskCache.get(key)
+            }
+            cached?.takeIf { it.isNotEmpty() }?.let { return it }
         } else {
             diskCache.remove(key)
         }
@@ -159,7 +164,12 @@ class ThumbnailLoader(
             settings = settings,
         )
         if (bytes != null && bytes.isNotEmpty()) {
-            runCatching { diskCache.put(key, bytes) }
+            if (cryptContext != null) {
+                // Zero-plaintext-on-disk policy: Crypt thumbnails stay in RAM only (AND-CORE-03).
+                diskCache.putMemoryOnly(key, bytes)
+            } else {
+                runCatching { diskCache.put(key, bytes) }
+            }
         }
         return bytes
     }
@@ -324,7 +334,7 @@ class ThumbnailLoader(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    AppLogger.d("Thumb", "Crypt sibling cover failed for $siblingName: ${e.message}")
+                    AppLogger.d("Thumb", "Crypt sibling cover failed: ${e::class.java.simpleName}")
                     null
                 } finally {
                     session.invalidate()
@@ -404,7 +414,7 @@ class ThumbnailLoader(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    AppLogger.d("Thumb", "Crypt head peek failed for ${item.name}: ${e.message}")
+                    AppLogger.d("Thumb", "Crypt head peek failed: ${e::class.java.simpleName}")
                     null
                 } finally {
                     session.invalidate()

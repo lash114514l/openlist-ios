@@ -120,6 +120,7 @@ import com.openlist.android.ui.theme.LocalWindowLayoutInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -254,6 +255,8 @@ internal fun PdfPreviewScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var reloadNonce by remember { mutableIntStateOf(0) }
     var activeDownloadJob by remember { mutableStateOf<Job?>(null) }
+    var ephemeralCryptFile by remember { mutableStateOf<File?>(null) }
+    val ephemeralExportFiles = remember { mutableListOf<File>() }
 
     var renderEngine by remember { mutableStateOf<PdfRenderEngine?>(null) }
     var isSinglePageMode by remember { mutableStateOf(false) }
@@ -276,6 +279,43 @@ internal fun PdfPreviewScreen(
         directUrlOverride == null && container.offlineManager.isDownloading(server.id, path)
     }
 
+    fun isInsideCryptTemp(file: File): Boolean = runCatching {
+        val dirPath = container.previewFileCache.cryptTempDirectory.canonicalFile.path
+        val filePath = file.canonicalFile.path
+        filePath == dirPath || filePath.startsWith(dirPath + File.separator)
+    }.getOrDefault(false)
+
+    fun launchExternalPdfAction(file: File, openExternally: Boolean) {
+        if (cryptContext != null || isInsideCryptTemp(file)) {
+            scope.launch {
+                try {
+                    val exportFile = withContext(Dispatchers.IO) {
+                        container.previewFileCache.createShareExportFile(obj.name).also { dst ->
+                            file.copyTo(dst, overwrite = true)
+                        }
+                    }
+                    ephemeralExportFiles.add(exportFile)
+                    if (openExternally) {
+                        openLocalFileExternally(context, container, exportFile, obj.name)
+                    } else {
+                        shareLocalFile(context, container, exportFile, obj.name)
+                    }
+                } catch (ex: Exception) {
+                    AppLogger.w("PDF", "Prepare external PDF export failed: ${ex.message}")
+                    Toast.makeText(
+                        context,
+                        if (openExternally) "外部打开失败" else "准备分享文件失败",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        } else if (openExternally) {
+            openLocalFileExternally(context, container, file, obj.name)
+        } else {
+            shareLocalFile(context, container, file, obj.name)
+        }
+    }
+
     // Cancel active download cleanly on system Back or view disposal
     BackHandler {
         activeDownloadJob?.cancel()
@@ -285,10 +325,22 @@ internal fun PdfPreviewScreen(
     DisposableEffect(Unit) {
         onDispose {
             activeDownloadJob?.cancel()
+            val engineToClose = renderEngine
+            val cryptFileToDelete = ephemeralCryptFile
+            val exportsToDelete = ephemeralExportFiles.toList()
+            ephemeralCryptFile = null
+            ephemeralExportFiles.clear()
+            if (engineToClose != null || cryptFileToDelete != null || exportsToDelete.isNotEmpty()) {
+                container.appScope.launch(Dispatchers.IO) {
+                    engineToClose?.closeSafely()
+                    container.previewFileCache.deleteEphemeralFile(cryptFileToDelete)
+                    exportsToDelete.forEach { container.previewFileCache.deleteEphemeralFile(it) }
+                }
+            }
         }
     }
 
-    // Download or decrypt PDF into preview cache
+    // Download or decrypt PDF into preview cache (ephemeral crypt-tmp for Crypt files)
     LaunchedEffect(localFile, server.id, path, directUrlOverride, reloadNonce) {
         if (localFile != null && localFile.exists() && localFile.isFile) {
             resolvedPdfFile = localFile
@@ -297,15 +349,26 @@ internal fun PdfPreviewScreen(
             return@LaunchedEffect
         }
 
+        val isCryptDirect = directUrlOverride == null && cryptContext != null
         val cacheKey = previewCacheKey(server, path, obj, directUrlOverride)
-        val cached = withContext(Dispatchers.IO) {
-            container.previewFileCache.existingFile(cacheKey, "pdf")
-        }
-        if (cached != null) {
-            resolvedPdfFile = cached
-            isLoading = false
-            errorMessage = null
-            return@LaunchedEffect
+        if (!isCryptDirect) {
+            val cached = withContext(Dispatchers.IO) {
+                container.previewFileCache.existingFile(cacheKey, "pdf")
+            }
+            if (cached != null) {
+                resolvedPdfFile = cached
+                isLoading = false
+                errorMessage = null
+                return@LaunchedEffect
+            }
+        } else {
+            val previous = ephemeralCryptFile
+            ephemeralCryptFile = null
+            if (previous != null) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    container.previewFileCache.deleteEphemeralFile(previous)
+                }
+            }
         }
 
         isLoading = true
@@ -315,20 +378,28 @@ internal fun PdfPreviewScreen(
 
         val job = scope.launch {
             try {
-                val downloadedFile = if (directUrlOverride == null && cryptContext != null) {
+                val downloadedFile = if (isCryptDirect) {
                     val session = container.cryptProxyServer.createDirectSession(
-                        context = cryptContext,
+                        context = cryptContext!!,
                         virtualOrRemotePath = path,
                         fileName = obj.name,
                         allowTailPrefetch = false,
                     ) ?: throw IllegalStateException("无法初始化加密直连会话")
-                    val target = container.previewFileCache.targetFile(cacheKey, "pdf")
+                    val target = withContext(Dispatchers.IO) {
+                        container.previewFileCache.createEphemeralCryptFile(obj.name)
+                    }
                     try {
                         session.downloadDecryptedToFile(target) { written, total ->
                             downloadedBytes = written
                             if (total > 0L) totalBytes = total
                         }
+                        ephemeralCryptFile = target
                         target
+                    } catch (ex: Throwable) {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            container.previewFileCache.deleteEphemeralFile(target)
+                        }
+                        throw ex
                     } finally {
                         session.invalidate()
                     }
@@ -354,7 +425,8 @@ internal fun PdfPreviewScreen(
                     errorMessage = "已取消下载"
                 }
             } catch (ex: Exception) {
-                AppLogger.e("PDF", "Failed preparing PDF ${obj.name}: ${ex.message}")
+                val safeName = if (cryptContext != null) "<crypt>" else obj.name
+                AppLogger.e("PDF", "Failed preparing PDF $safeName: ${ex.message}")
                 isLoading = false
                 errorMessage = ex.message ?: "PDF 加载失败"
             }
@@ -393,7 +465,8 @@ internal fun PdfPreviewScreen(
             }
         }.onFailure { ex ->
             renderEngine = null
-            AppLogger.e("PDF", "PdfRenderer open failed for ${obj.name}: ${ex.message}")
+            val safeName = if (cryptContext != null) "<crypt>" else obj.name
+            AppLogger.e("PDF", "PdfRenderer open failed for $safeName: ${ex.message}")
             errorMessage = "PDF 解析失败（可能已损坏或受密码保护）：${ex.message ?: "未知错误"}"
         }
     }
@@ -496,6 +569,13 @@ internal fun PdfPreviewScreen(
                             message = errorMessage ?: "未知错误",
                             topPadding = resolvedTopPadding,
                             onRetry = {
+                                val oldCrypt = ephemeralCryptFile
+                                ephemeralCryptFile = null
+                                if (oldCrypt != null) {
+                                    container.appScope.launch(Dispatchers.IO) {
+                                        container.previewFileCache.deleteEphemeralFile(oldCrypt)
+                                    }
+                                }
                                 errorMessage = null
                                 renderEngine = null
                                 resolvedPdfFile = null
@@ -504,7 +584,7 @@ internal fun PdfPreviewScreen(
                             secondaryActionLabel = if (resolvedPdfFile != null) "用外部应用打开" else null,
                             onSecondaryAction = if (resolvedPdfFile != null) {
                                 {
-                                    resolvedPdfFile?.let { openLocalFileExternally(context, container, it, obj.name) }
+                                    resolvedPdfFile?.let { launchExternalPdfAction(it, openExternally = true) }
                                 }
                             } else {
                                 null
@@ -629,7 +709,7 @@ internal fun PdfPreviewScreen(
                             if (resolvedPdfFile != null) {
                                 IconButton(
                                     onClick = {
-                                        resolvedPdfFile?.let { openLocalFileExternally(context, container, it, obj.name) }
+                                        resolvedPdfFile?.let { launchExternalPdfAction(it, openExternally = true) }
                                     },
                                     modifier = Modifier.size(32.dp),
                                 ) {
@@ -642,7 +722,7 @@ internal fun PdfPreviewScreen(
                                 }
                                 IconButton(
                                     onClick = {
-                                        resolvedPdfFile?.let { shareLocalFile(context, container, it, obj.name) }
+                                        resolvedPdfFile?.let { launchExternalPdfAction(it, openExternally = false) }
                                     },
                                     modifier = Modifier.size(32.dp),
                                 ) {

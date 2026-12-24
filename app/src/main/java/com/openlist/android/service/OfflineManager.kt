@@ -504,7 +504,7 @@ class OfflineManager(
                 throw IOException("源文件不存在: ${file.name}")
             }
 
-            val cleanName = displayName.trim().ifEmpty { file.name }
+            val cleanName = sanitizeGalleryFileName(displayName, file.name)
             val mimeType = PathUtils.mimeTypeForName(cleanName).let { detected ->
                 if (detected == "application/octet-stream") {
                     if (isVideo) "video/mp4" else "image/jpeg"
@@ -560,30 +560,35 @@ class OfflineManager(
                     if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES,
                 )
                 val targetDir = File(basePublic, "OpenList").apply { mkdirs() }
-                var dest = File(targetDir, cleanName)
+                val canonicalTargetDir = targetDir.canonicalFile
+                var dest = File(canonicalTargetDir, cleanName)
                 if (dest.exists()) {
                     val stem = PathUtils.fileStem(cleanName)
                     val ext = PathUtils.fileExtension(cleanName)
                     val suffix = System.currentTimeMillis()
                     dest = if (ext.isNotEmpty()) {
-                        File(targetDir, "${stem}_$suffix.$ext")
+                        File(canonicalTargetDir, "${stem}_$suffix.$ext")
                     } else {
-                        File(targetDir, "${stem}_$suffix")
+                        File(canonicalTargetDir, "${stem}_$suffix")
                     }
                 }
+                val canonicalDest = dest.canonicalFile
+                if (canonicalDest.parentFile != canonicalTargetDir) {
+                    throw SecurityException("非法的相册导出文件名: $cleanName")
+                }
                 FileInputStream(file).use { input ->
-                    FileOutputStream(dest).use { out ->
+                    FileOutputStream(canonicalDest).use { out ->
                         input.copyTo(out, STREAM_BUFFER_SIZE)
                         out.flush()
                     }
                 }
                 MediaScannerConnection.scanFile(
                     appContext,
-                    arrayOf(dest.absolutePath),
+                    arrayOf(canonicalDest.absolutePath),
                     arrayOf(mimeType),
                     null,
                 )
-                Uri.fromFile(dest)
+                Uri.fromFile(canonicalDest)
             }
         }
     }
@@ -1305,13 +1310,36 @@ class OfflineManager(
 
     private fun ensureDiskSpace(requiredBytes: Long, stageLabel: String) {
         if (requiredBytes <= 0L) return
-        val usable = runCatching { rootDir.usableSpace }.getOrDefault(0L)
-        if (usable <= 0L) return
-        val needed = requiredBytes + MIN_FREE_DISK_RESERVE_BYTES
-        if (usable < needed) {
-            throw IOException(
-                "存储空间不足，无法$stageLabel（需要约 ${Formatters.formatBytes(requiredBytes)}，剩余 ${Formatters.formatBytes(usable)}）",
-            )
+        val usable = probeUsableDiskBytes()
+        checkDiskHeadroom(
+            usableBytes = usable,
+            requiredBytes = requiredBytes,
+            stageLabel = stageLabel,
+        )
+    }
+
+    /**
+     * Probes usable bytes for [rootDir].
+     *
+     * Returns `-1L` only when the filesystem probe itself is unavailable (uncreatable directory or
+     * platform exception). Returns `0L` when the filesystem is genuinely full so [checkDiskHeadroom]
+     * rejects the download instead of silently bypassing the headroom check (AND-CORE-15).
+     */
+    private fun probeUsableDiskBytes(): Long {
+        return try {
+            val target = when {
+                rootDir.exists() -> rootDir
+                rootDir.mkdirs() -> rootDir
+                rootDir.parentFile?.exists() == true -> rootDir.parentFile!!
+                else -> return -1L
+            }
+            target.usableSpace
+        } catch (ex: SecurityException) {
+            AppLogger.w("Offline", "Disk space probe unavailable: ${ex.message}")
+            -1L
+        } catch (ex: Exception) {
+            AppLogger.w("Offline", "Disk space probe failed: ${ex.message}")
+            -1L
         }
     }
 
@@ -1451,7 +1479,80 @@ class OfflineManager(
         private const val PROGRESS_EMIT_INTERVAL_NS: Long = 150_000_000L
         private const val EMA_PREVIOUS_WEIGHT: Double = 0.65
         private const val EMA_CURRENT_WEIGHT: Double = 0.35
-        private const val MIN_FREE_DISK_RESERVE_BYTES: Long = 64L * 1024L * 1024L
+        internal const val MIN_FREE_DISK_RESERVE_BYTES: Long = 64L * 1024L * 1024L
+        private const val MAX_GALLERY_FILENAME_LENGTH: Int = 200
         private const val NOTIFICATION_CHANNEL_ID: String = "openlist_offline_downloads"
+
+        /**
+         * Pure disk-headroom guard testable on JVM (AND-CORE-15).
+         *
+         * - `usableBytes < 0L` means the storage probe was unavailable (skip headroom guard).
+         * - `usableBytes == 0L` means the disk is genuinely full and MUST throw [IOException].
+         * - Uses overflow-safe addition for `requiredBytes + reserveBytes`.
+         */
+        internal fun checkDiskHeadroom(
+            usableBytes: Long,
+            requiredBytes: Long,
+            stageLabel: String,
+            reserveBytes: Long = MIN_FREE_DISK_RESERVE_BYTES,
+        ) {
+            if (requiredBytes <= 0L) return
+            if (usableBytes < 0L) return
+            val needed = if (Long.MAX_VALUE - requiredBytes < reserveBytes) {
+                Long.MAX_VALUE
+            } else {
+                requiredBytes + reserveBytes
+            }
+            if (usableBytes < needed) {
+                throw IOException(
+                    "存储空间不足，无法$stageLabel（需要约 ${Formatters.formatBytes(requiredBytes)}，剩余 ${Formatters.formatBytes(usableBytes)}）",
+                )
+            }
+        }
+
+        /**
+         * Sanitizes a gallery export name into a strict single-segment leaf filename safe for both
+         * MediaStore DISPLAY_NAME and legacy API 26–28 `File(targetDir, name)` writes (AND-CORE-05).
+         */
+        internal fun sanitizeGalleryFileName(
+            displayName: String,
+            fallbackName: String = "openlist_media",
+        ): String {
+            fun cleanLeaf(raw: String): String {
+                val strippedControls = buildString(raw.length) {
+                    for (ch in raw) {
+                        if (ch.code >= 0x20 && ch.code != 0x7F) {
+                            append(ch)
+                        }
+                    }
+                }
+                val leaf = strippedControls
+                    .replace('\\', '/')
+                    .substringAfterLast('/')
+                    .trim()
+                if (leaf.isEmpty() || leaf == "." || leaf == "..") return ""
+                var safe = leaf.replace(Regex("[:*?\"<>|/]"), "_")
+                while (safe.contains("..")) {
+                    safe = safe.replace("..", "_")
+                }
+                safe = safe.trimStart('.', ' ').trimEnd('.', ' ')
+                if (safe.isEmpty() || safe == "." || safe == "..") return ""
+                return if (safe.length > MAX_GALLERY_FILENAME_LENGTH) {
+                    val ext = PathUtils.fileExtension(safe)
+                    if (ext.isNotEmpty() && ext.length <= 16) {
+                        val maxStem = (MAX_GALLERY_FILENAME_LENGTH - ext.length - 1).coerceAtLeast(1)
+                        "${PathUtils.fileStem(safe).take(maxStem)}.$ext"
+                    } else {
+                        safe.take(MAX_GALLERY_FILENAME_LENGTH)
+                    }
+                } else {
+                    safe
+                }
+            }
+
+            return cleanLeaf(displayName)
+                .ifEmpty { cleanLeaf(fallbackName) }
+                .ifEmpty { "openlist_media" }
+        }
     }
 }

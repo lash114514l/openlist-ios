@@ -31,6 +31,27 @@ data class CryptKeyMaterial(
         nameTweak.fill(0)
     }
 
+    /**
+     * Returns a fresh 80-byte concatenation (`dataKey(32) || nameKey(32) || nameTweak(16)`).
+     * Callers must zero the returned array in a `finally` block after use.
+     */
+    fun toCombined80Bytes(): ByteArray {
+        val out = ByteArray(dataKey.size + nameKey.size + nameTweak.size)
+        System.arraycopy(dataKey, 0, out, 0, dataKey.size)
+        System.arraycopy(nameKey, 0, out, dataKey.size, nameKey.size)
+        System.arraycopy(nameTweak, 0, out, dataKey.size + nameKey.size, nameTweak.size)
+        return out
+    }
+
+    /**
+     * Returns a deep copy of all three key arrays so caches can be wiped independently.
+     */
+    fun deepCopy(): CryptKeyMaterial = CryptKeyMaterial(
+        dataKey = dataKey.copyOf(),
+        nameKey = nameKey.copyOf(),
+        nameTweak = nameTweak.copyOf(),
+    )
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is CryptKeyMaterial) return false
@@ -490,7 +511,10 @@ object RcloneCryptCore {
         val plainBytes = plainSegment.toByteArray(Charsets.UTF_8)
         val pad = 16 - (plainBytes.size % 16)
         val paddedLen = plainBytes.size + pad
-        if (paddedLen > MAX_EME_PADDED_BYTES) return null
+        if (paddedLen > MAX_EME_PADDED_BYTES) {
+            plainBytes.fill(0)
+            return null
+        }
 
         val padded = ByteArray(paddedLen)
         System.arraycopy(plainBytes, 0, padded, 0, plainBytes.size)
@@ -506,6 +530,7 @@ object RcloneCryptCore {
         } catch (_: Exception) {
             null
         } finally {
+            plainBytes.fill(0)
             padded.fill(0)
         }
     }

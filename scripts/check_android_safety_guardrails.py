@@ -14,16 +14,29 @@ Runs in <1s in CI before Gradle builds to block known crash & leak classes:
      `core/crypt/` or `core/ucdp/`.
   6. Hardcoded tokens/secrets or forbidden `Bearer ` prefix on OpenList `Authorization`
      headers (OpenList API expects the raw token without `Bearer `).
+  7. Re-introducing `android:usesCleartextTraffic="true"` in `AndroidManifest.xml` (AND-CORE-08).
+  8. Broad `FileProvider` root exposure (`path="."`, `./`, `/`, `""`, `<root-path>`, or
+     exposing `datastore` / `openlist_crypt_tmp`) in `res/xml/file_paths.xml` (AND-CORE-04).
+  9. Trusting user-installed CAs (`<certificates src="user"`) or enabling cleartext traffic
+     inside `<base-config>` of `res/xml/network_security_config.xml` (AND-CORE-08).
+  10. Re-introducing `Authorization` header injection or `fetchSameOriginSubresource` in
+     `WebPreviewScreen.kt` (AND-UI-02).
 """
 
 from __future__ import annotations
 
 import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-APP_JAVA_ROOT = REPO_ROOT / "app" / "src" / "main" / "java"
+APP_MAIN_ROOT = REPO_ROOT / "app" / "src" / "main"
+APP_JAVA_ROOT = APP_MAIN_ROOT / "java"
+ANDROID_MANIFEST_PATH = APP_MAIN_ROOT / "AndroidManifest.xml"
+FILE_PATHS_XML_PATH = APP_MAIN_ROOT / "res" / "xml" / "file_paths.xml"
+NETWORK_SECURITY_CONFIG_PATH = APP_MAIN_ROOT / "res" / "xml" / "network_security_config.xml"
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 violations: list[str] = []
 
@@ -129,6 +142,7 @@ def scan_file(path: Path) -> None:
     is_crypt_or_ucdp = "/core/crypt/" in rel or "/core/ucdp/" in rel
     is_ui_or_main = "/ui/" in rel or path.name == "MainActivity.kt"
     is_app_lock_manager = path.name == "AppLockManager.kt"
+    is_web_preview = path.name == "WebPreviewScreen.kt"
 
     for idx, code in enumerate(lines):
         lineno = idx + 1
@@ -197,6 +211,126 @@ def scan_file(path: Path) -> None:
                 f"{rel}:{lineno}: Possible hardcoded API token or secret literal detected."
             )
 
+        # Rule 10: No Authorization header injection or fetchSameOriginSubresource in WebPreviewScreen.kt
+        if is_web_preview:
+            if re.search(r"\bfetchSameOriginSubresource\b", code):
+                violations.append(
+                    f"{rel}:{lineno}: Forbidden `fetchSameOriginSubresource` in `WebPreviewScreen.kt` "
+                    f"(untrusted HTML/SVG previews must remain sandboxed without credentialed subresource proxy)."
+                )
+            if re.search(r'"authorization"', code, flags=re.IGNORECASE):
+                violations.append(
+                    f"{rel}:{lineno}: Forbidden `Authorization` header reference in `WebPreviewScreen.kt` "
+                    f"(never attach OpenList credentials to WebView requests)."
+                )
+
+
+def _rel_display(path: Path, repo_root: Path) -> str:
+    try:
+        return path.relative_to(repo_root).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def scan_android_manifest(manifest_path: Path, repo_root: Path = REPO_ROOT) -> list[str]:
+    """Rule 7: Fail if AndroidManifest.xml sets android:usesCleartextTraffic=\"true\"."""
+    found: list[str] = []
+    rel = _rel_display(manifest_path, repo_root)
+    if not manifest_path.exists():
+        return [f"{rel}: Missing required AndroidManifest.xml."]
+    try:
+        root = ET.parse(manifest_path).getroot()
+    except ET.ParseError as exc:
+        return [f"{rel}: Malformed XML ({exc})."]
+
+    for elem in root.iter():
+        for attr_key in (f"{ANDROID_NS}usesCleartextTraffic", "usesCleartextTraffic"):
+            val = elem.attrib.get(attr_key)
+            if val is not None and val.strip().lower() == "true":
+                found.append(
+                    f"{rel}: Forbidden `android:usesCleartextTraffic=\"true\"` on <{elem.tag}> "
+                    f"(cleartext policy must be scoped via network_security_config.xml)."
+                )
+    return found
+
+
+def scan_file_paths_xml(file_paths_xml: Path, repo_root: Path = REPO_ROOT) -> list[str]:
+    """Rule 8: Fail if res/xml/file_paths.xml exposes '.', root, datastore, or openlist_crypt_tmp."""
+    found: list[str] = []
+    rel = _rel_display(file_paths_xml, repo_root)
+    if not file_paths_xml.exists():
+        return [f"{rel}: Missing required FileProvider file_paths.xml."]
+    try:
+        root = ET.parse(file_paths_xml).getroot()
+    except ET.ParseError as exc:
+        return [f"{rel}: Malformed XML ({exc})."]
+
+    for elem in root.iter():
+        if elem is root:
+            continue
+        tag = elem.tag.rsplit("}", 1)[-1]
+        if tag == "root-path":
+            found.append(
+                f"{rel}: Forbidden `<root-path>` entry in FileProvider config."
+            )
+            continue
+
+        raw_path = elem.attrib.get("path")
+        raw_name = elem.attrib.get("name", "")
+        if raw_path is None:
+            continue
+        stripped_path = raw_path.strip()
+        normalized_segments = [
+            seg for seg in stripped_path.replace("\\", "/").split("/") if seg
+        ]
+        if (
+            stripped_path in ("", ".", "./", "/")
+            or not normalized_segments
+            or any(seg in (".", "..") for seg in normalized_segments)
+        ):
+            found.append(
+                f"{rel}: Forbidden broad FileProvider path `{raw_path}` on <{tag} name=\"{raw_name}\"> "
+                f"(must scope to explicit non-sensitive subdirectories)."
+            )
+
+        lower_path = stripped_path.lower()
+        lower_name = raw_name.lower()
+        for sensitive in ("datastore", "openlist_crypt_tmp"):
+            if sensitive in lower_path or sensitive in lower_name:
+                found.append(
+                    f"{rel}: Forbidden exposure of `{sensitive}` via FileProvider "
+                    f"<{tag} name=\"{raw_name}\" path=\"{raw_path}\">."
+                )
+    return found
+
+
+def scan_network_security_config(config_path: Path, repo_root: Path = REPO_ROOT) -> list[str]:
+    """Rule 9: Fail if network_security_config.xml trusts user CAs or cleartext inside <base-config>."""
+    found: list[str] = []
+    rel = _rel_display(config_path, repo_root)
+    if not config_path.exists():
+        return [f"{rel}: Missing required network_security_config.xml."]
+    try:
+        root = ET.parse(config_path).getroot()
+    except ET.ParseError as exc:
+        return [f"{rel}: Malformed XML ({exc})."]
+
+    for base_cfg in root.iter("base-config"):
+        cleartext = base_cfg.attrib.get("cleartextTrafficPermitted", "").strip().lower()
+        if cleartext == "true":
+            found.append(
+                f"{rel}: Forbidden `cleartextTrafficPermitted=\"true\"` inside `<base-config>` "
+                f"(cleartext must be limited to explicit loopback/.local `<domain-config>` entries)."
+            )
+        for cert in base_cfg.iter("certificates"):
+            src = cert.attrib.get("src", "").strip().lower()
+            if src == "user":
+                found.append(
+                    f"{rel}: Forbidden `<certificates src=\"user\" />` inside `<base-config>` "
+                    f"(user-installed CAs may only be trusted inside `<debug-overrides>`)."
+                )
+    return found
+
 
 def main() -> int:
     if not APP_JAVA_ROOT.exists():
@@ -211,6 +345,10 @@ def main() -> int:
     for kt_file in kt_files:
         scan_file(kt_file)
 
+    violations.extend(scan_android_manifest(ANDROID_MANIFEST_PATH))
+    violations.extend(scan_file_paths_xml(FILE_PATHS_XML_PATH))
+    violations.extend(scan_network_security_config(NETWORK_SECURITY_CONFIG_PATH))
+
     if violations:
         print(
             f"FAILED: {len(violations)} static Android safety guardrail violation(s) found:",
@@ -221,7 +359,8 @@ def main() -> int:
         return 1
 
     print(
-        f"PASS: Static Android safety guardrails checked {len(kt_files)} Kotlin files with 0 violations."
+        f"PASS: Static Android safety guardrails checked {len(kt_files)} Kotlin files "
+        f"and 3 XML security configs with 0 violations."
     )
     return 0
 

@@ -866,7 +866,7 @@ class OpenListApi(
         val resolvedBase = baseRawUrl
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?.let { raw -> PathUtils.resolveMediaUrl(raw, normalizedBaseUrl) ?: raw }
+            ?.let { raw -> PathUtils.resolveMediaUrl(raw, normalizedBaseUrl) }
             ?.toHttpUrlOrNull()
 
         val urlBuilder = if (resolvedBase != null && resolvedBase.encodedPath.contains("/ae/")) {
@@ -881,6 +881,8 @@ class OpenListApi(
 
         urlBuilder.setQueryParameter("inner", normalizedInner)
         if (archivePass.isNotEmpty()) {
+            // Required by OpenList /ae backend for authenticated in-app extraction fetch;
+            // callers exposing URLs to clipboard/share MUST use archiveShareUrl or PathUtils.sanitizedShareUrl.
             urlBuilder.setQueryParameter("pass", archivePass)
         }
         if (sign.isNotEmpty()) {
@@ -888,6 +890,25 @@ class OpenListApi(
         }
         return urlBuilder.build().toString()
     }
+
+    /**
+     * Builds a share/copy-safe archive member URL with any `pass` / `archive_pass` query parameters
+     * stripped via [PathUtils.sanitizedShareUrl] (V-18a).
+     */
+    fun archiveShareUrl(
+        archivePath: String,
+        innerPath: String,
+        sign: String = "",
+        baseRawUrl: String? = null,
+    ): String = PathUtils.sanitizedShareUrl(
+        archiveExtractUrl(
+            archivePath = archivePath,
+            innerPath = innerPath,
+            archivePass = "",
+            sign = sign,
+            baseRawUrl = baseRawUrl,
+        ),
+    )
 
     suspend fun downloadData(
         url: String,

@@ -47,11 +47,10 @@ object ExternalPlayerLauncher {
         file: File,
         title: String = file.name,
     ): Result<Unit> {
-        if (!file.exists() || !file.isFile) {
-            return Result.failure(IllegalArgumentException("本地媒体文件不存在"))
-        }
+        val allowedFile = validateAllowedLocalFile(context, file)
+            ?: return Result.failure(IllegalArgumentException(LOOPBACK_OR_PRIVATE_ERROR))
         val contentUri = runCatching {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", allowedFile)
         }.getOrElse { ex ->
             return Result.failure(IllegalArgumentException(LOOPBACK_OR_PRIVATE_ERROR, ex))
         }
@@ -59,9 +58,9 @@ object ExternalPlayerLauncher {
             context = context,
             app = app,
             uri = contentUri,
-            title = title.ifBlank { file.name },
+            title = title.ifBlank { allowedFile.name },
             grantReadUriPermission = true,
-            logLabel = "content://${file.name}",
+            logLabel = "content://${allowedFile.name}",
         )
     }
 
@@ -76,27 +75,23 @@ object ExternalPlayerLauncher {
             return Result.failure(IllegalArgumentException("播放地址为空"))
         }
 
-        if (isLoopbackUrl(trimmedUrl)) {
+        if (!isAllowedRemoteHttpUrl(trimmedUrl) || isLoopbackUrl(trimmedUrl)) {
             return Result.failure(IllegalArgumentException(LOOPBACK_OR_PRIVATE_ERROR))
-        }
-
-        val lowered = trimmedUrl.lowercase(Locale.ROOT)
-        if (lowered.startsWith("file://") || lowered.startsWith("file:")) {
-            val localFile = resolveLocalFile(trimmedUrl)
-                ?: return Result.failure(IllegalArgumentException(LOOPBACK_OR_PRIVATE_ERROR))
-            return launchFile(context, app, localFile, title)
         }
 
         val uri = runCatching { Uri.parse(trimmedUrl) }.getOrNull()
             ?: return Result.failure(IllegalArgumentException("无效的播放地址"))
-        val grantRead = uri.scheme.equals("content", ignoreCase = true)
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") {
+            return Result.failure(IllegalArgumentException(LOOPBACK_OR_PRIVATE_ERROR))
+        }
 
         return launchUri(
             context = context,
             app = app,
             uri = uri,
             title = title,
-            grantReadUriPermission = grantRead,
+            grantReadUriPermission = false,
             logLabel = AppLogger.safeUrlString(trimmedUrl),
         )
     }
@@ -192,14 +187,56 @@ object ExternalPlayerLauncher {
         }
     }
 
-    private fun resolveLocalFile(rawUrl: String): File? {
+    internal fun allowedShareDirectories(context: Context): List<File> {
+        val appCtx = context.applicationContext
+        val dirs = ArrayList<File>(6)
+        dirs.add(File(appCtx.filesDir, "openlist_offline"))
+        dirs.add(File(appCtx.cacheDir, "openlist_preview_cache"))
+        dirs.add(File(appCtx.cacheDir, "openlist_exports"))
+        dirs.add(File(appCtx.cacheDir, "openlist_logs"))
+        return dirs
+    }
+
+    internal fun isPathWithinAllowedDirectories(file: File, allowedRoots: List<File>): Boolean {
+        val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        if (!canonicalFile.exists() || !canonicalFile.isFile) return false
+        val canonicalPath = canonicalFile.path
+        for (root in allowedRoots) {
+            val canonicalRoot = runCatching { root.canonicalFile }.getOrNull() ?: continue
+            val rootPrefix = canonicalRoot.path.trimEnd(File.separatorChar) + File.separatorChar
+            if (canonicalPath.startsWith(rootPrefix)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun validateAllowedLocalFile(context: Context, file: File): File? {
+        val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return null
+        return if (isPathWithinAllowedDirectories(canonicalFile, allowedShareDirectories(context))) {
+            canonicalFile
+        } else {
+            null
+        }
+    }
+
+    internal fun resolveLocalFile(context: Context, rawUrl: String): File? {
         val fromUri = runCatching { File(URI(rawUrl)) }.getOrNull()
-        if (fromUri != null && fromUri.exists() && fromUri.isFile) {
-            return fromUri
+        if (fromUri != null) {
+            validateAllowedLocalFile(context, fromUri)?.let { return it }
         }
         val path = runCatching { Uri.parse(rawUrl).path }.getOrNull()
         val fromPath = path?.takeIf { it.isNotBlank() }?.let { File(it) }
-        return fromPath?.takeIf { it.exists() && it.isFile }
+        return fromPath?.let { validateAllowedLocalFile(context, it) }
+    }
+
+    internal fun isAllowedRemoteHttpUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        return !parsed.host.isNullOrBlank()
     }
 
     private fun isLoopbackUrl(rawUrl: String): Boolean {
@@ -216,10 +253,10 @@ object ExternalPlayerLauncher {
     }
 
     internal fun isBlockedLocalOrLoopbackUrl(rawUrl: String): Boolean {
-        val lowered = rawUrl.trim().lowercase(Locale.ROOT)
-        if (lowered.startsWith("file://") || lowered.startsWith("file:")) {
+        val trimmed = rawUrl.trim()
+        if (!isAllowedRemoteHttpUrl(trimmed)) {
             return true
         }
-        return isLoopbackUrl(rawUrl)
+        return isLoopbackUrl(trimmed)
     }
 }

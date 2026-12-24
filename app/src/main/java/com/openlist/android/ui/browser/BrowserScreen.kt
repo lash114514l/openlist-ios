@@ -558,7 +558,7 @@ fun BrowserScreen(
             var acc = if (rootPath == "/" || currentPath.startsWith("$rootPath/")) rootPath else "/"
             for (seg in relative.split('/').filter { it.isNotEmpty() }) {
                 acc = PathUtils.join(acc, seg)
-                val label = engine?.decryptedLastComponent(acc) ?: seg
+                val label = engine?.decryptedLastComponent(acc, isDir = true) ?: seg
                 list.add(BreadcrumbItem(acc, label))
             }
         }
@@ -851,23 +851,42 @@ fun BrowserScreen(
                 }
                 return@launch
             }
+            val localFile = container.offlineManager.localFileFast(server.id, path)
+            if (localFile != null && localFile.isFile && localFile.exists()) {
+                val result = ExternalPlayerLauncher.launchFile(context, app, localFile, obj.name)
+                result.onFailure { err ->
+                    if (fallbackToBuiltIn != null) {
+                        fallbackToBuiltIn()
+                    } else {
+                        snackbarHostState.showSnackbar(err.message ?: "启动外部播放器失败")
+                    }
+                }
+                return@launch
+            }
+
             val api = container.appState.api(server)
             val pwd = container.appState.folderPassword(server.id, PathUtils.parentPath(path))
             val url = runCatching {
                 val info = api.getFile(path, password = pwd)
                 val raw = info.rawUrl.trim()
                 if (raw.isNotEmpty()) {
-                    PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                    PathUtils.resolveMediaUrl(raw, server.baseUrlString)
                 } else {
-                    PathUtils.directFileUrl(server.baseUrlString, path, info.sign.ifEmpty { obj.sign })
+                    PathUtils.resolveMediaUrl(
+                        PathUtils.directFileUrl(server.baseUrlString, path, info.sign.ifEmpty { obj.sign }),
+                        server.baseUrlString,
+                    )
                 }
-            }.getOrNull() ?: PathUtils.directFileUrl(server.baseUrlString, path, obj.sign)
+            }.getOrNull() ?: PathUtils.resolveMediaUrl(
+                PathUtils.directFileUrl(server.baseUrlString, path, obj.sign),
+                server.baseUrlString,
+            )
 
             if (url.isNullOrBlank()) {
                 if (fallbackToBuiltIn != null) {
                     fallbackToBuiltIn()
                 } else {
-                    snackbarHostState.showSnackbar("无法获取视频播放链接")
+                    snackbarHostState.showSnackbar("无法获取有效的 HTTP/HTTPS 视频播放链接")
                 }
                 return@launch
             }
@@ -932,28 +951,35 @@ fun BrowserScreen(
                             }
                         } else {
                             // Resolve via api.getFile for the tapped track or password-protected folders
+                            val base = server.normalizedBaseUrl ?: server.baseUrlString
                             val resolvedUrl = if (idx == relativeStart || pwd.isNotEmpty() || audioObj.sign.isEmpty()) {
                                 runCatching {
                                     val info = api.getFile(fullPath, password = pwd)
                                     val raw = info.rawUrl.trim()
                                     if (raw.isNotEmpty()) {
-                                        PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                                        PathUtils.resolveMediaUrl(raw, base)
                                     } else {
-                                        PathUtils.directFileUrl(
-                                            serverBase = server.normalizedBaseUrl ?: server.baseUrlString,
-                                            path = fullPath,
-                                            sign = info.sign.ifEmpty { audioObj.sign },
+                                        PathUtils.resolveMediaUrl(
+                                            PathUtils.directFileUrl(
+                                                serverBase = base,
+                                                path = fullPath,
+                                                sign = info.sign.ifEmpty { audioObj.sign },
+                                            ),
+                                            base,
                                         )
                                     }
                                 }.getOrNull()
                             } else {
                                 null
-                            } ?: PathUtils.directFileUrl(
-                                serverBase = server.normalizedBaseUrl ?: server.baseUrlString,
-                                path = fullPath,
-                                sign = audioObj.sign,
+                            } ?: PathUtils.resolveMediaUrl(
+                                PathUtils.directFileUrl(
+                                    serverBase = base,
+                                    path = fullPath,
+                                    sign = audioObj.sign,
+                                ),
+                                base,
                             )
-                            if (resolvedUrl.isNotBlank()) {
+                            if (!resolvedUrl.isNullOrBlank()) {
                                 AudioTrackItem(
                                     id = "${server.id}|$fullPath",
                                     serverId = server.id,
@@ -1056,13 +1082,20 @@ fun BrowserScreen(
                     val info = api.getFile(fullPath, password = pwd)
                     val raw = info.rawUrl.trim()
                     if (raw.isNotEmpty()) {
-                        PathUtils.resolveMediaUrl(raw, server.baseUrlString) ?: raw
+                        PathUtils.resolveMediaUrl(raw, server.baseUrlString)
                     } else {
-                        PathUtils.directFileUrl(server.baseUrlString, fullPath, info.sign.ifEmpty { obj.sign })
+                        PathUtils.resolveMediaUrl(
+                            PathUtils.directFileUrl(server.baseUrlString, fullPath, info.sign.ifEmpty { obj.sign }),
+                            server.baseUrlString,
+                        )
                     }
-                }.getOrNull() ?: PathUtils.directFileUrl(server.baseUrlString, fullPath, obj.sign)
-                if (!resolved.isNullOrBlank()) {
-                    urls.add(resolved)
+                }.getOrNull() ?: PathUtils.resolveMediaUrl(
+                    PathUtils.directFileUrl(server.baseUrlString, fullPath, obj.sign),
+                    server.baseUrlString,
+                )
+                val sanitized = resolved?.let { PathUtils.sanitizedShareUrl(it) }
+                if (!sanitized.isNullOrBlank()) {
+                    urls.add(sanitized)
                 }
             }
             if (urls.isNotEmpty()) {

@@ -87,6 +87,7 @@ import com.openlist.android.ui.theme.ReadableContentContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -172,11 +173,25 @@ internal fun FileDetailFallbackScreen(
     var totalBytes by remember(hydratedSize) { mutableLongStateOf(hydratedSize) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
     var topBarHeightPx by remember { mutableStateOf(0) }
+    val ephemeralExportFiles = remember { mutableListOf<File>() }
+
+    fun isInsideCryptTemp(file: File): Boolean = runCatching {
+        val dirPath = container.previewFileCache.cryptTempDirectory.canonicalFile.path
+        val filePath = file.canonicalFile.path
+        filePath == dirPath || filePath.startsWith(dirPath + File.separator)
+    }.getOrDefault(false)
 
     DisposableEffect(Unit) {
         onDispose {
             activeJob?.cancel()
             activeJob = null
+            val exportsToDelete = ephemeralExportFiles.toList()
+            ephemeralExportFiles.clear()
+            if (exportsToDelete.isNotEmpty()) {
+                container.appScope.launch(Dispatchers.IO) {
+                    exportsToDelete.forEach { container.previewFileCache.deleteEphemeralFile(it) }
+                }
+            }
         }
     }
 
@@ -186,44 +201,64 @@ internal fun FileDetailFallbackScreen(
     }
 
     suspend fun ensureCachedLocalFile(): File {
-        resolvedLocalFile?.let { return it }
-        val cacheKey = previewCacheKey(server, normalizedPath, obj, directUrlOverride)
-        val cached = withContext(Dispatchers.IO) {
-            container.previewFileCache.existingFile(cacheKey, ext)
+        resolvedLocalFile?.let { existing ->
+            if (isInsideCryptTemp(existing)) {
+                val exportCopy = withContext(Dispatchers.IO) {
+                    container.previewFileCache.createShareExportFile(obj.name).also { dst ->
+                        existing.copyTo(dst, overwrite = true)
+                    }
+                }
+                ephemeralExportFiles.add(exportCopy)
+                return exportCopy
+            }
+            return existing
         }
-        if (cached != null) return cached
 
-        return if (directUrlOverride == null && cryptContext != null) {
+        if (directUrlOverride == null && cryptContext != null) {
             val session = container.cryptProxyServer.createDirectSession(
                 context = cryptContext,
                 virtualOrRemotePath = normalizedPath,
                 fileName = obj.name,
                 allowTailPrefetch = false,
             ) ?: throw IllegalStateException("无法初始化加密直连会话")
-            val target = container.previewFileCache.targetFile(cacheKey, ext)
+            val target = withContext(Dispatchers.IO) {
+                container.previewFileCache.createShareExportFile(obj.name)
+            }
             try {
                 session.downloadDecryptedToFile(target) { written, total ->
                     downloadedBytes = written
                     if (total > 0L) totalBytes = total
                 }
-                target
+                ephemeralExportFiles.add(target)
+                return target
+            } catch (ex: Throwable) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    container.previewFileCache.deleteEphemeralFile(target)
+                }
+                throw ex
             } finally {
                 session.invalidate()
             }
-        } else {
-            val remote = resolveRemoteFileTarget(container, server, normalizedPath, obj, directUrlOverride)
-            if (remote.size > 0L) totalBytes = remote.size
-            container.previewFileCache.downloadToCache(
-                key = cacheKey,
-                extension = ext,
-                url = remote.url,
-                headers = remote.headers,
-                onProgress = { written, total ->
-                    downloadedBytes = written
-                    if (total > 0L) totalBytes = total
-                },
-            )
         }
+
+        val cacheKey = previewCacheKey(server, normalizedPath, obj, directUrlOverride)
+        val cached = withContext(Dispatchers.IO) {
+            container.previewFileCache.existingFile(cacheKey, ext)
+        }
+        if (cached != null) return cached
+
+        val remote = resolveRemoteFileTarget(container, server, normalizedPath, obj, directUrlOverride)
+        if (remote.size > 0L) totalBytes = remote.size
+        return container.previewFileCache.downloadToCache(
+            key = cacheKey,
+            extension = ext,
+            url = remote.url,
+            headers = remote.headers,
+            onProgress = { written, total ->
+                downloadedBytes = written
+                if (total > 0L) totalBytes = total
+            },
+        )
     }
 
     fun runFileAction(label: String, onReady: (File) -> Unit) {
@@ -241,7 +276,8 @@ internal fun FileDetailFallbackScreen(
                 isDownloadingForAction = false
             } catch (ex: Exception) {
                 isDownloadingForAction = false
-                AppLogger.e("FileDetail", "$label failed for ${obj.name}: ${ex.message}")
+                val safeName = if (cryptContext != null) "<crypt>" else obj.name
+                AppLogger.e("FileDetail", "$label failed for $safeName: ${ex.message}")
                 Toast.makeText(context, "${label}失败：${ex.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
             }
         }
@@ -529,33 +565,41 @@ internal fun FileDetailFallbackScreen(
                                     )
                                 }
 
-                                IosHairlineDivider()
-                                IosSettingsRow(
-                                    icon = Icons.Rounded.ContentCopy,
-                                    iconTint = colors.purple,
-                                    title = "复制直链",
-                                    subtitle = if (cryptContext != null) "加密盘文件将复制服务端访问链接" else null,
-                                    onClick = {
-                                        scope.launch {
-                                            try {
-                                                val target = resolveRemoteFileTarget(
-                                                    container = container,
-                                                    server = server,
-                                                    path = normalizedPath,
-                                                    obj = obj,
-                                                    directUrlOverride = directUrlOverride,
-                                                )
-                                                copyTextToClipboard(context, "直链", target.url, "已复制文件直链")
-                                            } catch (ex: Exception) {
-                                                Toast.makeText(
-                                                    context,
-                                                    "获取直链失败：${ex.message ?: "未知错误"}",
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
+                                if (cryptContext == null) {
+                                    IosHairlineDivider()
+                                    IosSettingsRow(
+                                        icon = Icons.Rounded.ContentCopy,
+                                        iconTint = colors.purple,
+                                        title = "复制直链",
+                                        onClick = {
+                                            scope.launch {
+                                                try {
+                                                    val target = resolveRemoteFileTarget(
+                                                        container = container,
+                                                        server = server,
+                                                        path = normalizedPath,
+                                                        obj = obj,
+                                                        directUrlOverride = directUrlOverride,
+                                                    )
+                                                    val strippedPass = PathUtils.containsArchivePassword(target.url)
+                                                    val safeUrl = PathUtils.sanitizedShareUrl(target.url)
+                                                    val toastMessage = if (strippedPass) {
+                                                        "已复制文件直链（已自动移除压缩包密码）"
+                                                    } else {
+                                                        "已复制文件直链"
+                                                    }
+                                                    copyTextToClipboard(context, "直链", safeUrl, toastMessage)
+                                                } catch (ex: Exception) {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "获取直链失败：${ex.message ?: "未知错误"}",
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }
                                             }
-                                        }
-                                    },
-                                )
+                                        },
+                                    )
+                                }
 
                                 IosHairlineDivider()
                                 IosSettingsRow(

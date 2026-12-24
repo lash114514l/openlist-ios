@@ -391,6 +391,7 @@ class AudioPlayerManager(
                 val updated = buildMediaItem(track)
                 val existing = runCatching { player.getMediaItemAt(idx) }.getOrNull()
                 if (existing != null &&
+                    existing.mediaId == updated.mediaId &&
                     existing.mediaMetadata.title == updated.mediaMetadata.title &&
                     existing.mediaMetadata.artist == updated.mediaMetadata.artist
                 ) {
@@ -428,16 +429,24 @@ class AudioPlayerManager(
         val redact = track.isEncrypted && appState.settings.value.redactEncryptedNowPlaying
         val displayTitle = if (redact) "加密音频" else track.title
         val displayArtist = if (redact) "OpenList 加密盘" else track.serverName
+        val safeMediaId = resolveMediaId(track)
         val metadata = MediaMetadata.Builder()
             .setTitle(displayTitle)
             .setArtist(displayArtist)
             .build()
         return MediaItem.Builder()
-            .setMediaId(track.id)
+            .setMediaId(safeMediaId)
             .setUri(track.url)
             .setMediaMetadata(metadata)
             .build()
     }
+
+    internal fun resolveMediaId(track: AudioTrackItem): String =
+        if (track.isEncrypted) {
+            "crypt:${DiskImageCache.sha256Hex("${track.serverId}|${track.path}")}"
+        } else {
+            track.id
+        }
 
     private fun activePlayer(): Player? = mediaController ?: fallbackPlayer
 

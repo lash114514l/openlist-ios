@@ -49,15 +49,16 @@ class OpenListProtocolAndParsersTest {
         assertEquals("https://172.15.0.1", PathUtils.normalizeServerBaseUrl("172.15.0.1"))
         assertEquals("https://172.32.0.1", PathUtils.normalizeServerBaseUrl("172.32.0.1"))
 
-        // Localhost, loopback, RFC 1918 192.168/10, and explicit port default to http://
+        // Localhost, loopback, RFC 1918 192.168/10, and .local hosts default to http://
         assertEquals("http://localhost:5244", PathUtils.normalizeServerBaseUrl("localhost:5244"))
         assertEquals("http://127.0.0.1:5244", PathUtils.normalizeServerBaseUrl("127.0.0.1:5244/"))
         assertEquals("http://192.168.1.50", PathUtils.normalizeServerBaseUrl("192.168.1.50/"))
         assertEquals("http://10.0.0.8", PathUtils.normalizeServerBaseUrl("10.0.0.8"))
         assertEquals("http://nas.local:5244", PathUtils.normalizeServerBaseUrl("nas.local:5244/"))
 
-        // Public host defaults to https://; explicit scheme normalized to lowercase; trailing slash trimmed
+        // Public hosts (including custom ports) default to https://; explicit scheme normalized to lowercase; trailing slash trimmed
         assertEquals("https://files.example.com", PathUtils.normalizeServerBaseUrl("files.example.com/"))
+        assertEquals("https://files.example.com:5244", PathUtils.normalizeServerBaseUrl("files.example.com:5244"))
         assertEquals("https://files.example.com/openlist", PathUtils.normalizeServerBaseUrl("files.example.com/openlist///"))
         assertEquals("http://Example.COM/openlist", PathUtils.normalizeServerBaseUrl("HTTP://Example.COM/openlist/"))
 

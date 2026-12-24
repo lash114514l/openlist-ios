@@ -35,11 +35,22 @@ class PreviewFileCache(
     private val cacheDir: File,
     private val maxBytes: Long = 150L * 1024L * 1024L,
     private val httpClient: OkHttpClient = OpenListApi.transferClient,
+    private val cryptTempDir: File = File(cacheDir.parentFile ?: cacheDir, CRYPT_TEMP_DIR_NAME),
+    private val shareExportDir: File = File(cacheDir.parentFile ?: cacheDir, SHARE_EXPORT_DIR_NAME),
 ) {
     private val ioLock = Any()
+    private val cryptTmpLock = Any()
+
+    val cryptTempDirectory: File
+        get() = cryptTempDir
+
+    val shareExportDirectory: File
+        get() = shareExportDir
 
     init {
         ensureCacheDir()
+        purgeCryptTempFiles()
+        purgeShareExports()
     }
 
     fun existingFile(key: String, extension: String): File? = synchronized(ioLock) {
@@ -198,8 +209,96 @@ class PreviewFileCache(
         }
     }
 
-    fun contentUri(context: Context, file: File): Uri =
-        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    fun contentUri(context: Context, file: File): Uri {
+        if (isInsideDirectory(file, cryptTempDir)) {
+            throw SecurityException("Refusing to export ephemeral crypt temp file via FileProvider")
+        }
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    }
+
+    /**
+     * Sanitizes [rawName] to a safe leaf filename by stripping directory separators,
+     * NUL/control bytes, traversal tokens (`..`), and leading dots.
+     */
+    fun sanitizeFileName(rawName: String): String = Companion.sanitizeFileName(rawName)
+
+    /**
+     * Allocates a unique ephemeral file path inside the non-exported `openlist_crypt_tmp` directory
+     * strictly for in-app preview of decrypted Crypt files (never cached in persistent LRU storage).
+     */
+    fun createEphemeralCryptFile(displayName: String): File = synchronized(cryptTmpLock) {
+        ensureCryptTempDir()
+        val safeLeaf = Companion.sanitizeFileName(displayName)
+        val candidate = File(cryptTempDir, "${UUID.randomUUID()}_$safeLeaf")
+        val canonicalParent = cryptTempDir.canonicalFile
+        val canonicalCandidate = candidate.canonicalFile
+        if (canonicalCandidate.parentFile != canonicalParent) {
+            throw SecurityException("Refusing to create ephemeral crypt file outside crypt-tmp directory")
+        }
+        canonicalCandidate
+    }
+
+    /**
+     * Allocates a unique temporary export file inside the FileProvider-allowed `openlist_exports`
+     * directory for explicit user-initiated sharing, cleaned up on lock scrub and cold start.
+     */
+    fun createShareExportFile(displayName: String): File = synchronized(cryptTmpLock) {
+        ensureShareExportDir()
+        val safeLeaf = Companion.sanitizeFileName(displayName)
+        val candidate = File(shareExportDir, "${UUID.randomUUID()}_$safeLeaf")
+        val canonicalParent = shareExportDir.canonicalFile
+        val canonicalCandidate = candidate.canonicalFile
+        if (canonicalCandidate.parentFile != canonicalParent) {
+            throw SecurityException("Refusing to create share export file outside exports directory")
+        }
+        canonicalCandidate
+    }
+
+    /**
+     * Deletes an ephemeral crypt preview or share export file created by this cache.
+     */
+    fun deleteEphemeralFile(file: File?) {
+        if (file == null) return
+        synchronized(cryptTmpLock) {
+            if (!isInsideDirectory(file, cryptTempDir) && !isInsideDirectory(file, shareExportDir)) {
+                return
+            }
+            runCatching {
+                if (file.exists()) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    /**
+     * Deletes all decrypted ephemeral files under `openlist_crypt_tmp` (and staged share exports).
+     * Invoked on AppLock scrub, cold start, and cache clear (AND-CORE-02, AND-UI-04).
+     */
+    fun purgeCryptTempFiles() {
+        synchronized(cryptTmpLock) {
+            if (cryptTempDir.exists()) {
+                cryptTempDir.listFiles()?.forEach { child ->
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+            if (shareExportDir.exists()) {
+                shareExportDir.listFiles()?.forEach { child ->
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    fun purgeShareExports() {
+        synchronized(cryptTmpLock) {
+            if (shareExportDir.exists()) {
+                shareExportDir.listFiles()?.forEach { child ->
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+        }
+    }
 
     suspend fun diskUsageBytes(): Long = withContext(Dispatchers.IO) {
         synchronized(ioLock) {
@@ -221,6 +320,7 @@ class PreviewFileCache(
             }
             ensureCacheDir()
         }
+        purgeCryptTempFiles()
     }
 
     private fun trimLocked(protectedFile: File?) {
@@ -262,6 +362,25 @@ class PreviewFileCache(
         }
     }
 
+    private fun ensureCryptTempDir() {
+        if (!cryptTempDir.exists()) {
+            cryptTempDir.mkdirs()
+        }
+    }
+
+    private fun ensureShareExportDir() {
+        if (!shareExportDir.exists()) {
+            shareExportDir.mkdirs()
+        }
+    }
+
+    private fun isInsideDirectory(file: File, dir: File): Boolean {
+        val canonicalFile = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        val canonicalDir = runCatching { dir.canonicalFile }.getOrNull() ?: return false
+        val prefix = canonicalDir.path.trimEnd(File.separatorChar) + File.separatorChar
+        return canonicalFile.path.startsWith(prefix)
+    }
+
     private fun sanitizeExtension(extension: String): String =
         extension.trim()
             .trimStart('.')
@@ -270,8 +389,46 @@ class PreviewFileCache(
             .take(16)
 
     companion object {
+        const val CRYPT_TEMP_DIR_NAME: String = "openlist_crypt_tmp"
+        const val SHARE_EXPORT_DIR_NAME: String = "openlist_exports"
         private const val STREAM_BUFFER_SIZE: Int = 32 * 1024
         private const val PROGRESS_INTERVAL_MS: Long = 120L
+        private const val MAX_SAFE_FILENAME_LEN: Int = 128
+
+        fun sanitizeFileName(rawName: String): String {
+            val leaf = rawName
+                .replace('\u0000', '_')
+                .replace('\\', '/')
+                .substringAfterLast('/')
+                .trim()
+            val cleaned = buildString(leaf.length) {
+                for (ch in leaf) {
+                    if (ch.code < 0x20 || ch.code == 0x7F) continue
+                    when (ch) {
+                        '/', '\\', ':', '*', '?', '"', '<', '>', '|' -> append('_')
+                        else -> append(ch)
+                    }
+                }
+            }
+            var collapsed = cleaned
+            while (collapsed.contains("..")) {
+                collapsed = collapsed.replace("..", "_")
+            }
+            collapsed = collapsed.trim().trimStart('.')
+            if (collapsed.isEmpty() || collapsed == "." || collapsed == "..") {
+                return "preview.bin"
+            }
+            if (collapsed.length <= MAX_SAFE_FILENAME_LEN) {
+                return collapsed
+            }
+            val dotIdx = collapsed.lastIndexOf('.')
+            if (dotIdx > 0 && collapsed.length - dotIdx <= 16) {
+                val ext = collapsed.substring(dotIdx)
+                val stemMax = (MAX_SAFE_FILENAME_LEN - ext.length).coerceAtLeast(1)
+                return collapsed.substring(0, stemMax) + ext
+            }
+            return collapsed.take(MAX_SAFE_FILENAME_LEN)
+        }
 
         private fun moveAtomically(source: File, target: File) {
             try {
