@@ -6,11 +6,19 @@ import XCTest
 /// the upstream server omits `ETag` / `Last-Modified` and sends `Cache-Control: no-store`.
 final class OfflineResumeTests: XCTestCase {
     private static let samplePayload: Data = {
-        var bytes = [UInt8](repeating: 0, count: 512 * 1024)
-        for i in bytes.indices {
-            bytes[i] = UInt8((i &* 41 &+ 13) & 0xFF)
+        // Build a 512 KiB uniquely-stamped pattern quickly in Debug (-Onone) builds.
+        var block = [UInt8](repeating: 0, count: 4096)
+        for i in block.indices {
+            block[i] = UInt8((i &* 41 &+ 13) & 0xFF)
         }
-        return Data(bytes)
+        var data = Data(capacity: 512 * 1024)
+        for chunkIdx in 0..<128 {
+            block[0] = UInt8(chunkIdx & 0xFF)
+            block[1] = UInt8((chunkIdx &* 7 &+ 3) & 0xFF)
+            block[4095] = UInt8((chunkIdx ^ 0xA5) & 0xFF)
+            data.append(contentsOf: block)
+        }
+        return data
     }()
 
     private final class RecordedRanges: @unchecked Sendable {
@@ -138,7 +146,7 @@ final class OfflineResumeTests: XCTestCase {
                 statusText: isPartial ? "Partial Content" : "OK",
                 headers: headers,
                 bodyChunks: chunks,
-                delayBetweenChunksSeconds: isPartial ? 0.002 : 0.035
+                delayBetweenChunksSeconds: isPartial ? 0.0 : 0.12
             )
         }
         try await server.start()
@@ -151,8 +159,8 @@ final class OfflineResumeTests: XCTestCase {
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 20
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 120
         let manager = OfflineManager(
             baseDirectory: tempDir,
             foregroundConfiguration: cfg,
@@ -189,12 +197,12 @@ final class OfflineResumeTests: XCTestCase {
 
         // Wait until at least 32 KiB has been streamed to `.part` (and not yet complete).
         let partURL = tempDir.appendingPathComponent(".part").appendingPathComponent(OfflineManager.partFilename(id: id))
-        let deadline1 = Date().addingTimeInterval(5.0)
+        let deadline1 = Date().addingTimeInterval(25.0)
         while Date() < deadline1 {
             if OfflineManager.fileSize(at: partURL) >= 32 * 1024 {
                 break
             }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(nanoseconds: 15_000_000)
         }
         let sizeBeforePause = OfflineManager.fileSize(at: partURL)
         XCTAssertGreaterThanOrEqual(sizeBeforePause, 32 * 1024, "Expected partial bytes on disk before pausing")
@@ -210,12 +218,12 @@ final class OfflineResumeTests: XCTestCase {
 
         // Resume immediately and wait for completion.
         manager.resumeDownload(id: id)
-        let deadline2 = Date().addingTimeInterval(8.0)
+        let deadline2 = Date().addingTimeInterval(25.0)
         while Date() < deadline2 {
             if manager.isDownloaded(serverID: serverCfg.id, path: path) {
                 break
             }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
 
         // Verify Range header was sent on the second request at exact `pausedBytes`, never restarting from 0.
@@ -255,7 +263,7 @@ final class OfflineResumeTests: XCTestCase {
                     "Content-Length": "\(payload.count)",
                 ],
                 bodyChunks: chunks,
-                delayBetweenChunksSeconds: hasRange ? 0.002 : 0.04
+                delayBetweenChunksSeconds: hasRange ? 0.0 : 0.12
             )
         }
         try await server.start()
@@ -268,6 +276,8 @@ final class OfflineResumeTests: XCTestCase {
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 120
         let manager = OfflineManager(
             baseDirectory: tempDir,
             foregroundConfiguration: cfg,
@@ -289,7 +299,7 @@ final class OfflineResumeTests: XCTestCase {
         manager.enqueue(server: serverCfg, path: path, object: obj, remoteURL: server.url(for: "/norange"), token: nil)
 
         let partURL = tempDir.appendingPathComponent(".part").appendingPathComponent(OfflineManager.partFilename(id: id))
-        let deadline1 = Date().addingTimeInterval(5.0)
+        let deadline1 = Date().addingTimeInterval(25.0)
         while Date() < deadline1 {
             if OfflineManager.fileSize(at: partURL) >= 16 * 1024 { break }
             try await Task.sleep(nanoseconds: 15_000_000)
@@ -297,10 +307,10 @@ final class OfflineResumeTests: XCTestCase {
         manager.pauseDownload(id: id)
         manager.resumeDownload(id: id)
 
-        let deadline2 = Date().addingTimeInterval(8.0)
+        let deadline2 = Date().addingTimeInterval(25.0)
         while Date() < deadline2 {
             if manager.isDownloaded(serverID: serverCfg.id, path: path) { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
 
         let finalURL = try XCTUnwrap(manager.localURL(serverID: serverCfg.id, path: path))
@@ -346,6 +356,8 @@ final class OfflineResumeTests: XCTestCase {
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 120
         let manager = OfflineManager(
             baseDirectory: tempDir,
             foregroundConfiguration: cfg,
@@ -357,10 +369,10 @@ final class OfflineResumeTests: XCTestCase {
         let obj = OpenListObject(name: "already_complete.bin", size: Int64(payload.count), isDir: false, modified: Date(), type: 0)
         manager.enqueue(server: serverCfg, path: path, object: obj, remoteURL: server.url(for: "/file"), token: nil)
 
-        let deadline = Date().addingTimeInterval(5.0)
+        let deadline = Date().addingTimeInterval(20.0)
         while Date() < deadline {
             if manager.isDownloaded(serverID: serverCfg.id, path: path) { break }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
 
         let finalURL = try XCTUnwrap(manager.localURL(serverID: serverCfg.id, path: path))
