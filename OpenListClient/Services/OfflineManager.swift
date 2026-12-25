@@ -300,6 +300,31 @@ private final class StreamStateRegistry: @unchecked Sendable {
     }
 }
 
+private final class StreamSessionDelegateProxy: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    weak var owner: OfflineManager?
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let owner else {
+            completionHandler(.cancel)
+            return
+        }
+        owner.handleStreamResponse(session: session, dataTask: dataTask, response: response, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        owner?.handleStreamData(session: session, dataTask: dataTask, data: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        owner?.handleStreamComplete(session: session, task: task, error: error)
+    }
+}
+
 private final class AtomicCancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
@@ -411,7 +436,7 @@ private final class LockedCounter: @unchecked Sendable {
 }
 
 @MainActor
-final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelegate, URLSessionDataDelegate {
+final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelegate {
     static let shared = OfflineManager()
     static let backgroundSessionIdentifier = "com.openlistclient.offline.background"
 
@@ -430,13 +455,13 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
     private let pendingDownloadsURL: URL
     private let pendingDecryptsURL: URL
     private let pausedDownloadsURL: URL
-    private let ioQueue = DispatchQueue(label: "com.openlistclient.offlineio", qos: .utility)
+    private let ioQueue = DispatchQueue(label: "com.openlistclient.offlineio", qos: .userInitiated)
     private let progressThrottle = ProgressThrottle(minInterval: 0.15)
     private let enableBackgroundSession: Bool
     private let updateSharedPathIndex: Bool
     private var urlSession: URLSession?
     private var streamSession: URLSession!
-    private let streamDelegateQueue: OperationQueue
+    private let streamDelegateProxy = StreamSessionDelegateProxy()
     private let streamStates = StreamStateRegistry()
     private var backgroundObserver: NSObjectProtocol?
 
@@ -530,12 +555,8 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         self.pausedDownloadsURL = baseDirectory.appendingPathComponent("paused_downloads.json")
         self.enableBackgroundSession = enableBackgroundSession
         self.updateSharedPathIndex = updateSharedPathIndex
-        let queue = OperationQueue()
-        queue.name = "com.openlistclient.offlinestream.delegate"
-        queue.maxConcurrentOperationCount = 1
-        queue.qualityOfService = .utility
-        self.streamDelegateQueue = queue
         super.init()
+        self.streamDelegateProxy.owner = self
 
         for dirURL in [baseDirectory, encTempDirectory, resumeDirectory, partDirectory] {
             try? fileManager.createDirectory(at: dirURL, withIntermediateDirectories: true)
@@ -551,8 +572,8 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
 
         self.streamSession = URLSession(
             configuration: foregroundConfiguration,
-            delegate: self,
-            delegateQueue: streamDelegateQueue
+            delegate: streamDelegateProxy,
+            delegateQueue: nil
         )
 
         if enableBackgroundSession {
@@ -2089,7 +2110,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         if let profileID = meta.cryptProfileID {
             let encName = "\(meta.jobID).enc"
             let encDest = encTempDirectory.appendingPathComponent(encName)
-            let encMoveError = await Task.detached(priority: .utility) { () -> Error? in
+            let encMoveError = await Task.detached(priority: .userInitiated) { () -> Error? in
                 let fm = FileManager.default
                 do {
                     try? fm.removeItem(at: encDest)
@@ -2130,7 +2151,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         activeDownloads.removeAll { $0.id == meta.id }
         let filename = Self.hashedFilename(id: meta.id, ext: meta.fileExtension)
         let dest = baseDirectory.appendingPathComponent(filename)
-        let moveResult = await Task.detached(priority: .utility) { () -> Result<Int64, Error> in
+        let moveResult = await Task.detached(priority: .userInitiated) { () -> Result<Int64, Error> in
             let fm = FileManager.default
             try? fm.removeItem(at: dest)
             do {
@@ -2642,12 +2663,12 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         return nil
     }
 
-    // MARK: - URLSessionDataDelegate (Foreground Durable `.part` + HTTP Range Engine)
+    // MARK: - Foreground Durable `.part` + HTTP Range Engine Callbacks (via StreamSessionDelegateProxy)
 
-    nonisolated func urlSession(
-        _ session: URLSession,
+    nonisolated fileprivate func handleStreamResponse(
+        session: URLSession,
         dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
+        response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         guard let state = streamStates.get(forTaskID: dataTask.taskIdentifier) else {
@@ -2679,6 +2700,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         let status = http.statusCode
         let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? http.mimeType ?? "").lowercased()
         let parsedRange = Self.parseContentRange(http.value(forHTTPHeaderField: "Content-Range"))
+        AppLogger.shared.info("Offline", "Stream response status=\(status) offset=\(state.requestedOffset) name=\(state.meta.name)")
 
         // 1. Handle HTTP 416 Range Not Satisfiable
         if status == 416 && state.requestedOffset > 0 {
@@ -2823,7 +2845,11 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         }
     }
 
-    nonisolated func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    nonisolated fileprivate func handleStreamData(
+        session: URLSession,
+        dataTask: URLSessionDataTask,
+        data: Data
+    ) {
         guard let state = streamStates.get(forTaskID: dataTask.taskIdentifier) else { return }
         guard let result = state.appendData(data) else { return }
         if result.failedMessage != nil {
@@ -3133,7 +3159,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
                     self.lastErrorMessage = "「\(meta.name)」断点续传校验不一致，请重新下载。"
                     return
                 }
-                let mergeResult = await Task.detached(priority: .utility) { () -> Result<Int64, Error> in
+                let mergeResult = await Task.detached(priority: .userInitiated) { () -> Result<Int64, Error> in
                     do {
                         let size = try Self.appendChunkFile(from: tmpCopy, to: partURL, baseOffset: baseOffset)
                         return .success(size)
@@ -3165,164 +3191,170 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
         }
     }
 
-    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    nonisolated fileprivate func handleStreamComplete(
+        session: URLSession,
+        task: URLSessionTask,
+        error: Error?
+    ) {
         let taskID = task.taskIdentifier
         progressThrottle.clear(taskID: taskID)
 
-        // Branch A: Foreground streaming `.part` task completion
-        if let state = streamStates.remove(forTaskID: taskID) {
-            let snap = state.closeAndSnapshot()
-            let meta = state.meta
-            let partURL = state.partURL
-            let nsErr = error as NSError?
-            let isCancelled = nsErr?.code == NSURLErrorCancelled
+        guard let state = streamStates.remove(forTaskID: taskID) else { return }
+        let snap = state.closeAndSnapshot()
+        let meta = state.meta
+        let partURL = state.partURL
+        let nsErr = error as NSError?
+        let isCancelled = nsErr?.code == NSURLErrorCancelled
 
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.streamTaskObjects[meta.id]?.taskIdentifier == taskID {
-                    self.streamTaskObjects.removeValue(forKey: meta.id)
-                }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.streamTaskObjects[meta.id]?.taskIdentifier == taskID {
+                self.streamTaskObjects.removeValue(forKey: meta.id)
+            }
 
-                switch snap.reason {
-                case .pausedByUser, .cancelledByUser, .handedOffToBackground:
-                    // Handled synchronously at the call site; never touch state or delete `.part`.
-                    return
+            switch snap.reason {
+            case .pausedByUser, .cancelledByUser, .handedOffToBackground:
+                // Handled synchronously at the call site; never touch state or delete `.part`.
+                return
 
-                case .alreadyComplete:
-                    self.pendingDownloads.removeValue(forKey: meta.jobID)
-                    self.savePendingDownloads()
-                    await self.finalizeCompletedFile(sourceURL: partURL, meta: meta)
-                    return
+            case .alreadyComplete:
+                self.pendingDownloads.removeValue(forKey: meta.jobID)
+                self.savePendingDownloads()
+                await self.finalizeCompletedFile(sourceURL: partURL, meta: meta)
+                return
 
-                case .rangeRejected:
-                    self.pendingDownloads.removeValue(forKey: meta.jobID)
-                    self.savePendingDownloads()
-                    self.knownServerTotals.removeValue(forKey: meta.id)
-                    try? FileManager.default.removeItem(at: partURL)
-                    if meta.resumeAttempt < 1,
-                       self.activeDownloads.contains(where: { $0.id == meta.id && !$0.isPaused }) {
-                        let resetMeta = PendingDownloadMeta(
-                            jobID: UUID().uuidString,
-                            id: meta.id,
-                            serverID: meta.serverID,
-                            serverName: meta.serverName,
-                            path: meta.path,
-                            name: meta.name,
-                            fileExtension: meta.fileExtension,
-                            isVideo: meta.isVideo,
-                            isImage: meta.isImage,
-                            expectedSize: meta.expectedSize,
-                            cryptProfileID: meta.cryptProfileID,
-                            cryptRetriedAuth: meta.cryptRetriedAuth,
-                            resumeAttempt: meta.resumeAttempt + 1,
-                            rangeBaseOffset: 0,
-                            partFileName: partURL.lastPathComponent
-                        )
-                        if let cachedReq = self.activeRequests[meta.id] {
-                            self.submitDownload(request: cachedReq, meta: resetMeta, appendUIEntry: false)
-                            return
-                        } else if meta.cryptProfileID != nil {
-                            self.retryCryptWithFreshLink(meta: resetMeta, markRetriedAuth: false)
-                            return
-                        } else {
-                            self.refreshPlaintextLinkAndStart(meta: resetMeta, markRetriedAuth: false)
-                            return
-                        }
+            case .rangeRejected:
+                self.pendingDownloads.removeValue(forKey: meta.jobID)
+                self.savePendingDownloads()
+                self.knownServerTotals.removeValue(forKey: meta.id)
+                try? FileManager.default.removeItem(at: partURL)
+                if meta.resumeAttempt < 1,
+                   self.activeDownloads.contains(where: { $0.id == meta.id && !$0.isPaused }) {
+                    let resetMeta = PendingDownloadMeta(
+                        jobID: UUID().uuidString,
+                        id: meta.id,
+                        serverID: meta.serverID,
+                        serverName: meta.serverName,
+                        path: meta.path,
+                        name: meta.name,
+                        fileExtension: meta.fileExtension,
+                        isVideo: meta.isVideo,
+                        isImage: meta.isImage,
+                        expectedSize: meta.expectedSize,
+                        cryptProfileID: meta.cryptProfileID,
+                        cryptRetriedAuth: meta.cryptRetriedAuth,
+                        resumeAttempt: meta.resumeAttempt + 1,
+                        rangeBaseOffset: 0,
+                        partFileName: partURL.lastPathComponent
+                    )
+                    if let cachedReq = self.activeRequests[meta.id] {
+                        self.submitDownload(request: cachedReq, meta: resetMeta, appendUIEntry: false)
+                        return
+                    } else if meta.cryptProfileID != nil {
+                        self.retryCryptWithFreshLink(meta: resetMeta, markRetriedAuth: false)
+                        return
+                    } else {
+                        self.refreshPlaintextLinkAndStart(meta: resetMeta, markRetriedAuth: false)
+                        return
                     }
-                    self.markPausedWithFailure(meta: meta, partName: partURL.lastPathComponent, written: 0, message: "服务器不支持该续传范围，请重试")
-                    return
+                }
+                self.markPausedWithFailure(meta: meta, partName: partURL.lastPathComponent, written: 0, message: "服务器不支持该续传范围，请重试")
+                return
 
-                case .expiredLink(let status, let contentType):
-                    self.pendingDownloads.removeValue(forKey: meta.jobID)
-                    self.savePendingDownloads()
-                    if !meta.cryptRetriedAuth,
-                       self.activeDownloads.contains(where: { $0.id == meta.id && !$0.isPaused }) {
-                        AppLogger.shared.warn(
-                            "Offline",
-                            "Stream HTTP \(status) (\(contentType)); refreshing link while keeping .part (\(Self.fileSize(at: partURL))B) for \(meta.name)"
-                        )
-                        if meta.cryptProfileID != nil {
-                            self.retryCryptWithFreshLink(meta: meta, markRetriedAuth: true)
-                        } else {
-                            self.refreshPlaintextLinkAndStart(meta: meta, markRetriedAuth: true)
-                        }
+            case .expiredLink(let status, let contentType):
+                self.pendingDownloads.removeValue(forKey: meta.jobID)
+                self.savePendingDownloads()
+                if !meta.cryptRetriedAuth,
+                   self.activeDownloads.contains(where: { $0.id == meta.id && !$0.isPaused }) {
+                    AppLogger.shared.warn(
+                        "Offline",
+                        "Stream HTTP \(status) (\(contentType)); refreshing link while keeping .part (\(Self.fileSize(at: partURL))B) for \(meta.name)"
+                    )
+                    if meta.cryptProfileID != nil {
+                        self.retryCryptWithFreshLink(meta: meta, markRetriedAuth: true)
+                    } else {
+                        self.refreshPlaintextLinkAndStart(meta: meta, markRetriedAuth: true)
+                    }
+                    return
+                }
+                let diskBytes = Self.fileSize(at: partURL)
+                self.markPausedWithFailure(
+                    meta: meta,
+                    partName: partURL.lastPathComponent,
+                    written: diskBytes,
+                    message: status == 200 ? "直链返回异常内容（\(contentType)）" : "直链已失效（HTTP \(status)）"
+                )
+                self.lastErrorMessage = "「\(meta.name)」下载失败（HTTP \(status)）"
+                return
+
+            case .httpError(let status):
+                self.pendingDownloads.removeValue(forKey: meta.jobID)
+                self.savePendingDownloads()
+                let diskBytes = Self.fileSize(at: partURL)
+                self.markPausedWithFailure(meta: meta, partName: partURL.lastPathComponent, written: diskBytes, message: "HTTP \(status)")
+                self.lastErrorMessage = "「\(meta.name)」下载失败（HTTP \(status)）"
+                return
+
+            case .ioError(let message):
+                self.pendingDownloads.removeValue(forKey: meta.jobID)
+                self.savePendingDownloads()
+                let diskBytes = Self.fileSize(at: partURL)
+                self.markPausedWithFailure(meta: meta, partName: partURL.lastPathComponent, written: diskBytes, message: message)
+                self.lastErrorMessage = "「\(meta.name)」写入失败：\(message)"
+                return
+
+            case .none:
+                guard self.pendingDownloads.removeValue(forKey: meta.jobID) != nil else { return }
+                self.savePendingDownloads()
+
+                if let error {
+                    self.speedSamples.removeValue(forKey: meta.id)
+                    if isCancelled {
                         return
                     }
                     let diskBytes = Self.fileSize(at: partURL)
+                    if meta.resumeAttempt < 2,
+                       self.activeDownloads.contains(where: { $0.id == meta.id && !$0.isPaused }) {
+                        self.scheduleStreamAutoResume(meta: meta, partURL: partURL, written: diskBytes, errorDescription: error.localizedDescription)
+                        return
+                    }
+                    self.markPausedWithFailure(meta: meta, partName: partURL.lastPathComponent, written: diskBytes, message: error.localizedDescription)
+                    self.lastErrorMessage = "「\(meta.name)」下载失败：\(error.localizedDescription)"
+                    AppLogger.shared.error("Offline", "Stream download error name=\(meta.name) partBytes=\(diskBytes): \(error.localizedDescription)")
+                    return
+                }
+
+                // Completed without error — verify file integrity if server gave an authoritative HTTP length
+                let diskBytes = Self.fileSize(at: partURL)
+                if snap.responseAccepted && snap.authoritativeTotal > 0 && diskBytes < snap.authoritativeTotal {
+                    if meta.resumeAttempt < 2,
+                       self.activeDownloads.contains(where: { $0.id == meta.id && !$0.isPaused }) {
+                        self.scheduleStreamAutoResume(
+                            meta: meta,
+                            partURL: partURL,
+                            written: diskBytes,
+                            errorDescription: "连接提前断开 (\(diskBytes)/\(snap.authoritativeTotal))"
+                        )
+                        return
+                    }
                     self.markPausedWithFailure(
                         meta: meta,
                         partName: partURL.lastPathComponent,
                         written: diskBytes,
-                        message: status == 200 ? "直链返回异常内容（\(contentType)）" : "直链已失效（HTTP \(status)）"
+                        message: "下载不完整（\(diskBytes)/\(snap.authoritativeTotal)）"
                     )
-                    self.lastErrorMessage = "「\(meta.name)」下载失败（HTTP \(status)）"
                     return
-
-                case .httpError(let status):
-                    self.pendingDownloads.removeValue(forKey: meta.jobID)
-                    self.savePendingDownloads()
-                    let diskBytes = Self.fileSize(at: partURL)
-                    self.markPausedWithFailure(meta: meta, partName: partURL.lastPathComponent, written: diskBytes, message: "HTTP \(status)")
-                    self.lastErrorMessage = "「\(meta.name)」下载失败（HTTP \(status)）"
-                    return
-
-                case .ioError(let message):
-                    self.pendingDownloads.removeValue(forKey: meta.jobID)
-                    self.savePendingDownloads()
-                    let diskBytes = Self.fileSize(at: partURL)
-                    self.markPausedWithFailure(meta: meta, partName: partURL.lastPathComponent, written: diskBytes, message: message)
-                    self.lastErrorMessage = "「\(meta.name)」写入失败：\(message)"
-                    return
-
-                case .none:
-                    guard self.pendingDownloads.removeValue(forKey: meta.jobID) != nil else { return }
-                    self.savePendingDownloads()
-
-                    if let error {
-                        self.speedSamples.removeValue(forKey: meta.id)
-                        if isCancelled {
-                            return
-                        }
-                        let diskBytes = Self.fileSize(at: partURL)
-                        if meta.resumeAttempt < 2,
-                           self.activeDownloads.contains(where: { $0.id == meta.id && !$0.isPaused }) {
-                            self.scheduleStreamAutoResume(meta: meta, partURL: partURL, written: diskBytes, errorDescription: error.localizedDescription)
-                            return
-                        }
-                        self.markPausedWithFailure(meta: meta, partName: partURL.lastPathComponent, written: diskBytes, message: error.localizedDescription)
-                        self.lastErrorMessage = "「\(meta.name)」下载失败：\(error.localizedDescription)"
-                        AppLogger.shared.error("Offline", "Stream download error name=\(meta.name) partBytes=\(diskBytes): \(error.localizedDescription)")
-                        return
-                    }
-
-                    // Completed without error — verify file integrity if server gave an authoritative HTTP length
-                    let diskBytes = Self.fileSize(at: partURL)
-                    if snap.responseAccepted && snap.authoritativeTotal > 0 && diskBytes < snap.authoritativeTotal {
-                        if meta.resumeAttempt < 2,
-                           self.activeDownloads.contains(where: { $0.id == meta.id && !$0.isPaused }) {
-                            self.scheduleStreamAutoResume(
-                                meta: meta,
-                                partURL: partURL,
-                                written: diskBytes,
-                                errorDescription: "连接提前断开 (\(diskBytes)/\(snap.authoritativeTotal))"
-                            )
-                            return
-                        }
-                        self.markPausedWithFailure(
-                            meta: meta,
-                            partName: partURL.lastPathComponent,
-                            written: diskBytes,
-                            message: "下载不完整（\(diskBytes)/\(snap.authoritativeTotal)）"
-                        )
-                        return
-                    }
-                    await self.finalizeCompletedFile(sourceURL: partURL, meta: meta)
                 }
+                await self.finalizeCompletedFile(sourceURL: partURL, meta: meta)
             }
-            return
         }
+    }
 
-        // Branch B: Background URLSessionDownloadTask completion with error
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let taskID = task.taskIdentifier
+        progressThrottle.clear(taskID: taskID)
+
+        // Background URLSessionDownloadTask completion with error
         let jobID = task.taskDescription ?? ""
         guard let error else { return }
         let nsErr = error as NSError
@@ -3345,7 +3377,7 @@ final class OfflineManager: NSObject, ObservableObject, URLSessionDownloadDelega
             // Rescue any partial bytes produced by nsurlsessiond into our durable `.part` file.
             var rescuedPartBytes = Self.fileSize(at: partURL)
             if let resumeData, !resumeData.isEmpty {
-                let rescued = await Task.detached(priority: .utility) { () -> Int64? in
+                let rescued = await Task.detached(priority: .userInitiated) { () -> Int64? in
                     Self.rescueResumeTempFile(
                         from: resumeData,
                         toPartURL: partURL,

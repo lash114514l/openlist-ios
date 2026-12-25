@@ -119,12 +119,15 @@ final class OfflineResumeTests: XCTestCase {
                 return LoopbackHTTPTestServer.Response(
                     statusCode: 416,
                     statusText: "Range Not Satisfiable",
-                    headers: ["Content-Range": "bytes */\(payload.count)"]
+                    headers: [
+                        "Content-Range": "bytes */\(payload.count)",
+                        "Content-Length": "0",
+                    ]
                 )
             }
 
             let slice = Data(payload[start..<payload.count])
-            let chunkSize = 16 * 1024
+            let chunkSize = isPartial ? (16 * 1024) : (8 * 1024)
             var chunks: [Data] = []
             var offset = 0
             while offset < slice.count {
@@ -146,7 +149,7 @@ final class OfflineResumeTests: XCTestCase {
                 statusText: isPartial ? "Partial Content" : "OK",
                 headers: headers,
                 bodyChunks: chunks,
-                delayBetweenChunksSeconds: isPartial ? 0.0 : 0.12
+                delayBetweenChunksSeconds: isPartial ? 0.0 : 0.10
             )
         }
         try await server.start()
@@ -202,10 +205,14 @@ final class OfflineResumeTests: XCTestCase {
             if OfflineManager.fileSize(at: partURL) >= 32 * 1024 {
                 break
             }
-            try await Task.sleep(nanoseconds: 15_000_000)
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
         let sizeBeforePause = OfflineManager.fileSize(at: partURL)
-        XCTAssertGreaterThanOrEqual(sizeBeforePause, 32 * 1024, "Expected partial bytes on disk before pausing")
+        XCTAssertGreaterThanOrEqual(
+            sizeBeforePause,
+            32 * 1024,
+            "Expected partial bytes on disk before pausing (ranges=\(recordedRanges.values), lastError=\(manager.lastErrorMessage ?? "nil"), active=\(manager.activeDownloads.count))"
+        )
         XCTAssertLessThan(sizeBeforePause, Int64(payload.count), "Expected download to still be in progress before pausing")
 
         // Pause and verify `.part` bytes and UI progress are preserved immediately.
@@ -223,7 +230,7 @@ final class OfflineResumeTests: XCTestCase {
             if manager.isDownloaded(serverID: serverCfg.id, path: path) {
                 break
             }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
 
         // Verify Range header was sent on the second request at exact `pausedBytes`, never restarting from 0.
@@ -233,7 +240,10 @@ final class OfflineResumeTests: XCTestCase {
         XCTAssertEqual(ranges.last ?? nil, "bytes=\(pausedBytes)-")
 
         // Verify final downloaded file matches payload byte-for-byte and `.part` is cleaned up.
-        let finalURL = try XCTUnwrap(manager.localURL(serverID: serverCfg.id, path: path))
+        let finalURL = try XCTUnwrap(
+            manager.localURL(serverID: serverCfg.id, path: path),
+            "Expected downloaded file after resume (ranges=\(ranges), lastError=\(manager.lastErrorMessage ?? "nil"), partBytes=\(OfflineManager.fileSize(at: partURL)))"
+        )
         XCTAssertEqual(try Data(contentsOf: finalURL), payload)
         XCTAssertFalse(FileManager.default.fileExists(atPath: partURL.path))
     }
@@ -246,7 +256,7 @@ final class OfflineResumeTests: XCTestCase {
         let server = LoopbackHTTPTestServer { req in
             let hasRange = req.headers["range"] != nil
             recordedRanges.append(req.headers["range"])
-            let chunkSize = 16 * 1024
+            let chunkSize = hasRange ? (16 * 1024) : (8 * 1024)
             var chunks: [Data] = []
             var offset = 0
             while offset < payload.count {
@@ -263,7 +273,7 @@ final class OfflineResumeTests: XCTestCase {
                     "Content-Length": "\(payload.count)",
                 ],
                 bodyChunks: chunks,
-                delayBetweenChunksSeconds: hasRange ? 0.0 : 0.12
+                delayBetweenChunksSeconds: hasRange ? 0.0 : 0.10
             )
         }
         try await server.start()
@@ -302,7 +312,7 @@ final class OfflineResumeTests: XCTestCase {
         let deadline1 = Date().addingTimeInterval(25.0)
         while Date() < deadline1 {
             if OfflineManager.fileSize(at: partURL) >= 16 * 1024 { break }
-            try await Task.sleep(nanoseconds: 15_000_000)
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
         manager.pauseDownload(id: id)
         manager.resumeDownload(id: id)
@@ -310,10 +320,13 @@ final class OfflineResumeTests: XCTestCase {
         let deadline2 = Date().addingTimeInterval(25.0)
         while Date() < deadline2 {
             if manager.isDownloaded(serverID: serverCfg.id, path: path) { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        let finalURL = try XCTUnwrap(manager.localURL(serverID: serverCfg.id, path: path))
+        let finalURL = try XCTUnwrap(
+            manager.localURL(serverID: serverCfg.id, path: path),
+            "Expected 200 fallback completion (ranges=\(recordedRanges.values), lastError=\(manager.lastErrorMessage ?? "nil"))"
+        )
         XCTAssertEqual(try Data(contentsOf: finalURL), payload, "Must truncate .part when server ignores Range with HTTP 200")
         XCTAssertEqual(recordedRanges.values.count, 2)
     }
@@ -321,15 +334,24 @@ final class OfflineResumeTests: XCTestCase {
     @MainActor
     func testResume416WhenPartAlreadyMatchesTotalCompletesImmediately() async throws {
         let payload = Data(Self.samplePayload.prefix(32 * 1024))
+        let recordedRanges = RecordedRanges()
         let server = LoopbackHTTPTestServer { req in
+            recordedRanges.append(req.headers["range"])
             if req.headers["range"] == "bytes=\(payload.count)-" {
                 return LoopbackHTTPTestServer.Response(
                     statusCode: 416,
                     statusText: "Range Not Satisfiable",
-                    headers: ["Content-Range": "bytes */\(payload.count)"]
+                    headers: [
+                        "Content-Range": "bytes */\(payload.count)",
+                        "Content-Length": "0",
+                    ]
                 )
             }
-            return LoopbackHTTPTestServer.Response(statusCode: 500, statusText: "Unexpected")
+            return LoopbackHTTPTestServer.Response(
+                statusCode: 500,
+                statusText: "Unexpected",
+                headers: ["Content-Length": "0"]
+            )
         }
         try await server.start()
         defer { server.stop() }
@@ -372,10 +394,13 @@ final class OfflineResumeTests: XCTestCase {
         let deadline = Date().addingTimeInterval(20.0)
         while Date() < deadline {
             if manager.isDownloaded(serverID: serverCfg.id, path: path) { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        let finalURL = try XCTUnwrap(manager.localURL(serverID: serverCfg.id, path: path))
+        let finalURL = try XCTUnwrap(
+            manager.localURL(serverID: serverCfg.id, path: path),
+            "Expected immediate 416 completion (ranges=\(recordedRanges.values), lastError=\(manager.lastErrorMessage ?? "nil"), active=\(manager.activeDownloads.count), partBytes=\(OfflineManager.fileSize(at: partURL)))"
+        )
         XCTAssertEqual(try Data(contentsOf: finalURL), payload)
     }
 }
