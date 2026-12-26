@@ -1,19 +1,15 @@
 package com.openlist.android.ui.player
 
-import android.app.PictureInPictureParams
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
-import android.util.Rational
-import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
-import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -65,6 +61,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -93,6 +90,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -109,6 +107,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -117,25 +116,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.media3.common.AudioAttributes
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.PlaybackParameters
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.openlist.android.core.model.ExternalPlayerApp
@@ -151,6 +137,15 @@ import com.openlist.android.core.util.SubtitleTrack
 import com.openlist.android.core.util.TextEncodingDetector
 import com.openlist.android.data.network.OpenListApi
 import com.openlist.android.data.network.OpenListApiError
+import com.openlist.android.player.engine.EngineError
+import com.openlist.android.player.engine.ExternalSubtitleFormats
+import com.openlist.android.player.engine.MpvConfigBuilder
+import com.openlist.android.player.engine.PlaybackEngineFactory
+import com.openlist.android.player.engine.PlaybackSource
+import com.openlist.android.player.engine.PlayerEngineType
+import com.openlist.android.player.engine.RefreshAttemptResult
+import com.openlist.android.player.engine.SubtitleRenderOwner
+import com.openlist.android.player.engine.VideoAspectMode
 import com.openlist.android.service.AppContainer
 import com.openlist.android.service.ExternalPlayerLauncher
 import com.openlist.android.ui.theme.AmbientGlassBackground
@@ -184,6 +179,7 @@ import java.util.UUID
 
 private data class ResolvedVideoSource(
     val playbackUrl: String,
+    val rawPlaybackUrl: String = playbackUrl,
     val externalUrl: String?,
     val isLocalFile: Boolean,
     val isCrypt: Boolean,
@@ -194,7 +190,9 @@ private data class ResolvedVideoSource(
     val effectiveSign: String = "",
     val effectiveThumb: String = "",
     val relatedFiles: List<OpenListObject> = emptyList(),
-    val registeredCryptSession: RegisteredCryptSession? = null,
+    val cryptSessionKey: String? = null,
+    val loopbackCryptSession: RegisteredCryptSession? = null,
+    val sameOriginHeaders: Map<String, String> = emptyMap(),
     val archivePasswordStripped: Boolean = false,
 )
 
@@ -205,7 +203,6 @@ private data class DiscoveredSubtitleCandidate(
     val obj: OpenListObject,
 )
 
-@OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VideoPlayerScreen(
@@ -232,7 +229,6 @@ fun VideoPlayerScreen(
     }
 }
 
-@OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VideoPlayerContent(
@@ -289,17 +285,13 @@ private fun VideoPlayerContent(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var reloadNonce by remember { mutableIntStateOf(0) }
     var forceTranscodeNonce by remember { mutableIntStateOf(0) }
-    var attemptedAutoTranscodeForKey by remember { mutableStateOf<String?>(null) }
+    var isSwitchingEngine by remember { mutableStateOf(false) }
 
-    // Player runtime metrics
-    var isPlaying by remember { mutableStateOf(false) }
-    var isBuffering by remember { mutableStateOf(false) }
-    var currentSeconds by remember { mutableDoubleStateOf(0.0) }
-    var durationSeconds by remember { mutableDoubleStateOf(0.0) }
-    var bufferedRatio by remember { mutableFloatStateOf(0f) }
+    // Player UI & layout state
     var playbackRate by remember { mutableFloatStateOf(1.0f) }
     var aspectMode by remember { mutableStateOf(VideoAspectMode.FIT) }
     var isFullscreen by remember { mutableStateOf(false) }
+    var pipSourceRectHint by remember { mutableStateOf<Rect?>(null) }
     var isInPiPMode by remember {
         mutableStateOf(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -315,7 +307,7 @@ private fun VideoPlayerContent(
 
     // Modal sheets & action busy states
     var showPlaylistSheet by remember { mutableStateOf(false) }
-    var showSubtitleSheet by remember { mutableStateOf(false) }
+    var showTrackSheet by remember { mutableStateOf(false) }
     var showExternalPlayerSheet by remember { mutableStateOf(false) }
     var isSavingToGallery by remember { mutableStateOf(false) }
     var isPreparingShare by remember { mutableStateOf(false) }
@@ -326,12 +318,15 @@ private fun VideoPlayerContent(
     var isLoadingStoryboard by remember { mutableStateOf(false) }
 
     // Subtitle state
-    var subtitleCandidates by remember { mutableStateOf<List<DiscoveredSubtitleCandidate>>(emptyList()) }
     var selectedSubtitleId by remember { mutableStateOf<String?>(null) }
     var activeSubtitleTrack by remember { mutableStateOf<SubtitleTrack?>(null) }
     var isLoadingSubtitle by remember { mutableStateOf(false) }
     var subtitleError by remember { mutableStateOf<String?>(null) }
     var subtitleOffsetSeconds by remember { mutableDoubleStateOf(0.0) }
+
+    // Error / end-of-track deduplication guards
+    var handledErrorRef by remember { mutableStateOf<EngineError?>(null) }
+    var handledEndedKey by remember { mutableStateOf<String?>(null) }
 
     // Keep PiP state synced with Activity configuration changes
     LaunchedEffect(configuration, activity) {
@@ -356,7 +351,7 @@ private fun VideoPlayerContent(
     val latestCurrentIndex by rememberUpdatedState(currentIndex)
     val latestPlaylist by rememberUpdatedState(effectivePlaylist)
 
-    // Build same-origin OkHttpClient for Media3:
+    // Build same-origin OkHttpClient for Media3 & SignedUrlRefreshCoordinator:
     // - Attaches raw Authorization header ONLY for non-crypt same-origin server requests
     // - Strips Authorization on any cross-origin redirect or 127.0.0.1 local Crypt proxy hop
     // - Ensures a sensible User-Agent header is present
@@ -371,7 +366,7 @@ private fun VideoPlayerContent(
                 val token = container.appState.tokenFor(latestServer.id)
                 val builder = original.newBuilder()
                 if (original.header("User-Agent").isNullOrBlank()) {
-                    builder.header("User-Agent", "OpenList-Android/1.9.3")
+                    builder.header("User-Agent", MpvConfigBuilder.DEFAULT_USER_AGENT)
                 }
                 if (!isLoopbackCrypt && token.isNotEmpty() && PathUtils.isSameOrigin(reqUrl, serverBase)) {
                     builder.header("Authorization", token)
@@ -383,19 +378,65 @@ private fun VideoPlayerContent(
             .build()
     }
 
-    val exoPlayer = remember(context, mediaOkHttpClient) {
-        val httpFactory = OkHttpDataSource.Factory(mediaOkHttpClient)
-            .setUserAgent("OpenList-Android/1.9.3")
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-        val audioAttributes = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-            .build()
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .setAudioAttributes(audioAttributes, true)
-            .setHandleAudioBecomingNoisy(true)
-            .build()
+    val initialEngineType = remember(server.id) {
+        val preferred = PlayerEngineType.fromId(container.appState.settings.value.preferredVideoEngineId)
+        if (preferred == PlayerEngineType.MPV && PlaybackEngineFactory.isMpvAvailable()) {
+            PlayerEngineType.MPV
+        } else {
+            PlayerEngineType.MEDIA3
+        }
+    }
+
+    val playerViewModel = remember(context, server.id, mediaOkHttpClient) {
+        VideoPlayerViewModel(
+            context = context,
+            container = container,
+            server = server,
+            mediaOkHttpClient = mediaOkHttpClient,
+            initialEngineType = initialEngineType,
+        )
+    }
+
+    val activeEngineType by playerViewModel.activeEngineType.collectAsState()
+    val activeEngine by playerViewModel.activeEngineFlow.collectAsState()
+    val snapshot by playerViewModel.snapshot.collectAsState()
+
+    val isPlaying = snapshot.isPlaying
+    val isBuffering = snapshot.isBuffering || isSwitchingEngine
+    val currentSeconds = snapshot.positionSeconds
+    val durationSeconds = snapshot.durationSeconds
+    val bufferedRatio = snapshot.bufferedRatio
+    val videoWidth = snapshot.videoWidth
+    val videoHeight = snapshot.videoHeight
+
+    val latestCurrentSeconds by rememberUpdatedState(currentSeconds)
+    val latestDurationSeconds by rememberUpdatedState(durationSeconds)
+    val latestPlaybackRate by rememberUpdatedState(playbackRate)
+
+    // External sibling subtitle candidates filtered dynamically by active engine capabilities
+    // (Media3: .srt/.vtt/.ass/.ssa; libmpv: adds .sup PGS bitmap subtitles).
+    val subtitleCandidates = remember(resolvedSource, currentPath, activeEngineType) {
+        val parentDir = PathUtils.parentPath(currentPath)
+        resolvedSource?.relatedFiles.orEmpty()
+            .filter { rel ->
+                !rel.isDir && ExternalSubtitleFormats.isSupported(rel.name, activeEngineType)
+            }
+            .map { rel ->
+                val subPath = PathUtils.join(parentDir, rel.name)
+                DiscoveredSubtitleCandidate(
+                    id = subPath,
+                    name = rel.name,
+                    path = subPath,
+                    obj = rel,
+                )
+            }
+    }
+
+    // Surface coordinator status notices as Snackbars
+    LaunchedEffect(playerViewModel) {
+        playerViewModel.statusNotice.collect { notice ->
+            snackbarHostState.showSnackbar(notice)
+        }
     }
 
     fun restoreWindowState() {
@@ -414,10 +455,13 @@ private fun VideoPlayerContent(
     ) {
         val source = latestResolvedSource ?: return
         if (!latestHasLoadedCurrentTrack || latestIsLoadingSource) return
-        val dur = (exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L) / 1000.0
-        val pos = (overridePositionSeconds ?: (exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0))
-            .coerceAtLeast(0.0)
-        val effectiveDur = if (dur > 0.0) dur else durationSeconds
+        val snap = playerViewModel.snapshot.value
+        val dur = snap.durationSeconds.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        val pos = (overridePositionSeconds ?: snap.positionSeconds)
+            .takeIf { it.isFinite() }
+            ?.coerceAtLeast(0.0)
+            ?: 0.0
+        val effectiveDur = if (dur > 0.0) dur else latestDurationSeconds
         if (pos <= 0.0 && effectiveDur <= 0.0) return
         container.appState.recordHistory(
             server = server,
@@ -457,14 +501,131 @@ private fun VideoPlayerContent(
     }
 
     fun switchToIndex(nextIdx: Int, saveBeforeSwitch: Boolean = true) {
-        if (nextIdx !in effectivePlaylist.indices || nextIdx == currentIndex) return
+        if (nextIdx !in latestPlaylist.indices || nextIdx == currentIndex) return
         if (saveBeforeSwitch) {
             saveWatchProgress(forceImmediate = true)
         }
         currentIndex = nextIdx
-        attemptedAutoTranscodeForKey = null
         forceTranscodeNonce = 0
         resumeBannerSeconds = null
+        handledErrorRef = null
+        handledEndedKey = null
+    }
+
+    fun selectExternalSubtitle(subId: String?) {
+        selectedSubtitleId = subId
+        val liveEngineType = playerViewModel.activeEngineType.value
+        if (subId == null) {
+            activeSubtitleTrack = null
+            subtitleError = null
+            if (liveEngineType == PlayerEngineType.MPV) {
+                playerViewModel.clearExternalSubtitlesOnEngine()
+            } else {
+                playerViewModel.selectSubtitleTrack(null)
+            }
+        } else if (liveEngineType == PlayerEngineType.MEDIA3) {
+            // Ensure Media3 embedded text track is off so Compose overlay owns subtitle rendering.
+            playerViewModel.selectSubtitleTrack(null)
+        } else {
+            // On libmpv, libass / PGS owns rendering; keep Compose overlay empty.
+            activeSubtitleTrack = null
+        }
+    }
+
+    fun selectEmbeddedSubtitle(trackId: String?) {
+        selectedSubtitleId = null
+        activeSubtitleTrack = null
+        subtitleError = null
+        if (trackId == null && playerViewModel.activeEngineType.value == PlayerEngineType.MPV) {
+            playerViewModel.clearExternalSubtitlesOnEngine()
+        }
+        playerViewModel.selectSubtitleTrack(trackId)
+    }
+
+    suspend fun fetchFreshRemoteUrlForCurrent(): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            var api = container.appState.api(server)
+            val folderPwd = container.appState.folderPassword(server.id, latestCurrentPath)
+            val info = try {
+                api.getFile(latestCurrentPath, password = folderPwd)
+            } catch (_: OpenListApiError.Unauthorized) {
+                if (container.appState.reauthenticateIfNeeded(server)) {
+                    api = container.appState.api(server)
+                    api.getFile(latestCurrentPath, password = folderPwd)
+                } else {
+                    throw OpenListApiError.Unauthorized("登录已过期，无法刷新播放地址")
+                }
+            }
+            val sign = info.sign.takeIf { it.isNotEmpty() } ?: latestCurrentObj.sign
+            val freshUrl = info.rawUrl
+                ?.takeIf { it.isNotBlank() }
+                ?.let { raw -> PathUtils.resolveMediaUrl(raw, serverBase) }
+                ?: PathUtils.directFileUrl(serverBase, latestCurrentPath, sign = sign)
+            Result.success(freshUrl)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    fun switchPlaybackEngine(target: PlayerEngineType) {
+        if (isSwitchingEngine) return
+        if (target == playerViewModel.activeEngineType.value) return
+        if (target == PlayerEngineType.MPV && !PlaybackEngineFactory.isMpvAvailable()) {
+            scope.launch { snackbarHostState.showSnackbar("当前构建未启用 libmpv 播放内核") }
+            return
+        }
+        val src = latestResolvedSource ?: return
+        val priorSnapshot = playerViewModel.snapshot.value
+        val capturedPos = priorSnapshot.positionSeconds.coerceAtLeast(0.0)
+        val capturedRate = latestPlaybackRate
+        val wasPlaying = priorSnapshot.isPlaying
+        saveWatchProgress(forceImmediate = true, overridePositionSeconds = capturedPos)
+
+        isSwitchingEngine = true
+        errorMessage = null
+        handledErrorRef = null
+        scope.launch {
+            try {
+                val result = playerViewModel.switchEngine(
+                    target = target,
+                    currentPath = latestCurrentPath,
+                    currentObj = latestCurrentObj,
+                    basePlaybackUrl = src.rawPlaybackUrl,
+                    isCrypt = src.isCrypt,
+                    isLocalFile = src.isLocalFile,
+                    isHlsTranscode = src.isHlsTranscode,
+                    currentPositionSeconds = capturedPos,
+                    currentPlaybackRate = capturedRate,
+                    resumePlaying = wasPlaying,
+                    refreshUrlBlock = if (!src.isCrypt && !src.isLocalFile && !src.isHlsTranscode) {
+                        { fetchFreshRemoteUrlForCurrent() }
+                    } else {
+                        null
+                    },
+                )
+                playerViewModel.engineController.currentSource?.let { updatedPlaybackSource ->
+                    resolvedSource = src.copy(
+                        playbackUrl = updatedPlaybackSource.playbackUrl,
+                        cryptSessionKey = updatedPlaybackSource.cryptSessionKey,
+                        loopbackCryptSession = null,
+                        sameOriginHeaders = updatedPlaybackSource.headers,
+                    )
+                }
+                if (result.fallbackReason == null) {
+                    snackbarHostState.showSnackbar("已切换至 ${result.actualType.displayName}")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val safePath = if (src.isCrypt) "<crypt>" else latestCurrentPath
+                AppLogger.w("VideoPlayer", "Engine switch failed for $safePath: ${t.message}")
+                snackbarHostState.showSnackbar("切换播放内核失败：${t.message ?: "未知错误"}")
+            } finally {
+                isSwitchingEngine = false
+            }
+        }
     }
 
     val ephemeralExportFiles = remember { mutableListOf<File>() }
@@ -475,60 +636,133 @@ private fun VideoPlayerContent(
         filePath == dirPath || filePath.startsWith(dirPath + File.separator)
     }.getOrDefault(false)
 
-    // ExoPlayer state listener & deterministic release
-    DisposableEffect(exoPlayer) {
-        val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-                if (!playing) {
-                    saveWatchProgress(forceImmediate = true)
-                }
-            }
+    // Save watch progress immediately on Playing -> Paused transitions
+    var wasPlaying by remember { mutableStateOf(false) }
+    LaunchedEffect(isPlaying) {
+        if (wasPlaying && !isPlaying && hasLoadedCurrentTrack) {
+            saveWatchProgress(forceImmediate = true)
+        }
+        wasPlaying = isPlaying
+    }
 
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                isBuffering = playbackState == Player.STATE_BUFFERING
-                val durMs = exoPlayer.duration
-                if (durMs != C.TIME_UNSET && durMs > 0L) {
-                    durationSeconds = durMs / 1000.0
-                }
-                if (playbackState == Player.STATE_ENDED) {
-                    val endPos = (durMs.takeIf { it != C.TIME_UNSET && it > 0L } ?: exoPlayer.currentPosition) / 1000.0
-                    saveWatchProgress(forceImmediate = true, overridePositionSeconds = endPos)
-                    if (latestSettings.autoPlayNext && latestCurrentIndex + 1 < latestPlaylist.size) {
-                        switchToIndex(latestCurrentIndex + 1, saveBeforeSwitch = false)
-                    }
-                }
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                val src = latestResolvedSource
-                AppLogger.w("VideoPlayer", "ExoPlayer error (${error.errorCodeName}): ${error.message}")
-                val key = "${latestCurrentPath}|${src?.playbackUrl.orEmpty()}"
-                val canAutoTranscode = latestSettings.autoTryTranscode &&
-                    src != null &&
-                    !src.isLocalFile &&
-                    !src.isCrypt &&
-                    !src.isHlsTranscode &&
-                    attemptedAutoTranscodeForKey != key
-
-                if (canAutoTranscode) {
-                    attemptedAutoTranscodeForKey = key
-                    scope.launch {
-                        snackbarHostState.showSnackbar("解码异常，正在自动尝试服务端 HLS 转码…")
-                    }
-                    triggerTranscodeFallback(manual = false)
-                } else {
-                    errorMessage = "播放失败：${error.localizedMessage ?: error.errorCodeName}"
-                    isBuffering = false
-                }
+    // Handle natural playback completion & auto-play next episode
+    LaunchedEffect(snapshot.hasEnded, currentPath, reloadNonce) {
+        val endKey = "$currentPath|$reloadNonce"
+        if (snapshot.hasEnded && hasLoadedCurrentTrack && handledEndedKey != endKey) {
+            handledEndedKey = endKey
+            val endPos = snapshot.durationSeconds.takeIf { it > 0.0 } ?: snapshot.positionSeconds
+            saveWatchProgress(forceImmediate = true, overridePositionSeconds = endPos)
+            if (latestSettings.autoPlayNext && latestCurrentIndex + 1 < latestPlaylist.size) {
+                switchToIndex(latestCurrentIndex + 1, saveBeforeSwitch = false)
             }
         }
-        exoPlayer.addListener(listener)
+    }
+
+    // Observe engine errors: signed URL auto-refresh, MPV -> Media3 auto-downgrade, Media3 -> HLS transcode
+    LaunchedEffect(snapshot.error, activeEngine, currentPath) {
+        val err = snapshot.error ?: return@LaunchedEffect
+        if (err === handledErrorRef || isSwitchingEngine) return@LaunchedEffect
+        handledErrorRef = err
+
+        val src = latestResolvedSource
+        val decision = playerViewModel.engineController.evaluateEngineError(
+            error = err,
+            source = playerViewModel.engineController.currentSource,
+            autoTryTranscodeEnabled = latestSettings.autoTryTranscode,
+        )
+
+        when (decision.action) {
+            PlaybackFailureAction.REFRESH_SIGNED_URL -> {
+                val refreshPos = snapshot.positionSeconds.coerceAtLeast(0.0)
+                val refreshResult = playerViewModel.attemptSignedUrlRefresh(
+                    normalizedPath = latestCurrentPath,
+                    obj = latestCurrentObj,
+                    currentPositionSeconds = refreshPos,
+                    currentPlaybackRate = latestPlaybackRate,
+                )
+                when (refreshResult) {
+                    is RefreshAttemptResult.Refreshed -> {
+                        errorMessage = null
+                        handledErrorRef = null
+                        playerViewModel.engineController.currentSource?.let { refreshedSource ->
+                            resolvedSource = src?.copy(
+                                playbackUrl = refreshedSource.playbackUrl,
+                                rawPlaybackUrl = refreshResult.newUrl,
+                                externalUrl = if (src.isCrypt || src.isLocalFile) null else refreshResult.newUrl,
+                                isHlsTranscode = false,
+                                sameOriginHeaders = refreshedSource.headers,
+                            )
+                        }
+                    }
+                    is RefreshAttemptResult.CooldownActive -> {
+                        errorMessage = "播放链接已失效，请稍后重试（${(refreshResult.remainingMillis / 1000L).coerceAtLeast(1L)}s）"
+                    }
+                    is RefreshAttemptResult.Exhausted -> {
+                        errorMessage = "播放链接自动刷新次数已达上限，请点击重试"
+                    }
+                    is RefreshAttemptResult.Failed -> {
+                        errorMessage = "播放链接刷新失败：${refreshResult.reason}"
+                    }
+                }
+            }
+
+            PlaybackFailureAction.AUTO_DOWNGRADE_TO_MEDIA3 -> {
+                if (src != null) {
+                    val resumePos = snapshot.positionSeconds.coerceAtLeast(0.0)
+                    val resumeRate = latestPlaybackRate
+                    isSwitchingEngine = true
+                    errorMessage = null
+                    try {
+                        playerViewModel.switchEngine(
+                            target = PlayerEngineType.MEDIA3,
+                            currentPath = latestCurrentPath,
+                            currentObj = latestCurrentObj,
+                            basePlaybackUrl = src.rawPlaybackUrl,
+                            isCrypt = src.isCrypt,
+                            isLocalFile = src.isLocalFile,
+                            isHlsTranscode = src.isHlsTranscode,
+                            currentPositionSeconds = resumePos,
+                            currentPlaybackRate = resumeRate,
+                            resumePlaying = true,
+                        )
+                        handledErrorRef = null
+                        playerViewModel.engineController.currentSource?.let { downgradedSource ->
+                            resolvedSource = src.copy(
+                                playbackUrl = downgradedSource.playbackUrl,
+                                cryptSessionKey = downgradedSource.cryptSessionKey,
+                                loopbackCryptSession = null,
+                                sameOriginHeaders = downgradedSource.headers,
+                            )
+                        }
+                        decision.notice?.let { playerViewModel.engineController.emitNotice(it) }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        errorMessage = "自动切换 Media3 失败：${t.message ?: err.message}"
+                    } finally {
+                        isSwitchingEngine = false
+                    }
+                } else {
+                    errorMessage = "播放失败：${err.message}"
+                }
+            }
+
+            PlaybackFailureAction.AUTO_TRY_HLS_TRANSCODE -> {
+                decision.notice?.let { snackbarHostState.showSnackbar(it) }
+                triggerTranscodeFallback(manual = false)
+            }
+
+            PlaybackFailureAction.SHOW_ERROR -> {
+                errorMessage = decision.errorMessage ?: "播放失败：${err.message}"
+            }
+        }
+    }
+
+    // Deterministic engine, Crypt session, ephemeral temp file, and history cleanup on screen exit
+    DisposableEffect(playerViewModel) {
         onDispose {
             saveWatchProgress(forceImmediate = true)
-            exoPlayer.removeListener(listener)
-            exoPlayer.release()
-            latestResolvedSource?.registeredCryptSession?.session?.invalidate()
+            playerViewModel.dispose()
             container.appLockManager.setEncryptedContentActive(false, cryptLockToken)
             val exportsToDelete = ephemeralExportFiles.toList()
             ephemeralExportFiles.clear()
@@ -542,7 +776,7 @@ private fun VideoPlayerContent(
     }
 
     // Pause on lifecycle ON_STOP unless in Picture-in-Picture mode
-    DisposableEffect(lifecycleOwner, exoPlayer) {
+    DisposableEffect(lifecycleOwner, playerViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
@@ -554,8 +788,8 @@ private fun VideoPlayerContent(
                     val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                         activity?.isInPictureInPictureMode == true
                     isInPiPMode = inPip
-                    if (!inPip && exoPlayer.isPlaying) {
-                        exoPlayer.pause()
+                    if (!inPip && playerViewModel.snapshot.value.isPlaying) {
+                        playerViewModel.pause()
                     }
                     saveWatchProgress(forceImmediate = true)
                 }
@@ -606,16 +840,55 @@ private fun VideoPlayerContent(
         onDispose {}
     }
 
-    // Unconditionally restore orientation, system bars, keep-screen-on, and brightness on screen exit
+    // Unconditionally restore orientation, system bars, keep-screen-on, brightness, and PiP auto-enter on exit
     DisposableEffect(activity, view) {
         onDispose {
+            PipController.updatePipParams(
+                activity = activity,
+                state = PipState(isPlaying = false, autoEnterAllowed = false),
+            )
             restoreWindowState()
         }
     }
 
+    // Picture-in-Picture RemoteAction transport receiver & dynamic params sync
+    val canEnterPiP = remember(activity) { PipController.isSupported(activity) }
+
+    PipActionEffect(
+        enabled = canEnterPiP,
+        onRewind = {
+            val target = (latestCurrentSeconds - PipController.PIP_SEEK_DELTA_SECONDS).coerceAtLeast(0.0)
+            playerViewModel.seekTo(target)
+            saveWatchProgress(forceImmediate = true, overridePositionSeconds = target)
+        },
+        onTogglePlayPause = {
+            playerViewModel.togglePlayPause()
+        },
+        onForward = {
+            val dur = latestDurationSeconds
+            val rawTarget = latestCurrentSeconds + PipController.PIP_SEEK_DELTA_SECONDS
+            val target = if (dur > 0.0) rawTarget.coerceAtMost(dur) else rawTarget
+            playerViewModel.seekTo(target)
+            saveWatchProgress(forceImmediate = true, overridePositionSeconds = target)
+        },
+    )
+
+    LaunchedEffect(activity, isPlaying, videoWidth, videoHeight, pipSourceRectHint, hasLoadedCurrentTrack) {
+        PipController.updatePipParams(
+            activity = activity,
+            state = PipState(
+                isPlaying = isPlaying,
+                videoWidth = videoWidth,
+                videoHeight = videoHeight,
+                sourceRectHint = pipSourceRectHint,
+                autoEnterAllowed = hasLoadedCurrentTrack,
+            ),
+        )
+    }
+
     BackHandler {
         when {
-            showSubtitleSheet -> showSubtitleSheet = false
+            showTrackSheet -> showTrackSheet = false
             showExternalPlayerSheet -> showExternalPlayerSheet = false
             showPlaylistSheet -> showPlaylistSheet = false
             isFullscreen -> isFullscreen = false
@@ -629,12 +902,10 @@ private fun VideoPlayerContent(
 
     // Resolve playback source on track change / reload / manual or auto HLS transcode
     LaunchedEffect(currentPath, reloadNonce, forceTranscodeNonce) {
-        val previousCryptSession = resolvedSource?.registeredCryptSession?.session
         hasLoadedCurrentTrack = false
         isLoadingSource = true
         errorMessage = null
         resolvedSource = null
-        subtitleCandidates = emptyList()
         selectedSubtitleId = null
         activeSubtitleTrack = null
         subtitleError = null
@@ -642,15 +913,14 @@ private fun VideoPlayerContent(
         storyboardFrames.clear()
         isLoadingStoryboard = false
         resumeBannerSeconds = null
-        currentSeconds = 0.0
-        durationSeconds = 0.0
-        bufferedRatio = 0f
+        handledErrorRef = null
+        handledEndedKey = null
 
-        exoPlayer.stop()
-        exoPlayer.clearMediaItems()
-        previousCryptSession?.invalidate()
+        playerViewModel.resetForNewItem()
 
         val wantTranscode = forceTranscodeNonce > 0
+        val targetEngine = playerViewModel.activeEngineType.value
+        var uncommittedResolved: ResolvedVideoSource? = null
 
         try {
             val resolved = withContext(Dispatchers.IO) {
@@ -662,17 +932,20 @@ private fun VideoPlayerContent(
                     explicitLocalFile = if (currentPath == normalizedInitialPath) localFile else null,
                     explicitDirectUrl = if (currentPath == normalizedInitialPath) directUrlOverride else null,
                     preferTranscode = wantTranscode,
+                    engineType = targetEngine,
+                    playerViewModel = playerViewModel,
                 )
             }
+            uncommittedResolved = resolved
 
             resolvedSource = resolved
             container.appLockManager.setEncryptedContentActive(resolved.isCrypt, cryptLockToken)
 
-            // Discover external subtitles (.srt / .vtt) from related files
+            // Auto-select preferred external sibling subtitle when enabled
             val parentDir = PathUtils.parentPath(currentPath)
             val discoveredSubs = resolved.relatedFiles
                 .filter { rel ->
-                    !rel.isDir && PathUtils.fileExtension(rel.name) in setOf("srt", "vtt")
+                    !rel.isDir && ExternalSubtitleFormats.isSupported(rel.name, targetEngine)
                 }
                 .map { rel ->
                     val subPath = PathUtils.join(parentDir, rel.name)
@@ -683,7 +956,6 @@ private fun VideoPlayerContent(
                         obj = rel,
                     )
                 }
-            subtitleCandidates = discoveredSubs
             if (settings.autoLoadSubtitles && discoveredSubs.isNotEmpty()) {
                 val videoStem = PathUtils.fileStem(currentObj.name).lowercase(Locale.ROOT)
                 val preferred = discoveredSubs.firstOrNull {
@@ -692,13 +964,6 @@ private fun VideoPlayerContent(
                 selectedSubtitleId = preferred.id
             }
 
-            // Prepare ExoPlayer MediaItem
-            val mediaItem = MediaItem.Builder()
-                .setUri(Uri.parse(resolved.playbackUrl))
-                .build()
-            exoPlayer.setMediaItem(mediaItem)
-            exoPlayer.playbackParameters = PlaybackParameters(playbackRate)
-
             // Check auto-resume watch history
             val savedHistory = container.appState.historyItem(server.id, currentPath)
             val savedPos = savedHistory?.positionSeconds ?: 0.0
@@ -706,15 +971,31 @@ private fun VideoPlayerContent(
             val shouldResume = settings.autoResumePlayback &&
                 savedPos >= 3.0 &&
                 (savedDur <= 0.0 || (savedDur - savedPos > 5.0 && savedPos / savedDur < 0.96))
-
+            val initialPosSeconds = if (shouldResume) savedPos else 0.0
             if (shouldResume) {
-                exoPlayer.seekTo((savedPos * 1000.0).toLong())
-                currentSeconds = savedPos
                 resumeBannerSeconds = savedPos
             }
 
-            exoPlayer.prepare()
-            exoPlayer.playWhenReady = true
+            val playbackSource = PlaybackSource(
+                playbackUrl = resolved.playbackUrl,
+                title = currentObj.name,
+                isCrypt = resolved.isCrypt,
+                isLocalFile = resolved.isLocalFile,
+                isHlsTranscode = resolved.isHlsTranscode,
+                headers = resolved.sameOriginHeaders,
+                cryptSessionKey = resolved.cryptSessionKey,
+                initialPositionSeconds = initialPosSeconds,
+                initialPlaybackRate = playbackRate,
+            )
+
+            playerViewModel.preparePlayback(
+                itemKey = currentPath,
+                source = playbackSource,
+                requestedEngineType = targetEngine,
+                resetItemGuards = true,
+                loopbackCryptSession = resolved.loopbackCryptSession,
+            )
+            uncommittedResolved = null
             hasLoadedCurrentTrack = true
             isLoadingSource = false
 
@@ -723,8 +1004,14 @@ private fun VideoPlayerContent(
                 snackbarHostState.showSnackbar("已切换至服务端转码播放 ($label)")
             }
         } catch (ce: CancellationException) {
+            uncommittedResolved?.let {
+                playerViewModel.releaseUncommittedCryptTransport(it.cryptSessionKey, it.loopbackCryptSession)
+            }
             throw ce
         } catch (t: Throwable) {
+            uncommittedResolved?.let {
+                playerViewModel.releaseUncommittedCryptTransport(it.cryptSessionKey, it.loopbackCryptSession)
+            }
             val safePath = if (container.appState.cryptContext(server, currentPath) != null) "<crypt>" else currentPath
             AppLogger.w("VideoPlayer", "Failed to resolve video source for $safePath: ${t.message}")
             isLoadingSource = false
@@ -740,44 +1027,29 @@ private fun VideoPlayerContent(
         }
     }
 
-    // Periodic UI time update (250ms) and watch-history persistence (~3.5s)
-    LaunchedEffect(exoPlayer, resolvedSource) {
-        var lastHistorySaveMs = System.currentTimeMillis()
+    // Periodic watch-history persistence (~3.5s while playing)
+    LaunchedEffect(activeEngine, resolvedSource) {
         while (isActive) {
-            val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-            val durMs = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
-            val bufMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
-
-            currentSeconds = posMs / 1000.0
-            if (durMs > 0L) {
-                durationSeconds = durMs / 1000.0
-                bufferedRatio = (bufMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
-            } else {
-                bufferedRatio = 0f
-            }
-
-            val now = System.currentTimeMillis()
-            if (exoPlayer.isPlaying && now - lastHistorySaveMs >= 3_500L) {
-                lastHistorySaveMs = now
+            delay(3_500L)
+            if (playerViewModel.snapshot.value.isPlaying) {
                 saveWatchProgress(forceImmediate = false)
             }
-            delay(250L)
         }
     }
 
-    // Async Storyboard keyframe extraction (skipped for HLS & loopback proxy)
+    // Async Storyboard keyframe extraction (skipped for HLS, Crypt, & loopback proxy)
     LaunchedEffect(resolvedSource, durationSeconds > 1.0) {
         val src = resolvedSource ?: return@LaunchedEffect
         if (storyboardFrames.isNotEmpty() || isLoadingStoryboard) return@LaunchedEffect
-        if (src.isHlsTranscode || src.isCrypt || shouldSkipStoryboardExtraction(src.playbackUrl)) {
+        if (src.isHlsTranscode || src.isCrypt || shouldSkipStoryboardExtraction(src.rawPlaybackUrl)) {
             return@LaunchedEffect
         }
         val api = container.appState.api(server)
-        val headers = if (src.isLocalFile) emptyMap() else api.authHeadersForUrl(src.playbackUrl)
+        val headers = if (src.isLocalFile) emptyMap() else api.authHeadersForUrl(src.rawPlaybackUrl)
         isLoadingStoryboard = true
         try {
             extractStoryboardFrames(
-                url = src.playbackUrl,
+                url = src.rawPlaybackUrl,
                 headers = headers,
                 durationHintSeconds = durationSeconds,
                 onFrameReady = { frame ->
@@ -791,8 +1063,20 @@ private fun VideoPlayerContent(
         }
     }
 
-    // Load & parse selected external subtitle track
-    LaunchedEffect(selectedSubtitleId, subtitleCandidates) {
+    // Gate libmpv external subtitle attachment (`sub-add`) until media has loaded so it never
+    // races with async `loadfile`.
+    val isMpvMediaReady = activeEngineType != PlayerEngineType.MPV ||
+        snapshot.hasLoadedFirstFrame ||
+        snapshot.durationSeconds > 0.0 ||
+        snapshot.videoWidth > 0 ||
+        snapshot.isPlaying ||
+        snapshot.audioTracks.isNotEmpty() ||
+        snapshot.subtitleTracks.isNotEmpty()
+
+    // Load external subtitle:
+    // - On libmpv: attach directly to libmpv so libass / PGS renders full effects (Compose overlay stays null)
+    // - On Media3: disable embedded text track (SubtitleRenderOwner.COMPOSE_OVERLAY) and parse into Compose SubtitleOverlay
+    LaunchedEffect(selectedSubtitleId, subtitleCandidates, activeEngine, activeEngineType, isMpvMediaReady) {
         val targetId = selectedSubtitleId
         if (targetId == null) {
             activeSubtitleTrack = null
@@ -800,47 +1084,69 @@ private fun VideoPlayerContent(
             isLoadingSubtitle = false
             return@LaunchedEffect
         }
-        val candidate = subtitleCandidates.firstOrNull { it.id == targetId } ?: return@LaunchedEffect
+        val candidate = subtitleCandidates.firstOrNull { it.id == targetId }
+        if (candidate == null) {
+            selectedSubtitleId = null
+            activeSubtitleTrack = null
+            subtitleError = null
+            isLoadingSubtitle = false
+            return@LaunchedEffect
+        }
+        if (activeEngineType == PlayerEngineType.MPV && !isMpvMediaReady) {
+            return@LaunchedEffect
+        }
+
         isLoadingSubtitle = true
         subtitleError = null
         try {
-            val parsedTrack = withContext(Dispatchers.IO) {
-                val cryptCtx = container.appState.cryptContext(server, candidate.path)
-                val bytes = if (cryptCtx != null) {
-                    val session = container.cryptProxyServer.createDirectSession(
-                        context = cryptCtx,
-                        virtualOrRemotePath = candidate.path,
-                        fileName = candidate.name,
-                        allowTailPrefetch = false,
-                    ) ?: throw IllegalStateException("无法创建加密字幕解密会话")
-                    try {
-                        session.fetchDecryptedData(maxBytes = 5L * 1024L * 1024L)
-                    } finally {
-                        session.invalidate()
-                    }
-                } else {
-                    val api = container.appState.api(server)
-                    val password = container.appState.folderPassword(server.id, candidate.path)
-                    val info = runCatching { api.getFile(candidate.path, password = password) }.getOrNull()
-                    val sign = info?.sign?.takeIf { it.isNotEmpty() } ?: candidate.obj.sign
-                    val url = info?.rawUrl?.takeIf { it.isNotBlank() }
-                        ?.let { PathUtils.resolveMediaUrl(it, serverBase) }
-                        ?: PathUtils.directFileUrl(serverBase, candidate.path, sign = sign)
-                    api.downloadData(url, maxBytes = 5L * 1024L * 1024L)
-                }
-                val decoded = TextEncodingDetector.decode(bytes)
-                if (decoded.isBinary) {
-                    SubtitleTrack.EMPTY
-                } else {
-                    SubtitleParser.parse(decoded.text)
-                }
-            }
-            if (parsedTrack.isEmpty) {
+            if (activeEngineType == PlayerEngineType.MPV) {
                 activeSubtitleTrack = null
-                subtitleError = "未解析出有效字幕条目"
-            } else {
-                activeSubtitleTrack = parsedTrack
+                playerViewModel.attachExternalSubtitleOnMpv(
+                    candidatePath = candidate.path,
+                    candidateName = candidate.name,
+                    candidateObj = candidate.obj,
+                )
                 subtitleError = null
+            } else {
+                playerViewModel.selectSubtitleTrack(null)
+                val parsedTrack = withContext(Dispatchers.IO) {
+                    val cryptCtx = container.appState.cryptContext(server, candidate.path)
+                    val bytes = if (cryptCtx != null) {
+                        val session = container.cryptProxyServer.createDirectSession(
+                            context = cryptCtx,
+                            virtualOrRemotePath = candidate.path,
+                            fileName = candidate.name,
+                            allowTailPrefetch = false,
+                        ) ?: throw IllegalStateException("无法创建加密字幕解密会话")
+                        try {
+                            session.fetchDecryptedData(maxBytes = 5L * 1024L * 1024L)
+                        } finally {
+                            session.invalidate()
+                        }
+                    } else {
+                        val api = container.appState.api(server)
+                        val password = container.appState.folderPassword(server.id, candidate.path)
+                        val info = runCatching { api.getFile(candidate.path, password = password) }.getOrNull()
+                        val sign = info?.sign?.takeIf { it.isNotEmpty() } ?: candidate.obj.sign
+                        val url = info?.rawUrl?.takeIf { it.isNotBlank() }
+                            ?.let { PathUtils.resolveMediaUrl(it, serverBase) }
+                            ?: PathUtils.directFileUrl(serverBase, candidate.path, sign = sign)
+                        api.downloadData(url, maxBytes = 5L * 1024L * 1024L)
+                    }
+                    val decoded = TextEncodingDetector.decode(bytes)
+                    if (decoded.isBinary) {
+                        SubtitleTrack.EMPTY
+                    } else {
+                        SubtitleParser.parse(decoded.text)
+                    }
+                }
+                if (parsedTrack.isEmpty) {
+                    activeSubtitleTrack = null
+                    subtitleError = "未解析出有效字幕条目"
+                } else {
+                    activeSubtitleTrack = parsedTrack
+                    subtitleError = null
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -865,20 +1171,23 @@ private fun VideoPlayerContent(
     val isOfflineDownloading = remember(activeDownloads, server.id, currentPath) {
         container.offlineManager.isDownloading(server.id, currentPath)
     }
-    val canEnterPiP = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null
 
     fun enterPiPMode() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null) {
-            runCatching {
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build()
-                activity.enterPictureInPictureMode(params)
+        val snap = playerViewModel.snapshot.value
+        val pipState = PipState(
+            isPlaying = snap.isPlaying,
+            videoWidth = snap.videoWidth,
+            videoHeight = snap.videoHeight,
+            sourceRectHint = pipSourceRectHint,
+            autoEnterAllowed = hasLoadedCurrentTrack,
+        )
+        PipController.enterPip(activity, pipState)
+            .onSuccess {
                 isInPiPMode = true
-            }.onFailure { err ->
+            }
+            .onFailure { err ->
                 scope.launch { snackbarHostState.showSnackbar("无法进入画中画：${err.message}") }
             }
-        }
     }
 
     fun copyDirectLink(
@@ -917,7 +1226,7 @@ private fun VideoPlayerContent(
                     val existingLocal = (if (currentPath == normalizedInitialPath) localFile else null)
                         ?.takeIf { it.exists() }
                         ?: container.offlineManager.localFile(server.id, currentPath)
-                        ?: if (src.isLocalFile) parseLocalFileFromUri(src.playbackUrl)?.takeIf { it.exists() && it.isFile } else null
+                        ?: if (src.isLocalFile) parseLocalFileFromUri(src.rawPlaybackUrl)?.takeIf { it.exists() && it.isFile } else null
                     if (existingLocal != null) {
                         existingLocal
                     } else if (src.isCrypt) {
@@ -945,8 +1254,8 @@ private fun VideoPlayerContent(
                         container.previewFileCache.downloadToCache(
                             key = "gallery-video|${server.id}|$currentPath|${currentObj.size}",
                             extension = ext,
-                            url = src.playbackUrl,
-                            headers = api.authHeadersForUrl(src.playbackUrl),
+                            url = src.rawPlaybackUrl,
+                            headers = api.authHeadersForUrl(src.rawPlaybackUrl),
                         )
                     }
                 }
@@ -984,7 +1293,7 @@ private fun VideoPlayerContent(
                 val existingLocal = (if (currentPath == normalizedInitialPath) localFile else null)
                     ?.takeIf { it.exists() }
                     ?: container.offlineManager.localFile(server.id, currentPath)
-                    ?: if (src.isLocalFile) parseLocalFileFromUri(src.playbackUrl)?.takeIf { it.exists() && it.isFile } else null
+                    ?: if (src.isLocalFile) parseLocalFileFromUri(src.rawPlaybackUrl)?.takeIf { it.exists() && it.isFile } else null
 
                 if (existingLocal != null) {
                     val shareFile = if (isInsideCryptTemp(existingLocal)) {
@@ -1010,7 +1319,8 @@ private fun VideoPlayerContent(
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     context.startActivity(chooser)
-                } else if (!src.externalUrl.isNullOrBlank() &&
+                } else if (!src.isCrypt &&
+                    !src.externalUrl.isNullOrBlank() &&
                     !ExternalPlayerLauncher.isBlockedLocalOrLoopbackUrl(src.externalUrl)
                 ) {
                     val strippedPass = src.archivePasswordStripped || PathUtils.containsArchivePassword(src.externalUrl)
@@ -1039,8 +1349,13 @@ private fun VideoPlayerContent(
     }
 
     fun launchExternalVideoPlayer(app: ExternalPlayerApp) {
-        val rawUrl = latestResolvedSource?.externalUrl
-        val urlToLaunch = rawUrl?.let { PathUtils.sanitizedShareUrl(it) }
+        val src = latestResolvedSource
+        val allowed = VideoPlayerPolicy.canAllowExternalPlayerExport(
+            isLocalFile = src?.isLocalFile == true,
+            isCrypt = src?.isCrypt == true,
+            externalUrl = src?.externalUrl,
+        )
+        val urlToLaunch = if (allowed) src?.externalUrl?.let { PathUtils.sanitizedShareUrl(it) } else null
         if (urlToLaunch.isNullOrBlank() || ExternalPlayerLauncher.isBlockedLocalOrLoopbackUrl(urlToLaunch)) {
             scope.launch {
                 snackbarHostState.showSnackbar("离线/加密代理流不支持直接唤起外部播放器")
@@ -1054,8 +1369,8 @@ private fun VideoPlayerContent(
             title = latestCurrentObj.name,
         )
         res.onSuccess {
-            if (exoPlayer.isPlaying) {
-                exoPlayer.pause()
+            if (playerViewModel.snapshot.value.isPlaying) {
+                playerViewModel.pause()
             }
         }.onFailure { err ->
             scope.launch {
@@ -1065,14 +1380,42 @@ private fun VideoPlayerContent(
     }
 
     val latestCanEnterPiP by rememberUpdatedState(canEnterPiP)
+    val latestSubtitleCandidates by rememberUpdatedState(subtitleCandidates)
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestRestoreWindowState by rememberUpdatedState { restoreWindowState() }
+    val latestSaveWatchProgress by rememberUpdatedState { forceImmediate: Boolean, overridePos: Double? ->
+        saveWatchProgress(forceImmediate = forceImmediate, overridePositionSeconds = overridePos)
+    }
+    val latestEnterPiPMode by rememberUpdatedState { enterPiPMode() }
+    val latestTriggerTranscodeFallback by rememberUpdatedState { manual: Boolean ->
+        triggerTranscodeFallback(manual = manual)
+    }
+    val latestSwitchToIndex by rememberUpdatedState { idx: Int -> switchToIndex(idx) }
+    val latestSwitchPlaybackEngine by rememberUpdatedState { target: PlayerEngineType ->
+        switchPlaybackEngine(target)
+    }
+    val canSwitchEngine = remember { PlaybackEngineFactory.isMpvAvailable() }
 
-    // Single hoisted PlayerView theater surface so layout transitions (phone/tablet/two-pane/fullscreen)
-    // never recreate or flicker the underlying Media3 SurfaceView.
-    // Wrapped in LiquidGlassBackdropHost so every floating clear glass control, HUD pill, subtitle,
-    // and error card refracts the theater backdrop with zero self-sampling recursion.
-    val theaterSurface = remember(exoPlayer) {
+    // Single hoisted theater surface so layout transitions (phone/tablet/two-pane/fullscreen/PiP)
+    // never recreate or flicker the active engine SurfaceView / PlayerView.
+    // All StateFlows and MutableState/rememberUpdatedState delegates are read INSIDE the
+    // movableContentOf lambda so HUD, scrubber, buffering spinner, and SubtitleOverlay recompose live.
+    val theaterSurface = remember(playerViewModel) {
         movableContentOf<Modifier> { surfaceModifier ->
             val surfaceColors = LocalOpenListColors.current
+            val liveEngine by playerViewModel.activeEngineFlow.collectAsState()
+            val liveEngineType by playerViewModel.activeEngineType.collectAsState()
+            val liveSnapshot by playerViewModel.snapshot.collectAsState()
+            val liveSettings by container.appState.settings.collectAsState()
+            val liveIsPlaying = liveSnapshot.isPlaying
+            val liveIsBuffering = liveSnapshot.isBuffering || isSwitchingEngine
+            val liveCurrentSeconds = liveSnapshot.positionSeconds
+            val liveDurationSeconds = liveSnapshot.durationSeconds
+            val liveBufferedRatio = liveSnapshot.bufferedRatio
+            val liveResolved = resolvedSource
+            val livePlaylist = latestPlaylist
+            val liveSubtitleCandidates = latestSubtitleCandidates
+
             LiquidGlassBackdropHost(
                 modifier = surfaceModifier.background(Color.Black),
                 content = {
@@ -1082,29 +1425,18 @@ private fun VideoPlayerContent(
                             .background(Color.Black),
                         contentAlignment = Alignment.Center,
                     ) {
-                        AndroidView(
-                            factory = { ctx ->
-                                PlayerView(ctx).apply {
-                                    player = exoPlayer
-                                    useController = false
-                                    resizeMode = aspectMode.resizeMode
-                                    layoutParams = FrameLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                    )
-                                    setShutterBackgroundColor(android.graphics.Color.BLACK)
-                                }
-                            },
-                            update = { playerView ->
-                                if (playerView.player !== exoPlayer) {
-                                    playerView.player = exoPlayer
-                                }
-                                if (playerView.resizeMode != aspectMode.resizeMode) {
-                                    playerView.resizeMode = aspectMode.resizeMode
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        if (liveEngine != null) {
+                            key(liveEngine) {
+                                liveEngine!!.VideoSurface(
+                                    aspectMode = aspectMode,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .onGloballyPositioned { coords ->
+                                            pipSourceRectHint = coords.toAndroidWindowRect()
+                                        },
+                                )
+                            }
+                        }
 
                         // Subtle ambient top & bottom edge vignettes for luminous glass contrast
                         Column(modifier = Modifier.fillMaxSize()) {
@@ -1133,76 +1465,85 @@ private fun VideoPlayerContent(
                     }
                 },
                 overlay = {
+                    val canOpenExternal = VideoPlayerPolicy.canAllowExternalPlayerExport(
+                        isLocalFile = liveResolved?.isLocalFile == true,
+                        isCrypt = liveResolved?.isCrypt == true,
+                        externalUrl = liveResolved?.externalUrl,
+                    )
                     // Gesture & HUD overlay (automatically hides chrome in PiP)
                     TheaterGestureOverlay(
                         title = latestCurrentObj.name,
-                        isPlaying = isPlaying,
-                        currentSeconds = currentSeconds,
-                        durationSeconds = durationSeconds,
-                        bufferedRatio = bufferedRatio,
+                        isPlaying = liveIsPlaying,
+                        currentSeconds = liveCurrentSeconds,
+                        durationSeconds = liveDurationSeconds,
+                        bufferedRatio = liveBufferedRatio,
                         playbackRate = playbackRate,
                         aspectMode = aspectMode,
                         isFullscreen = isFullscreen,
-                        isUsingTranscode = resolvedSource?.isHlsTranscode == true,
-                        transcodeProfile = resolvedSource?.transcodeProfile.orEmpty(),
+                        isUsingTranscode = liveResolved?.isHlsTranscode == true,
+                        transcodeProfile = liveResolved?.transcodeProfile.orEmpty(),
                         canEnterPiP = latestCanEnterPiP,
                         isInPiPMode = isInPiPMode,
-                        onTogglePlayPause = {
-                            if (exoPlayer.isPlaying) {
-                                exoPlayer.pause()
-                            } else {
-                                if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                                    exoPlayer.seekTo(0L)
-                                }
-                                exoPlayer.play()
-                            }
-                        },
+                        onTogglePlayPause = { playerViewModel.togglePlayPause() },
                         onSeekTo = { sec ->
-                            val ms = (sec * 1000.0).toLong().coerceAtLeast(0L)
-                            exoPlayer.seekTo(ms)
-                            currentSeconds = sec
-                            saveWatchProgress(forceImmediate = true, overridePositionSeconds = sec)
+                            playerViewModel.seekTo(sec)
+                            latestSaveWatchProgress(true, sec)
                         },
                         onChangeRate = { rate ->
                             playbackRate = rate
-                            exoPlayer.playbackParameters = PlaybackParameters(rate)
+                            playerViewModel.setPlaybackRate(rate)
                         },
                         onToggleAspectMode = {
-                            aspectMode = aspectMode.toggled()
+                            val next = aspectMode.toggled()
+                            aspectMode = next
+                            playerViewModel.setAspectMode(next)
                         },
-                        onEnterPiP = { enterPiPMode() },
-                        onRequestTranscode = { triggerTranscodeFallback(manual = true) },
+                        onEnterPiP = { latestEnterPiPMode() },
+                        onRequestTranscode = { latestTriggerTranscodeFallback(true) },
                         onToggleFullscreen = { isFullscreen = !isFullscreen },
                         subtitleSlot = { controlsVisible, isLocked ->
                             SubtitleOverlay(
                                 track = activeSubtitleTrack,
-                                currentSeconds = currentSeconds,
+                                currentSeconds = liveCurrentSeconds,
                                 offsetSeconds = subtitleOffsetSeconds,
-                                fontScale = settings.subtitleFontScale,
+                                fontScale = liveSettings.subtitleFontScale,
+                                renderOwner = liveSnapshot.subtitleRenderOwner,
                                 bottomPadding = if (!isInPiPMode && controlsVisible && !isLocked) 78.dp else 18.dp,
                             )
                         },
                         storyboardFrames = storyboardFrames,
-                        hasSubtitles = subtitleCandidates.isNotEmpty(),
-                        subtitleActive = selectedSubtitleId != null,
-                        hasPlaylist = effectivePlaylist.size > 1,
+                        hasSubtitles = liveSnapshot.subtitleTracks.isNotEmpty() || liveSubtitleCandidates.isNotEmpty(),
+                        subtitleActive = selectedSubtitleId != null || liveSnapshot.activeSubtitleTrackId != null,
+                        hasPlaylist = livePlaylist.size > 1,
                         hasPreviousEpisode = currentIndex > 0,
-                        hasNextEpisode = currentIndex + 1 < effectivePlaylist.size,
-                        canOpenExternalPlayer = !resolvedSource?.externalUrl.isNullOrBlank(),
+                        hasNextEpisode = currentIndex + 1 < livePlaylist.size,
+                        canOpenExternalPlayer = canOpenExternal,
+                        activeEngineType = liveEngineType,
+                        canSwitchEngine = canSwitchEngine,
+                        hasAudioTracks = liveSnapshot.audioTracks.isNotEmpty(),
                         onBack = {
-                            saveWatchProgress(forceImmediate = true)
-                            restoreWindowState()
-                            onDismiss()
+                            latestSaveWatchProgress(true, null)
+                            latestRestoreWindowState()
+                            latestOnDismiss()
                         },
-                        onOpenSubtitles = { showSubtitleSheet = true },
+                        onOpenSubtitles = { showTrackSheet = true },
                         onOpenPlaylist = { showPlaylistSheet = true },
                         onOpenExternalPlayer = { showExternalPlayerSheet = true },
-                        onPreviousEpisode = { switchToIndex(currentIndex - 1) },
-                        onNextEpisode = { switchToIndex(currentIndex + 1) },
+                        onPreviousEpisode = { latestSwitchToIndex(currentIndex - 1) },
+                        onNextEpisode = { latestSwitchToIndex(currentIndex + 1) },
+                        onSwitchEngine = {
+                            val next = if (liveEngineType == PlayerEngineType.MEDIA3) {
+                                PlayerEngineType.MPV
+                            } else {
+                                PlayerEngineType.MEDIA3
+                            }
+                            latestSwitchPlaybackEngine(next)
+                        },
+                        onOpenTrackSheet = { showTrackSheet = true },
                     )
 
                     // Clear Liquid Glass loading / buffering orb
-                    if ((isLoadingSource || isBuffering) && errorMessage == null) {
+                    if ((isLoadingSource || liveIsBuffering) && errorMessage == null) {
                         GlassCircle(
                             size = 56.dp,
                             clear = true,
@@ -1218,7 +1559,7 @@ private fun VideoPlayerContent(
                     }
 
                     // 5s dismissible Clear Liquid Glass Auto-Resume floating pill
-                    androidx.compose.animation.AnimatedVisibility(
+                    AnimatedVisibility(
                         visible = resumeBannerSeconds != null && !isInPiPMode && errorMessage == null,
                         enter = fadeIn() + slideInVertically { it / 2 },
                         exit = fadeOut() + slideOutVertically { it / 2 },
@@ -1254,10 +1595,9 @@ private fun VideoPlayerContent(
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                 color = IosTealDark,
                                 modifier = Modifier.clickable {
-                                    exoPlayer.seekTo(0L)
-                                    currentSeconds = 0.0
+                                    playerViewModel.seekTo(0.0)
                                     resumeBannerSeconds = null
-                                    saveWatchProgress(forceImmediate = true, overridePositionSeconds = 0.0)
+                                    latestSaveWatchProgress(true, 0.0)
                                 },
                             )
                             Icon(
@@ -1313,6 +1653,7 @@ private fun VideoPlayerContent(
                                         GlassButton(
                                             onClick = {
                                                 errorMessage = null
+                                                handledErrorRef = null
                                                 reloadNonce += 1
                                             },
                                             prominent = true,
@@ -1326,14 +1667,15 @@ private fun VideoPlayerContent(
                                             Spacer(modifier = Modifier.width(6.dp))
                                             Text("重试", fontWeight = FontWeight.SemiBold)
                                         }
-                                        if (resolvedSource?.isLocalFile != true &&
-                                            resolvedSource?.isCrypt != true &&
-                                            resolvedSource?.isHlsTranscode != true
+                                        if (liveResolved?.isLocalFile != true &&
+                                            liveResolved?.isCrypt != true &&
+                                            liveResolved?.isHlsTranscode != true
                                         ) {
                                             GlassButton(
                                                 onClick = {
                                                     errorMessage = null
-                                                    triggerTranscodeFallback(manual = true)
+                                                    handledErrorRef = null
+                                                    latestTriggerTranscodeFallback(true)
                                                 },
                                                 prominent = false,
                                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp),
@@ -1427,32 +1769,38 @@ private fun VideoPlayerContent(
                 frames = storyboardFrames,
                 isLoading = isLoadingStoryboard,
                 onSeekTo = { targetSec ->
-                    exoPlayer.seekTo((targetSec * 1000.0).toLong().coerceAtLeast(0L))
-                    currentSeconds = targetSec
+                    playerViewModel.seekTo(targetSec)
                     saveWatchProgress(forceImmediate = true, overridePositionSeconds = targetSec)
                 },
             )
         }
 
-        // 4. External Subtitle Card (.srt / .vtt tracks + ±0.5s offset controls)
+        // 4. External Subtitle Card (.srt / .vtt / .ass / .ssa / .sup tracks + Compose ±0.5s offset controls)
         if (subtitleCandidates.isNotEmpty()) {
             ExternalSubtitleCard(
                 candidates = subtitleCandidates,
                 selectedId = selectedSubtitleId,
+                renderOwner = snapshot.subtitleRenderOwner,
                 isLoading = isLoadingSubtitle,
                 errorMessage = subtitleError,
                 offsetSeconds = subtitleOffsetSeconds,
-                onSelectSubtitle = { id -> selectedSubtitleId = id },
+                onSelectSubtitle = { id -> selectExternalSubtitle(id) },
                 onAdjustOffset = { delta ->
-                    subtitleOffsetSeconds = (subtitleOffsetSeconds + delta).coerceIn(-30.0, 30.0)
+                    if (snapshot.subtitleRenderOwner == SubtitleRenderOwner.COMPOSE_OVERLAY) {
+                        subtitleOffsetSeconds = (subtitleOffsetSeconds + delta).coerceIn(-30.0, 30.0)
+                    }
                 },
-                onResetOffset = { subtitleOffsetSeconds = 0.0 },
+                onResetOffset = {
+                    if (snapshot.subtitleRenderOwner == SubtitleRenderOwner.COMPOSE_OVERLAY) {
+                        subtitleOffsetSeconds = 0.0
+                    }
+                },
             )
         }
 
         // 5. External Player Launcher Card
         ExternalPlayerCard(
-            externalUrl = resolvedSource?.externalUrl,
+            externalUrl = if (resolvedSource?.isCrypt == true) null else resolvedSource?.externalUrl,
             title = currentObj.name,
             onLaunchPlayer = { app -> launchExternalVideoPlayer(app) },
         )
@@ -1540,6 +1888,13 @@ private fun VideoPlayerContent(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
+                                if (activeEngineType == PlayerEngineType.MPV) {
+                                    PlayerStatusBadge(
+                                        text = "libmpv",
+                                        tint = IosTealDark,
+                                        icon = Icons.Rounded.Memory,
+                                    )
+                                }
                                 if (resolvedSource?.isHlsTranscode == true) {
                                     val profileText = resolvedSource?.transcodeProfile?.ifBlank { "HLS" } ?: "HLS"
                                     PlayerStatusBadge(
@@ -1603,8 +1958,7 @@ private fun VideoPlayerContent(
                                             frames = storyboardFrames,
                                             isLoading = isLoadingStoryboard,
                                             onSeekTo = { targetSec ->
-                                                exoPlayer.seekTo((targetSec * 1000.0).toLong().coerceAtLeast(0L))
-                                                currentSeconds = targetSec
+                                                playerViewModel.seekTo(targetSec)
                                                 saveWatchProgress(forceImmediate = true, overridePositionSeconds = targetSec)
                                             },
                                         )
@@ -1816,40 +2170,55 @@ private fun VideoPlayerContent(
         }
     }
 
-    // Fullscreen Subtitle Selector Liquid Glass Sheet
-    if (showSubtitleSheet && subtitleCandidates.isNotEmpty()) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-        ModalBottomSheet(
-            onDismissRequest = { showSubtitleSheet = false },
-            sheetState = sheetState,
-            containerColor = Color.Transparent,
-            contentColor = Color.White,
-            shape = sheetShape,
-            dragHandle = null,
-        ) {
-            PlayerLiquidGlassSheetContainer(sheetShape = sheetShape) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 24.dp),
-                ) {
-                    ExternalSubtitleCard(
-                        candidates = subtitleCandidates,
-                        selectedId = selectedSubtitleId,
-                        isLoading = isLoadingSubtitle,
-                        errorMessage = subtitleError,
-                        offsetSeconds = subtitleOffsetSeconds,
-                        onSelectSubtitle = { id -> selectedSubtitleId = id },
-                        onAdjustOffset = { delta ->
-                            subtitleOffsetSeconds = (subtitleOffsetSeconds + delta).coerceIn(-30.0, 30.0)
-                        },
-                        onResetOffset = { subtitleOffsetSeconds = 0.0 },
-                    )
-                }
+    // Unified Audio Track, Embedded/External Subtitle, & Engine Switcher Liquid Glass Sheet
+    if (showTrackSheet) {
+        val externalOptions = remember(subtitleCandidates, selectedSubtitleId) {
+            subtitleCandidates.map { candidate ->
+                ExternalSubtitleOption(
+                    id = candidate.id,
+                    name = candidate.name,
+                    extension = ExternalSubtitleFormats.extensionOf(candidate.name),
+                    isSelected = selectedSubtitleId == candidate.id,
+                )
             }
         }
+        val embeddedSubtitles = remember(snapshot.subtitleTracks) {
+            snapshot.subtitleTracks.filter { !it.isExternal }
+        }
+        TrackSelectionSheet(
+            activeEngineType = activeEngineType,
+            canSwitchEngine = canSwitchEngine,
+            subtitleRenderOwner = snapshot.subtitleRenderOwner,
+            audioTracks = snapshot.audioTracks,
+            embeddedSubtitleTracks = embeddedSubtitles,
+            externalSubtitles = externalOptions,
+            isLoadingExternalSubtitle = isLoadingSubtitle,
+            subtitleError = subtitleError,
+            subtitleOffsetSeconds = subtitleOffsetSeconds,
+            subtitleFontScale = settings.subtitleFontScale,
+            onSelectAudioTrack = { trackId ->
+                playerViewModel.selectAudioTrack(trackId)
+            },
+            onSelectEmbeddedSubtitle = { trackId ->
+                selectEmbeddedSubtitle(trackId)
+            },
+            onSelectExternalSubtitle = { subId ->
+                selectExternalSubtitle(subId)
+            },
+            onChangeSubtitleOffset = { newOffset ->
+                if (snapshot.subtitleRenderOwner == SubtitleRenderOwner.COMPOSE_OVERLAY) {
+                    subtitleOffsetSeconds = newOffset.coerceIn(-30.0, 30.0)
+                }
+            },
+            onChangeSubtitleFontScale = { scale ->
+                container.appState.updateSettings { it.copy(subtitleFontScale = scale) }
+            },
+            onSwitchEngine = { targetEngine ->
+                showTrackSheet = false
+                switchPlaybackEngine(targetEngine)
+            },
+            onDismiss = { showTrackSheet = false },
+        )
     }
 
     // Fullscreen External Player Liquid Glass Sheet
@@ -1872,7 +2241,7 @@ private fun VideoPlayerContent(
                         .padding(bottom = 24.dp),
                 ) {
                     ExternalPlayerCard(
-                        externalUrl = resolvedSource?.externalUrl,
+                        externalUrl = if (resolvedSource?.isCrypt == true) null else resolvedSource?.externalUrl,
                         title = currentObj.name,
                         onLaunchPlayer = { app ->
                             showExternalPlayerSheet = false
@@ -1986,6 +2355,8 @@ private suspend fun resolvePlaybackSource(
     explicitLocalFile: File?,
     explicitDirectUrl: String?,
     preferTranscode: Boolean,
+    engineType: PlayerEngineType,
+    playerViewModel: VideoPlayerViewModel,
 ): ResolvedVideoSource {
     val normalizedPath = PathUtils.normalizePath(path)
     val serverBase = server.normalizedBaseUrl ?: server.baseUrlString
@@ -1998,8 +2369,10 @@ private suspend fun resolvePlaybackSource(
         val isCryptLocal = isInsideCryptTempDir(container, offlineFile) ||
             container.appState.cryptContext(server, normalizedPath) != null ||
             container.appState.cryptContext(server, archiveOuterPath) != null
+        val localUri = Uri.fromFile(offlineFile).toString()
         return ResolvedVideoSource(
-            playbackUrl = Uri.fromFile(offlineFile).toString(),
+            playbackUrl = localUri,
+            rawPlaybackUrl = localUri,
             externalUrl = null,
             isLocalFile = true,
             isCrypt = isCryptLocal,
@@ -2023,6 +2396,7 @@ private suspend fun resolvePlaybackSource(
             val isCryptFile = isCryptTempFile || hasCryptContext
             return ResolvedVideoSource(
                 playbackUrl = trimmedOverride,
+                rawPlaybackUrl = trimmedOverride,
                 externalUrl = null,
                 isLocalFile = true,
                 isCrypt = isCryptFile,
@@ -2037,8 +2411,15 @@ private suspend fun resolvePlaybackSource(
             ?: trimmedOverride
         val strippedPass = PathUtils.containsArchivePassword(resolvedOverride)
         val safeExternalUrl = PathUtils.sanitizedShareUrl(resolvedOverride)
+        val (engineUrl, sameOriginHeaders) = playerViewModel.resolveHttpUrlForEngine(
+            initialUrl = resolvedOverride,
+            engineType = engineType,
+            isCrypt = false,
+            isLocalFile = false,
+        )
         return ResolvedVideoSource(
-            playbackUrl = resolvedOverride,
+            playbackUrl = engineUrl,
+            rawPlaybackUrl = resolvedOverride,
             externalUrl = safeExternalUrl,
             isLocalFile = false,
             isCrypt = false,
@@ -2047,30 +2428,36 @@ private suspend fun resolvePlaybackSource(
             effectiveSize = obj.size,
             effectiveSign = obj.sign,
             effectiveThumb = obj.thumb,
+            sameOriginHeaders = sameOriginHeaders,
             archivePasswordStripped = strippedPass,
         )
     }
 
-    // 3. Rclone Crypt local loopback streaming proxy
+    // 3. Rclone Crypt dual-path streaming transport
+    //    - Media3: zero-loopback openlist-crypt:// direct DataSource (with loopback fallback)
+    //    - libmpv: 127.0.0.1 HTTP/1.1 Range loopback proxy (zero auth headers)
     val cryptCtx = container.appState.cryptContext(server, normalizedPath)
     if (cryptCtx != null) {
-        val registered = container.cryptProxyServer.registerSession(
-            context = cryptCtx,
-            virtualOrRemotePath = normalizedPath,
+        val transport = playerViewModel.createCryptTransport(
+            cryptCtx = cryptCtx,
+            normalizedPath = normalizedPath,
             fileName = obj.name,
-            allowTailPrefetch = true,
-        ) ?: throw IllegalStateException("无法启动加密视频本地解密代理")
+            engineType = engineType,
+        )
         return ResolvedVideoSource(
-            playbackUrl = registered.proxyUrl,
+            playbackUrl = transport.playbackUrl,
+            rawPlaybackUrl = transport.playbackUrl,
             externalUrl = null,
             isLocalFile = false,
             isCrypt = true,
             isHlsTranscode = false,
-            provider = "Rclone Crypt",
+            provider = if (transport.isDirectCrypt) "Rclone Crypt (直连)" else "Rclone Crypt",
             effectiveSize = obj.size,
             effectiveSign = obj.sign,
             effectiveThumb = obj.thumb,
-            registeredCryptSession = registered,
+            cryptSessionKey = transport.cryptSessionKey,
+            loopbackCryptSession = transport.registeredLoopbackSession,
+            sameOriginHeaders = emptyMap(),
         )
     }
 
@@ -2118,8 +2505,15 @@ private suspend fun resolvePlaybackSource(
             ?: throw IllegalStateException(
                 transcodeResp.reason.ifBlank { "服务端未启用或不支持该视频的 HLS 转码" },
             )
+        val (engineUrl, sameOriginHeaders) = playerViewModel.resolveHttpUrlForEngine(
+            initialUrl = masterUrl,
+            engineType = engineType,
+            isCrypt = false,
+            isLocalFile = false,
+        )
         return ResolvedVideoSource(
-            playbackUrl = masterUrl,
+            playbackUrl = engineUrl,
+            rawPlaybackUrl = masterUrl,
             externalUrl = directUrl,
             isLocalFile = false,
             isCrypt = false,
@@ -2130,14 +2524,49 @@ private suspend fun resolvePlaybackSource(
             effectiveSign = effectiveSign,
             effectiveThumb = fsInfo?.thumb?.ifEmpty { obj.thumb } ?: obj.thumb,
             relatedFiles = fsInfo?.safeRelated.orEmpty(),
+            sameOriginHeaders = sameOriginHeaders,
         )
     }
 
     // Best-effort byte-range warmup for OpenList storage drivers
     runCatching { api.warmUpByteRangeIfNeeded(directUrl, maxAttempts = 2) }
 
+    // Pre-resolve 302 redirect chain off main thread for libmpv so Authorization never leaks cross-origin
+    val (engineUrl, sameOriginHeaders) = playerViewModel.resolveHttpUrlForEngine(
+        initialUrl = directUrl,
+        engineType = engineType,
+        isCrypt = false,
+        isLocalFile = false,
+        refreshUrlBlock = {
+            try {
+                var refreshApi = container.appState.api(server)
+                val refreshed = try {
+                    refreshApi.getFile(normalizedPath, password = folderPassword)
+                } catch (_: OpenListApiError.Unauthorized) {
+                    if (container.appState.reauthenticateIfNeeded(server)) {
+                        refreshApi = container.appState.api(server)
+                        refreshApi.getFile(normalizedPath, password = folderPassword)
+                    } else {
+                        throw OpenListApiError.Unauthorized("登录已过期，无法刷新播放链接")
+                    }
+                }
+                val refreshedSign = refreshed.sign.takeIf { it.isNotEmpty() } ?: effectiveSign
+                val refreshedUrl = refreshed.rawUrl
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { raw -> PathUtils.resolveMediaUrl(raw, serverBase) }
+                    ?: PathUtils.directFileUrl(serverBase, normalizedPath, sign = refreshedSign)
+                Result.success(refreshedUrl)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        },
+    )
+
     return ResolvedVideoSource(
-        playbackUrl = directUrl,
+        playbackUrl = engineUrl,
+        rawPlaybackUrl = directUrl,
         externalUrl = directUrl,
         isLocalFile = false,
         isCrypt = false,
@@ -2147,6 +2576,7 @@ private suspend fun resolvePlaybackSource(
         effectiveSign = effectiveSign,
         effectiveThumb = fsInfo?.thumb?.ifEmpty { obj.thumb } ?: obj.thumb,
         relatedFiles = fsInfo?.safeRelated.orEmpty(),
+        sameOriginHeaders = sameOriginHeaders,
     )
 }
 
@@ -2614,6 +3044,7 @@ private fun EpisodePillButton(
 private fun ExternalSubtitleCard(
     candidates: List<DiscoveredSubtitleCandidate>,
     selectedId: String?,
+    renderOwner: SubtitleRenderOwner,
     isLoading: Boolean,
     errorMessage: String?,
     offsetSeconds: Double,
@@ -2683,35 +3114,44 @@ private fun ExternalSubtitleCard(
                 }
             }
 
-            // Timing offset controls when a track is selected
+            // Timing offset controls apply only to Compose SubtitleOverlay (Media3 external text);
+            // hide no-op controls when the playback engine renders subtitles natively (libmpv / embedded).
             if (selectedId != null) {
-                val offsetLabel = String.format(
-                    Locale.US,
-                    "%+.1fs",
-                    if (offsetSeconds == -0.0) 0.0 else offsetSeconds,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                if (renderOwner == SubtitleRenderOwner.COMPOSE_OVERLAY) {
+                    val offsetLabel = String.format(
+                        Locale.US,
+                        "%+.1fs",
+                        if (offsetSeconds == -0.0) 0.0 else offsetSeconds,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "时间偏移",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.secondaryLabel,
+                        )
+                        Text(
+                            text = offsetLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = colors.teal,
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        SmallGlassButton(label = "-0.5s", onClick = { onAdjustOffset(-0.5) })
+                        SmallGlassButton(label = "重置", onClick = onResetOffset)
+                        SmallGlassButton(label = "+0.5s", onClick = { onAdjustOffset(0.5) })
+                    }
+                } else {
                     Text(
-                        text = "时间偏移",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = "当前由播放内核原生渲染字幕，Compose 时间偏移调节不生效。",
+                        style = MaterialTheme.typography.labelSmall,
                         color = colors.secondaryLabel,
                     )
-                    Text(
-                        text = offsetLabel,
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = colors.teal,
-                    )
-                    Spacer(modifier = Modifier.weight(1f))
-                    SmallGlassButton(label = "-0.5s", onClick = { onAdjustOffset(-0.5) })
-                    SmallGlassButton(label = "重置", onClick = onResetOffset)
-                    SmallGlassButton(label = "+0.5s", onClick = { onAdjustOffset(0.5) })
                 }
             }
 

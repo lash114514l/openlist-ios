@@ -52,6 +52,7 @@ import com.openlist.android.core.util.Formatters
 import com.openlist.android.core.util.PathUtils
 import com.openlist.android.core.util.SubtitleParser
 import com.openlist.android.core.util.SubtitleTrack
+import com.openlist.android.player.engine.SubtitleRenderOwner
 import com.openlist.android.ui.theme.GlassCard
 import com.openlist.android.ui.theme.LocalOpenListColors
 import com.openlist.android.ui.theme.liquidGlass
@@ -92,6 +93,7 @@ internal fun shouldSkipStoryboardExtraction(url: String): Boolean {
     val pathPart = lowered.substringBefore('?').substringBefore('#')
     if (pathPart.endsWith(".m3u8") || pathPart.endsWith(".mpd")) return true
     if (lowered.startsWith("rtsp://") || lowered.startsWith("rtmp://")) return true
+    if (lowered.startsWith("openlist-crypt://")) return true
     if (lowered.startsWith("file://") || lowered.startsWith("/")) return false
 
     val host = runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
@@ -372,9 +374,11 @@ fun SubtitleOverlay(
     currentSeconds: Double,
     offsetSeconds: Double,
     fontScale: Double,
+    renderOwner: SubtitleRenderOwner = SubtitleRenderOwner.COMPOSE_OVERLAY,
     bottomPadding: Dp = 18.dp,
     modifier: Modifier = Modifier,
 ) {
+    if (renderOwner == SubtitleRenderOwner.ENGINE_RENDERED) return
     val cueText = remember(track, currentSeconds, offsetSeconds) {
         if (track == null || track.isEmpty) {
             null
@@ -385,6 +389,7 @@ fun SubtitleOverlay(
     SubtitleOverlay(
         text = cueText,
         fontScale = fontScale,
+        renderOwner = renderOwner,
         bottomPadding = bottomPadding,
         modifier = modifier,
     )
@@ -394,9 +399,11 @@ fun SubtitleOverlay(
 fun SubtitleOverlay(
     text: String?,
     fontScale: Double,
+    renderOwner: SubtitleRenderOwner = SubtitleRenderOwner.COMPOSE_OVERLAY,
     bottomPadding: Dp = 18.dp,
     modifier: Modifier = Modifier,
 ) {
+    if (renderOwner == SubtitleRenderOwner.ENGINE_RENDERED) return
     if (text.isNullOrBlank()) return
 
     val clampedScale = fontScale.coerceIn(0.6, 2.0)
