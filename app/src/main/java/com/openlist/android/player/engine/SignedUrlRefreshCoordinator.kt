@@ -110,7 +110,7 @@ class SignedUrlRefreshCoordinator(
             var currentUrl = trimmedInitial
             var redirects = 0
 
-            while (true) {
+            while (redirects <= maxRedirects) {
                 currentCoroutineContext().ensureActive()
 
                 val parsedUrl = currentUrl.toHttpUrlOrNull()
@@ -221,6 +221,15 @@ class SignedUrlRefreshCoordinator(
                     },
                 )
             }
+
+            ResolvedPlaybackUrl(
+                finalUrl = currentUrl,
+                sameOriginHeaders = emptyMap(),
+                isSameOriginWithServer = PathUtils.isSameOrigin(currentUrl, normalizedServerBase),
+                redirectCount = redirects,
+                isAuthOrLinkExpired = false,
+                errorMessage = "Exceeded max redirects ($maxRedirects)",
+            )
         }
     }
 
