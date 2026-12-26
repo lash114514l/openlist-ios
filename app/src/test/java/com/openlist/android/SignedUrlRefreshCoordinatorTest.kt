@@ -215,11 +215,12 @@ class SignedUrlRefreshCoordinatorTest {
             }
 
             // 200 OK returning text/html error page must also be flagged as expired/invalid link
+            // (HEAD responses carry no wire body; emitting a body on HEAD corrupts keep-alive framing.)
             server.enqueue(
                 MockResponse()
                     .setResponseCode(200)
                     .setHeader("Content-Type", "text/html; charset=utf-8")
-                    .setBody("<html><body>Link expired</body></html>"),
+                    .setHeader("Content-Length", "38"),
             )
             val htmlRes = coordinator.resolvePlaybackUrl(
                 initialUrl = "$baseUrl/signed/video.mp4",
