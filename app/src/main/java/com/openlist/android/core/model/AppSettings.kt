@@ -55,6 +55,9 @@ data class AppSettings(
     val pairSiblingVideoCovers: Boolean = true,
     val videoThumbFraction: Double = 0.1,
     val preferredPlayerId: String = "system",
+    val preferredVideoEngineId: String = "media3",
+    val mpvHardwareDecoding: Boolean = true,
+    val mpvGpuNextEnabled: Boolean = false,
     val autoResumePlayback: Boolean = true,
     val autoPlayNext: Boolean = true,
     val autoTryTranscode: Boolean = true,
@@ -82,6 +85,7 @@ data class AppSettings(
      * (prevents non-finite or out-of-range values from crashing Compose layouts or caches).
      */
     fun sanitized(): AppSettings = copy(
+        preferredVideoEngineId = if (preferredVideoEngineId == "mpv") "mpv" else "media3",
         videoThumbFraction = if (videoThumbFraction.isFinite()) videoThumbFraction.coerceIn(0.05, 0.95) else 0.1,
         slideshowIntervalSeconds = if (slideshowIntervalSeconds.isFinite()) slideshowIntervalSeconds.coerceIn(2.0, 120.0) else 4.0,
         subtitleFontScale = if (subtitleFontScale.isFinite()) subtitleFontScale.coerceIn(0.7, 2.5) else 1.0,
