@@ -1,3 +1,4 @@
+import com.android.build.api.variant.FilterConfiguration
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -7,6 +8,17 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val enableMpvEngine = (project.findProperty("enableMpvEngine") as? String)
+    ?.trim()
+    ?.toBooleanStrictOrNull()
+    ?: true
+val baseVersionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 1
+val abiVersionOffsets = mapOf(
+    "armeabi-v7a" to 2,
+    "arm64-v8a" to 3,
+    "x86_64" to 4,
+)
+
 android {
     namespace = "com.openlist.android"
     compileSdk = 36
@@ -15,11 +27,27 @@ android {
         applicationId = "com.openlist.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 1
+        versionCode = baseVersionCode
         versionName = System.getenv("ANDROID_VERSION_NAME") ?: "1.9.8"
+        buildConfigField("boolean", "MPV_ENGINE_ENABLED", enableMpvEngine.toString())
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            java.srcDir(if (enableMpvEngine) "src/mpvEnabled/java" else "src/mpvDisabled/java")
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = enableMpvEngine
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            isUniversalApk = true
         }
     }
 
@@ -77,8 +105,26 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = false
+            pickFirsts += "**/libc++_shared.so"
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1,versions/9/OSGI-INF/MANIFEST.MF}"
+        }
+    }
+}
+
+if (enableMpvEngine) {
+    androidComponents {
+        onVariants { variant ->
+            variant.outputs.forEach { output ->
+                val abiName = output.filters
+                    .find { it.filterType == FilterConfiguration.FilterType.ABI }
+                    ?.identifier
+                val abiOffset = abiName?.let { abiVersionOffsets[it] } ?: 0
+                output.versionCode.set(baseVersionCode * 10 + abiOffset)
+            }
         }
     }
 }
@@ -119,6 +165,9 @@ dependencies {
     implementation(libs.media3.ui)
     implementation(libs.media3.session)
     implementation(libs.media3.datasource.okhttp)
+    if (enableMpvEngine) {
+        implementation(libs.jdtech.libmpv)
+    }
 
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)

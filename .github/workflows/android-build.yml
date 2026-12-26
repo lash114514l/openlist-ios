@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - android
+      - feat/android-mpv-engine
     tags:
       - "android-v*"
   pull_request:
@@ -18,7 +19,7 @@ jobs:
   test:
     name: Static Guardrails & Unit Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -38,8 +39,11 @@ jobs:
         with:
           gradle-version: "8.14.3"
 
-      - name: Run JVM unit tests
+      - name: Run JVM unit tests (enableMpvEngine=true)
         run: gradle testDebugUnitTest --stacktrace
+
+      - name: Run JVM unit tests (enableMpvEngine=false rollback check)
+        run: gradle testDebugUnitTest -PenableMpvEngine=false --stacktrace
 
       - name: Upload JUnit XML test results
         if: always()
@@ -53,7 +57,7 @@ jobs:
     name: Build Debug & Release APKs
     needs: [test]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -133,11 +137,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          rm -rf dist
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk \
-            "dist/OpenListAndroid-v${ANDROID_VERSION_NAME}-debug.apk"
-          cp app/build/outputs/apk/release/app-release.apk \
-            "dist/OpenListAndroid-v${ANDROID_VERSION_NAME}-release.apk"
+
+          stage_apks() {
+            local variant="$1"
+            local src_dir="app/build/outputs/apk/${variant}"
+            local apks=("${src_dir}"/*.apk)
+            if (( ${#apks[@]} == 0 )); then
+              echo "ERROR: No ${variant} APKs found in ${src_dir}" >&2
+              exit 1
+            fi
+            for apk in "${apks[@]}"; do
+              local base
+              base="$(basename "${apk}")"
+              if [[ "${base}" == "app-${variant}.apk" ]]; then
+                cp "${apk}" "dist/OpenListAndroid-v${ANDROID_VERSION_NAME}-${variant}.apk"
+              elif [[ "${base}" =~ ^app-(.+)-${variant}\.apk$ ]]; then
+                local abi="${BASH_REMATCH[1]}"
+                cp "${apk}" "dist/OpenListAndroid-v${ANDROID_VERSION_NAME}-${abi}-${variant}.apk"
+              else
+                cp "${apk}" "dist/OpenListAndroid-v${ANDROID_VERSION_NAME}-${base#app-}"
+              fi
+            done
+          }
+
+          stage_apks debug
+          stage_apks release
+
           APKSIGNER="$(ls -1d "${ANDROID_HOME}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
           if [[ -z "${APKSIGNER}" || ! -x "${APKSIGNER}" ]]; then
             echo "ERROR: apksigner not found under ANDROID_HOME=${ANDROID_HOME:-unset}" >&2
@@ -149,6 +177,10 @@ jobs:
             "${APKSIGNER}" verify --verbose --print-certs "${apk}"
           done
           ls -lh dist/
+
+      - name: Verify 16 KB ELF alignment on release APKs
+        shell: bash
+        run: python3 scripts/check_16kb_elf_alignment.py --require-native dist/*-release.apk
 
       - name: Clean up temporary keystore
         if: always()

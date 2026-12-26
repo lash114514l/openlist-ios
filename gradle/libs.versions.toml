@@ -14,6 +14,7 @@ biometric = "1.1.0"
 exifinterface = "1.4.2"
 documentfile = "1.1.0"
 media3 = "1.10.0"
+libmpv = "1.0.0"
 coil = "3.5.0"
 okhttp = "4.12.1"
 kotlinxSerializationJson = "1.11.0"
@@ -48,6 +49,7 @@ media3-exoplayer-hls = { group = "androidx.media3", name = "media3-exoplayer-hls
 media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
 media3-datasource-okhttp = { group = "androidx.media3", name = "media3-datasource-okhttp", version.ref = "media3" }
+jdtech-libmpv = { group = "dev.jdtech.mpv", name = "libmpv", version.ref = "libmpv" }
 coil-compose = { group = "io.coil-kt.coil3", name = "coil-compose", version.ref = "coil" }
 coil-network-okhttp = { group = "io.coil-kt.coil3", name = "coil-network-okhttp", version.ref = "coil" }
 coil-gif = { group = "io.coil-kt.coil3", name = "coil-gif", version.ref = "coil" }

@@ -6,7 +6,6 @@ import android.content.ContextWrapper
 import android.media.AudioManager
 import android.provider.Settings
 import android.view.WindowManager
-import androidx.annotation.OptIn
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -43,6 +42,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ClosedCaption
@@ -104,9 +104,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.AspectRatioFrameLayout
 import com.openlist.android.core.util.Formatters
+import com.openlist.android.player.engine.PlayerEngineType
+import com.openlist.android.player.engine.VideoAspectMode
 import com.openlist.android.ui.theme.GlassCapsule
 import com.openlist.android.ui.theme.GlassCircle
 import com.openlist.android.ui.theme.IosOrangeDark
@@ -118,17 +118,6 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
-
-@OptIn(UnstableApi::class)
-enum class VideoAspectMode(
-    val label: String,
-    val resizeMode: Int,
-) {
-    FIT("适应", AspectRatioFrameLayout.RESIZE_MODE_FIT),
-    FILL("填充", AspectRatioFrameLayout.RESIZE_MODE_ZOOM);
-
-    fun toggled(): VideoAspectMode = if (this == FIT) FILL else FIT
-}
 
 sealed interface TheaterGestureHud {
     data class Brightness(val value: Float) : TheaterGestureHud
@@ -148,7 +137,7 @@ private enum class TheaterDragMode {
 private val PLAYBACK_RATES = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f)
 
 /**
- * Full-featured iOS 26 Liquid Glass theater gesture & HUD overlay over the ExoPlayer surface.
+ * Full-featured iOS 26 Liquid Glass theater gesture & HUD overlay over the active video playback surface.
  *
  * Gesture layer sits strictly *underneath* the interactive transport controls so taps on buttons
  * or slider drags are never swallowed by double-tap seek or long-press speed boost, and edge
@@ -184,12 +173,17 @@ fun TheaterGestureOverlay(
     hasPreviousEpisode: Boolean = false,
     hasNextEpisode: Boolean = false,
     canOpenExternalPlayer: Boolean = false,
+    activeEngineType: PlayerEngineType = PlayerEngineType.MEDIA3,
+    canSwitchEngine: Boolean = false,
+    hasAudioTracks: Boolean = false,
     onBack: (() -> Unit)? = null,
     onOpenSubtitles: (() -> Unit)? = null,
     onOpenPlaylist: (() -> Unit)? = null,
     onOpenExternalPlayer: (() -> Unit)? = null,
     onPreviousEpisode: (() -> Unit)? = null,
     onNextEpisode: (() -> Unit)? = null,
+    onSwitchEngine: (() -> Unit)? = null,
+    onOpenTrackSheet: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -650,7 +644,26 @@ fun TheaterGestureOverlay(
                             }
                         }
                     } else {
+                        if (canSwitchEngine && onSwitchEngine != null) {
+                            TheaterEngineBadgePill(
+                                activeEngineType = activeEngineType,
+                                onClick = {
+                                    bumpControlsTimer()
+                                    onSwitchEngine()
+                                },
+                            )
+                        }
                         Spacer(modifier = Modifier.weight(1f))
+                    }
+
+                    if (isFullscreen && canSwitchEngine && onSwitchEngine != null) {
+                        TheaterEngineBadgePill(
+                            activeEngineType = activeEngineType,
+                            onClick = {
+                                bumpControlsTimer()
+                                onSwitchEngine()
+                            },
+                        )
                     }
 
                     // Grouped top-right clear Liquid Glass action pills
@@ -678,6 +691,32 @@ fun TheaterGestureOverlay(
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                 color = if (isUsingTranscode) IosTealDark else Color.White,
                             )
+                        }
+
+                        // Audio & subtitle track selector pill
+                        if ((hasAudioTracks || hasSubtitles) && onOpenTrackSheet != null) {
+                            TheaterGlassHairlineDivider()
+                            TheaterInlineGlassAction(
+                                onClick = {
+                                    bumpControlsTimer()
+                                    onOpenTrackSheet()
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Audiotrack,
+                                    contentDescription = "音轨与字幕",
+                                    tint = if (subtitleActive) IosTealDark else Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                if (isFullscreen) {
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = "音轨",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (subtitleActive) IosTealDark else Color.White,
+                                    )
+                                }
+                            }
                         }
 
                         // Subtitle selector pill (when subtitles exist or handler supplied)
@@ -1358,6 +1397,36 @@ private fun VerticalMeterHud(
                 fontWeight = FontWeight.SemiBold,
             ),
             color = Color.White.copy(alpha = 0.90f),
+        )
+    }
+}
+
+@Composable
+private fun TheaterEngineBadgePill(
+    activeEngineType: PlayerEngineType,
+    onClick: () -> Unit,
+) {
+    val isMpv = activeEngineType == PlayerEngineType.MPV
+    val accent = if (isMpv) IosTealDark else Color.White
+    val label = if (isMpv) "MPV" else "Media3"
+    TheaterGlassCapsuleButton(
+        onClick = onClick,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(if (isMpv) IosTealDark else Color.White.copy(alpha = 0.72f)),
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+            ),
+            color = accent,
         )
     }
 }

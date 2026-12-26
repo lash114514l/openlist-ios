@@ -21,6 +21,13 @@ Runs in <1s in CI before Gradle builds to block known crash & leak classes:
      inside `<base-config>` of `res/xml/network_security_config.xml` (AND-CORE-08).
   10. Re-introducing `Authorization` header injection or `fetchSameOriginSubresource` in
      `WebPreviewScreen.kt` (AND-UI-02).
+  11. Enabling libmpv disk caching (`"cache-on-disk"` paired with `"yes"` or `cache-on-disk=yes`)
+     anywhere in Android source sets (must always remain `"no"` to prevent plaintext media spills).
+  12. Missing explicit `"cache-on-disk"` -> `"no"` setting in `MpvConfigBuilder.kt`.
+  13. Enabling `multiple_requests=1` in libmpv/lavf stream options (incompatible with
+     `CryptLocalProxyServer` `Connection: close` + FIN semantics).
+  14. Importing or referencing `dev.jdtech.mpv.MPVLib` inside `ui/` or `MainActivity.kt`
+     (JNI surface must remain strictly isolated under `player/engine/`).
 """
 
 from __future__ import annotations
@@ -31,8 +38,14 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-APP_MAIN_ROOT = REPO_ROOT / "app" / "src" / "main"
+APP_SRC_ROOT = REPO_ROOT / "app" / "src"
+APP_MAIN_ROOT = APP_SRC_ROOT / "main"
 APP_JAVA_ROOT = APP_MAIN_ROOT / "java"
+APP_JAVA_ROOTS = (
+    APP_MAIN_ROOT / "java",
+    APP_SRC_ROOT / "mpvEnabled" / "java",
+    APP_SRC_ROOT / "mpvDisabled" / "java",
+)
 ANDROID_MANIFEST_PATH = APP_MAIN_ROOT / "AndroidManifest.xml"
 FILE_PATHS_XML_PATH = APP_MAIN_ROOT / "res" / "xml" / "file_paths.xml"
 NETWORK_SECURITY_CONFIG_PATH = APP_MAIN_ROOT / "res" / "xml" / "network_security_config.xml"
@@ -224,12 +237,67 @@ def scan_file(path: Path) -> None:
                     f"(never attach OpenList credentials to WebView requests)."
                 )
 
+        # Rule 11: Forbid libmpv `"cache-on-disk"` paired with `"yes"` anywhere in app/src/
+        if re.search(r"cache-on-disk", code, flags=re.IGNORECASE):
+            window_3 = " ".join(lines[idx : min(len(lines), idx + 3)])
+            if re.search(
+                r'"cache-on-disk"\s*(?:to|,|=|:)\s*"yes"|cache-on-disk\s*=\s*yes\b',
+                window_3,
+                flags=re.IGNORECASE,
+            ):
+                violations.append(
+                    f"{rel}:{lineno}: Forbidden libmpv `cache-on-disk` set to `yes` "
+                    f"(must always remain `\"no\"` to prevent decrypted media spills to disk)."
+                )
+
+        # Rule 13: Forbid `multiple_requests=1` anywhere in app/src/
+        if re.search(
+            r'\bmultiple_requests\s*=\s*1\b|"multiple_requests"\s*(?:to|,|=|:)\s*"1"',
+            code,
+            flags=re.IGNORECASE,
+        ):
+            violations.append(
+                f"{rel}:{lineno}: Forbidden `multiple_requests=1` option "
+                f"(incompatible with `CryptLocalProxyServer` `Connection: close` + FIN framing)."
+            )
+
+        # Rule 14: Forbid `dev.jdtech.mpv.MPVLib` import or usage inside `ui/` or `MainActivity.kt`
+        if is_ui_or_main and re.search(
+            r"\bdev\.jdtech\.mpv(?:\.MPVLib|\.\*)?\b|\bMPVLib\b",
+            code,
+        ):
+            violations.append(
+                f"{rel}:{lineno}: Forbidden `dev.jdtech.mpv.MPVLib` reference inside `ui/` or "
+                f"`MainActivity.kt` (must stay strictly isolated under `player/engine/`)."
+            )
+
 
 def _rel_display(path: Path, repo_root: Path) -> str:
     try:
         return path.relative_to(repo_root).as_posix()
     except ValueError:
         return path.as_posix()
+
+
+def scan_mpv_config_builder(kt_files: list[Path], repo_root: Path = REPO_ROOT) -> list[str]:
+    """Rule 12: Verify MpvConfigBuilder.kt explicitly sets `"cache-on-disk"` to `"no"`."""
+    builders = [p for p in kt_files if p.name == "MpvConfigBuilder.kt"]
+    if not builders:
+        return [
+            "app/src/**/MpvConfigBuilder.kt: Missing `MpvConfigBuilder.kt` "
+            "(required to enforce explicit `\"cache-on-disk\"` -> `\"no\"`)."
+        ]
+
+    found: list[str] = []
+    for builder_path in builders:
+        rel = _rel_display(builder_path, repo_root)
+        stripped_text = "\n".join(strip_kotlin_comments(builder_path.read_text(encoding="utf-8")))
+        if not re.search(r'"cache-on-disk"\s*(?:to|,)\s*"no"', stripped_text):
+            found.append(
+                f"{rel}: Missing required explicit `\"cache-on-disk\"` set to `\"no\"` "
+                f"in `MpvConfigBuilder.kt`."
+            )
+    return found
 
 
 def scan_android_manifest(manifest_path: Path, repo_root: Path = REPO_ROOT) -> list[str]:
@@ -337,7 +405,8 @@ def main() -> int:
         print(f"ERROR: Kotlin source root not found: {APP_JAVA_ROOT}", file=sys.stderr)
         return 1
 
-    kt_files = sorted(APP_JAVA_ROOT.rglob("*.kt"))
+    scanned_roots = [root for root in APP_JAVA_ROOTS if root.exists()]
+    kt_files = sorted({p for root in scanned_roots for p in root.rglob("*.kt")})
     if not kt_files:
         print(f"ERROR: No Kotlin source files found under {APP_JAVA_ROOT}.", file=sys.stderr)
         return 1
@@ -345,6 +414,7 @@ def main() -> int:
     for kt_file in kt_files:
         scan_file(kt_file)
 
+    violations.extend(scan_mpv_config_builder(kt_files))
     violations.extend(scan_android_manifest(ANDROID_MANIFEST_PATH))
     violations.extend(scan_file_paths_xml(FILE_PATHS_XML_PATH))
     violations.extend(scan_network_security_config(NETWORK_SECURITY_CONFIG_PATH))
@@ -358,9 +428,10 @@ def main() -> int:
             print(f"  - {v}", file=sys.stderr)
         return 1
 
+    root_labels = ", ".join(_rel_display(r, REPO_ROOT) for r in scanned_roots)
     print(
         f"PASS: Static Android safety guardrails checked {len(kt_files)} Kotlin files "
-        f"and 3 XML security configs with 0 violations."
+        f"across [{root_labels}] and 3 XML security configs with 0 violations."
     )
     return 0
 

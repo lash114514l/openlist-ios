@@ -113,6 +113,7 @@ import com.openlist.android.BuildConfig
 import com.openlist.android.core.model.ExternalPlayerApp
 import com.openlist.android.core.model.ServerConfig
 import com.openlist.android.core.util.Formatters
+import com.openlist.android.player.engine.PlayerEngineType
 import com.openlist.android.service.AppContainer
 import com.openlist.android.ui.theme.AmbientGlassBackground
 import com.openlist.android.ui.theme.GlassBadge
@@ -140,6 +141,7 @@ import kotlinx.coroutines.withContext
 
 private enum class SettingsPickerDialog {
     EXTERNAL_PLAYER,
+    VIDEO_ENGINE,
     SUBTITLE_SCALE,
     SLIDESHOW_INTERVAL,
     VIDEO_THUMB_FRACTION,
@@ -437,7 +439,11 @@ fun SettingsScreen(
     val playbackSection: @Composable () -> Unit = {
         SettingsSpecularSection(
             title = "播放与画廊",
-            footer = "内置 ExoPlayer 支持硬解、软解回退及 UCDP 加密盘直连流式播放；若需调用第三方播放器，可在上方指定默认应用。",
+            footer = if (BuildConfig.MPV_ENGINE_ENABLED) {
+                "内置 Media3（默认）保留低功耗硬解与设备认证杜比视界；libmpv（增强）支持 ASS/SSA 特效字幕、PGS 位图字幕及 AC-3/DTS/TrueHD 全格式音频，两种内核均支持 UCDP 加密盘流式播放。"
+            } else {
+                "内置 ExoPlayer 支持硬解、软解回退及 UCDP 加密盘直连流式播放；若需调用第三方播放器，可在上方指定默认应用。"
+            },
         ) {
             IosSettingsRow(
                 icon = Icons.Rounded.PlayArrow,
@@ -446,6 +452,42 @@ fun SettingsScreen(
                 value = settings.preferredPlayer.displayName,
                 onClick = { activePicker = SettingsPickerDialog.EXTERNAL_PLAYER },
             )
+            if (BuildConfig.MPV_ENGINE_ENABLED) {
+                val selectedEngine = PlayerEngineType.fromId(settings.preferredVideoEngineId)
+                IosHairlineDivider()
+                IosSettingsRow(
+                    icon = Icons.Rounded.Memory,
+                    iconTint = colors.teal,
+                    title = "内置视频内核",
+                    subtitle = "Media3 低功耗硬解与认证杜比视界；libmpv 支持 ASS/PGS 字幕与 DTS/TrueHD 音轨",
+                    value = selectedEngine.displayName,
+                    onClick = { activePicker = SettingsPickerDialog.VIDEO_ENGINE },
+                )
+                if (settings.preferredVideoEngineId == PlayerEngineType.MPV.id) {
+                    IosHairlineDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Rounded.Speed,
+                        iconTint = colors.accent,
+                        title = "MediaCodec 硬件解码",
+                        subtitle = "关闭后回退软件解码，适用于非杜比视界设备或特殊编码兼容场景",
+                        checked = settings.mpvHardwareDecoding,
+                        onCheckedChange = { checked ->
+                            container.appState.updateSettings { it.copy(mpvHardwareDecoding = checked) }
+                        },
+                    )
+                    IosHairlineDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Rounded.AutoAwesome,
+                        iconTint = colors.purple,
+                        title = "实验性 gpu-next 渲染器",
+                        subtitle = "使用 libplacebo OpenGL ES 渲染后端",
+                        checked = settings.mpvGpuNextEnabled,
+                        onCheckedChange = { checked ->
+                            container.appState.updateSettings { it.copy(mpvGpuNextEnabled = checked) }
+                        },
+                    )
+                }
+            }
             IosHairlineDivider()
             SettingsSwitchRow(
                 icon = Icons.Rounded.History,
@@ -1123,6 +1165,70 @@ fun SettingsScreen(
                     activePicker = null
                 },
                 onDismiss = { activePicker = null },
+            )
+        }
+
+        SettingsPickerDialog.VIDEO_ENGINE -> {
+            val selectedEngine = PlayerEngineType.fromId(settings.preferredVideoEngineId)
+            AlertDialog(
+                onDismissRequest = { activePicker = null },
+                containerColor = colors.glassCapsuleSurface,
+                titleContentColor = colors.label,
+                textContentColor = colors.secondaryLabel,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text("内置视频内核") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PlayerEngineType.entries.forEach { engine ->
+                            val isSelected = engine == selectedEngine
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        container.appState.updateSettings {
+                                            it.copy(preferredVideoEngineId = engine.id)
+                                        }
+                                        activePicker = null
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = engine.displayName,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        ),
+                                        color = if (isSelected) colors.accent else colors.label,
+                                    )
+                                    Text(
+                                        text = engine.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.secondaryLabel,
+                                    )
+                                }
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = colors.accent,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { activePicker = null }) {
+                        Text("取消", color = colors.secondaryLabel)
+                    }
+                },
             )
         }
 

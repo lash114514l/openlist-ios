@@ -132,7 +132,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations) {
+        if (!isChangingConfigurations && !isInPictureInPictureMode) {
             container.onAppBackgrounded()
             container.appScope.launch {
                 runCatching { container.blockStore.pruneIfNeeded() }
