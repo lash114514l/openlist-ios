@@ -231,6 +231,131 @@ private final class BoundedRangeFetchDelegate: NSObject, URLSessionDataDelegate,
 /// Actor backing one encrypted file on Google Drive (or any Range-capable upstream returned
 /// by OpenList admin `POST /api/fs/link`), with shared HTTP/2 connection pooling, adaptive
 /// sequential read-ahead prefetching, transient retry backoff, and a 16 MB decrypted block cache.
+/// Thread-safe snapshot of a file's disk-cached ciphertext block bitmask so cold sequential
+/// streaming can skip `CiphertextBlockStore` actor hops completely when no requested blocks exist on disk.
+private final class LockedDiskBitmaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var initialized = false
+    private var bitmask: BlockBitmask?
+
+    func setSnapshot(_ mask: BlockBitmask?) {
+        lock.lock()
+        initialized = true
+        bitmask = mask
+        lock.unlock()
+    }
+
+    func markPresent(_ indices: [UInt64]) {
+        guard !indices.isEmpty else { return }
+        lock.lock()
+        if var mask = bitmask {
+            for idx in indices {
+                mask.markPresent(idx)
+            }
+            bitmask = mask
+        }
+        lock.unlock()
+    }
+
+    var isCompleteOnDisk: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return initialized && (bitmask?.isComplete == true)
+    }
+
+    /// Returns the subset of `indices` that are known (or possibly, if uninitialized) present on disk.
+    func candidatesPresentOnDisk(from indices: [UInt64]) -> [UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard initialized else { return indices }
+        guard let mask = bitmask, mask.presentCount > 0 else { return [] }
+        return indices.filter { mask.contains($0) }
+    }
+}
+
+/// Coalesces Poly1305-verified ciphertext blocks from continuous streaming into 64-block (~4 MiB)
+/// background disk writes so `CiphertextBlockStore` actor contention never stalls playback.
+private final class CiphertextWriteBatcher: @unchecked Sendable {
+    private static let batchBlockThreshold = 64 // ~4 MiB per coalesced disk write
+
+    private let lock = NSLock()
+    private let fileKey: String
+    private let encryptedSize: Int64
+    private let header32: Data
+    private let plaintextSize: Int64
+    private let bitmaskBox: LockedDiskBitmaskBox
+    private var pendingBlocks: [UInt64: Data] = [:]
+
+    init(
+        fileKey: String,
+        encryptedSize: Int64,
+        header32: Data,
+        plaintextSize: Int64,
+        bitmaskBox: LockedDiskBitmaskBox
+    ) {
+        self.fileKey = fileKey
+        self.encryptedSize = encryptedSize
+        self.header32 = header32
+        self.plaintextSize = plaintextSize
+        self.bitmaskBox = bitmaskBox
+    }
+
+    func enqueue(blockIndex: UInt64, ciphertext: Data) {
+        var batchToWrite: [UInt64: Data]?
+        lock.lock()
+        pendingBlocks[blockIndex] = ciphertext
+        if pendingBlocks.count >= Self.batchBlockThreshold {
+            batchToWrite = pendingBlocks
+            pendingBlocks = [:]
+            pendingBlocks.reserveCapacity(Self.batchBlockThreshold)
+        }
+        lock.unlock()
+
+        if let batch = batchToWrite {
+            dispatchWrite(batch, persistMetaImmediately: false)
+        }
+    }
+
+    func flush(persistMetaImmediately: Bool = true) {
+        var batchToWrite: [UInt64: Data] = [:]
+        lock.lock()
+        if !pendingBlocks.isEmpty {
+            batchToWrite = pendingBlocks
+            pendingBlocks = [:]
+        }
+        lock.unlock()
+
+        if !batchToWrite.isEmpty {
+            dispatchWrite(batchToWrite, persistMetaImmediately: persistMetaImmediately)
+        } else if persistMetaImmediately {
+            let fk = fileKey
+            Task.detached(priority: .utility) {
+                await CiphertextBlockStore.shared.flushMeta(for: fk)
+            }
+        }
+    }
+
+    private func dispatchWrite(_ batch: [UInt64: Data], persistMetaImmediately: Bool) {
+        let fk = fileKey
+        let encSize = encryptedSize
+        let hdr = header32
+        let ptSize = plaintextSize
+        let box = bitmaskBox
+        let writtenIndices = Array(batch.keys)
+        Task.detached(priority: .utility) {
+            await CiphertextBlockStore.shared.writeCiphertextBlocks(
+                fileKey: fk,
+                blocks: batch,
+                encryptedSize: encSize,
+                header32: hdr,
+                plaintextSize: ptSize,
+                persistMetaImmediately: persistMetaImmediately
+            )
+            box.markPresent(writtenIndices)
+        }
+    }
+}
+
 actor CryptFileSession {
     /// Shared HTTP/2 + TLS 1.3 connection pool across all encrypted files & thumbnails.
     static let sharedUpstreamSession: URLSession = {
@@ -298,6 +423,9 @@ actor CryptFileSession {
     private var lastFetchedEndBlock: UInt64?
     private var sequentialStreak: Int = 0
     private var tailPrefetchTask: Task<Void, Never>?
+    private var primaryStream: ProgressiveCryptStream?
+    private var ciphertextBatcher: CiphertextWriteBatcher?
+    private let diskBitmaskBox = LockedDiskBitmaskBox()
     private var linkCacheKey: String { "\(serverBase.absoluteString)|\(remoteEncryptedPath)" }
 
     init(
@@ -340,23 +468,27 @@ actor CryptFileSession {
                 if cachedHeader32.count == RcloneCryptEngine.fileHeaderSize,
                    engine.checkMagic(cachedHeader32),
                    let verifiedPT = engine.decryptedSize(encryptedSize: cachedMeta.encryptedSize),
-                   verifiedPT == cachedMeta.plaintextSize,
-                   (cachedMeta.isComplete || ResourceGuardrailMonitor.currentPolicy().isOffline) {
-                    let nonce = Data(cachedHeader32[8..<RcloneCryptEngine.fileHeaderSize])
-                    let mime = Self.mimeType(for: displayName)
-                    let offlineMeta = Metadata(
-                        encryptedSize: cachedMeta.encryptedSize,
-                        plaintextSize: cachedMeta.plaintextSize,
-                        header32: cachedHeader32,
-                        headerNonce: nonce,
-                        directURL: serverBase,
-                        headers: [:],
-                        mimeType: mime
-                    )
-                    metadata = offlineMeta
-                    AppLogger.shared.info("Crypt", "Ready (disk cache hit) name=\(displayName) ptSize=\(cachedMeta.plaintextSize) complete=\(cachedMeta.isComplete)")
-                    return offlineMeta
+                   verifiedPT == cachedMeta.plaintextSize {
+                    diskBitmaskBox.setSnapshot(cachedMeta.bitmask)
+                    if cachedMeta.isComplete || ResourceGuardrailMonitor.currentPolicy().isOffline {
+                        let nonce = Data(cachedHeader32[8..<RcloneCryptEngine.fileHeaderSize])
+                        let mime = Self.mimeType(for: displayName)
+                        let offlineMeta = Metadata(
+                            encryptedSize: cachedMeta.encryptedSize,
+                            plaintextSize: cachedMeta.plaintextSize,
+                            header32: cachedHeader32,
+                            headerNonce: nonce,
+                            directURL: serverBase,
+                            headers: [:],
+                            mimeType: mime
+                        )
+                        metadata = offlineMeta
+                        AppLogger.shared.info("Crypt", "Ready (disk cache hit) name=\(displayName) ptSize=\(cachedMeta.plaintextSize) complete=\(cachedMeta.isComplete)")
+                        return offlineMeta
+                    }
                 }
+            } else {
+                diskBitmaskBox.setSnapshot(nil)
             }
         }
 
@@ -388,6 +520,7 @@ actor CryptFileSession {
                 mimeType: existing.mimeType
             )
             metadata = existing
+            primaryStream?.updateSource(ProgressiveCryptStreamSource(url: directURL, headers: headers))
             return existing
         }
 
@@ -522,9 +655,20 @@ actor CryptFileSession {
             }
         }
 
+        // Ensure diskBitmaskBox holds an accurate totalBlocks bitmask for cold files.
+        let totalFileBlocksForMask = ptTotal > 0
+            ? UInt64((ptTotal + Int64(RcloneCryptEngine.blockDataSize) - 1) / Int64(RcloneCryptEngine.blockDataSize))
+            : 0
+        if !diskBitmaskBox.isCompleteOnDisk {
+            if diskBitmaskBox.candidatesPresentOnDisk(from: [0]).isEmpty {
+                diskBitmaskBox.setSnapshot(BlockBitmask(totalBlocks: totalFileBlocksForMask))
+            }
+        }
+
         // Persist header + initial verified ciphertext blocks asynchronously in a detached task.
         let fk = fileKey
         let ctBlocksToPersist = initialVerifiedCT
+        let maskBox = diskBitmaskBox
         Task.detached(priority: .utility) {
             if ctBlocksToPersist.isEmpty {
                 await CiphertextBlockStore.shared.saveHeader(
@@ -541,6 +685,7 @@ actor CryptFileSession {
                     header32: header32,
                     plaintextSize: ptTotal
                 )
+                maskBox.markPresent(Array(ctBlocksToPersist.keys))
             }
         }
 
@@ -584,22 +729,84 @@ actor CryptFileSession {
         return meta
     }
 
-    /// Reads and decrypts plaintext bytes in `[start, endInclusive]` directly from RAM cache,
-    /// persistent `CiphertextBlockStore`, or upstream Range requests.
-    /// Captures all required blocks into a local dictionary so >16 MiB reads and concurrent
-    /// actor reentrancy can never lose blocks to LRU eviction before assembly.
-    func readDecryptedRange(start: Int64, endInclusive: Int64) async throws -> Data {
-        try await readDecryptedRangeInternal(
+    /// Creates (or returns) the continuous pipelined `ProgressiveCryptStream` backing primary
+    /// sequential playback for this session.
+    ///
+    /// Returns `nil` when the file is empty, already 100% cached on disk in `CiphertextBlockStore`,
+    /// or the device is offline — in which case reads serve instantaneously from local storage.
+    func preparePrimaryStream() async throws -> ProgressiveCryptStream? {
+        if let existing = primaryStream {
+            return existing
+        }
+        var meta = try await ensureMetadata()
+        guard meta.plaintextSize > 0 else { return nil }
+        if diskBitmaskBox.isCompleteOnDisk || ResourceGuardrailMonitor.currentPolicy().isOffline {
+            return nil
+        }
+        if meta.directURL == serverBase {
+            meta = try await ensureMetadata(forceRefreshLink: true)
+        }
+        if let existing = primaryStream {
+            return existing
+        }
+
+        let batcher = CiphertextWriteBatcher(
+            fileKey: fileKey,
+            encryptedSize: meta.encryptedSize,
+            header32: meta.header32,
+            plaintextSize: meta.plaintextSize,
+            bitmaskBox: diskBitmaskBox
+        )
+        ciphertextBatcher = batcher
+
+        let stream = ProgressiveCryptStream(
+            urlSession: httpSession,
+            engine: engine,
+            encryptedSize: meta.encryptedSize,
+            plaintextSize: meta.plaintextSize,
+            headerNonce: meta.headerNonce,
+            initialSource: ProgressiveCryptStreamSource(url: meta.directURL, headers: meta.headers),
+            prewarmedBlocks: blockCache,
+            refreshSource: { [weak self] in
+                guard let self else { throw CancellationError() }
+                let refreshed = try await self.ensureMetadata(forceRefreshLink: true)
+                return ProgressiveCryptStreamSource(url: refreshed.directURL, headers: refreshed.headers)
+            },
+            onVerifiedCiphertextBlock: { blockIdx, ctData in
+                batcher.enqueue(blockIndex: blockIdx, ciphertext: ctData)
+            },
+            onFlushCiphertext: {
+                batcher.flush(persistMetaImmediately: true)
+            }
+        )
+        primaryStream = stream
+        return stream
+    }
+
+    /// Reads and decrypts plaintext bytes in `[start, endInclusive]`.
+    ///
+    /// - When `isPrimary == true`, uses the continuous pipelined `ProgressiveCryptStream` (unless
+    ///   the file is already completely cached on disk / offline).
+    /// - When `isPrimary == false` (independent subtitle/scrub side readers or thumbnail peeks),
+    ///   peeks the primary stream's decrypted RAM first and isolates any cache miss to bounded
+    ///   <= 256 KiB fetches without disrupting or evicting the primary playback stream.
+    func readDecryptedRange(start: Int64, endInclusive: Int64, isPrimary: Bool = true) async throws -> Data {
+        if isPrimary, let stream = try await preparePrimaryStream() {
+            return try await stream.readExactRangeAsync(start: start, endInclusive: endInclusive)
+        }
+        return try await readDecryptedRangeInternal(
             start: start,
             endInclusive: endInclusive,
-            updateSequentialCursor: true
+            updateSequentialCursor: isPrimary,
+            capSideReadBlocks: !isPrimary
         )
     }
 
     private func readDecryptedRangeInternal(
         start: Int64,
         endInclusive: Int64,
-        updateSequentialCursor: Bool
+        updateSequentialCursor: Bool,
+        capSideReadBlocks: Bool = false
     ) async throws -> Data {
         let meta = try await ensureMetadata()
         guard meta.plaintextSize > 0 else { return Data() }
@@ -621,29 +828,35 @@ actor CryptFileSession {
         for b in firstBlock...lastBlock {
             if let cached = blockCache[b] {
                 collected[b] = cached
+            } else if let streamCached = primaryStream?.copyCachedBlock(b) {
+                collected[b] = streamCached
             } else {
                 missingFromRAM.append(b)
             }
         }
 
-        // 2. Check persistent CiphertextBlockStore for blocks that missed RAM.
+        // 2. Check persistent CiphertextBlockStore ONLY for blocks present in `diskBitmaskBox`
+        //    (zero actor hop on cold playback).
         if !missingFromRAM.isEmpty {
-            let diskBlocks = await CiphertextBlockStore.shared.readCiphertextBlocks(
-                fileKey: fileKey,
-                indices: missingFromRAM
-            )
-            for b in missingFromRAM {
-                if collected[b] != nil { continue }
-                if let cached = blockCache[b] {
-                    collected[b] = cached
-                    continue
+            let diskCandidates = diskBitmaskBox.candidatesPresentOnDisk(from: missingFromRAM)
+            if !diskCandidates.isEmpty {
+                let diskBlocks = await CiphertextBlockStore.shared.readCiphertextBlocks(
+                    fileKey: fileKey,
+                    indices: diskCandidates
+                )
+                for b in diskCandidates {
+                    if collected[b] != nil { continue }
+                    if let cached = blockCache[b] {
+                        collected[b] = cached
+                        continue
+                    }
+                    if let ct = diskBlocks[b],
+                       let pt = engine.decryptBlock(headerNonce: meta.headerNonce, blockIndex: b, ciphertext: ct) {
+                        collected[b] = pt
+                        storeBlock(pt, for: b)
+                    }
+                    // Corrupted disk blocks failing Poly1305 remain uncollected and fall through to network re-fetch.
                 }
-                if let ct = diskBlocks[b],
-                   let pt = engine.decryptBlock(headerNonce: meta.headerNonce, blockIndex: b, ciphertext: ct) {
-                    collected[b] = pt
-                    storeBlock(pt, for: b)
-                }
-                // Corrupted disk blocks failing Poly1305 remain uncollected and fall through to network re-fetch.
             }
         }
 
@@ -676,7 +889,8 @@ actor CryptFileSession {
                     continue
                 }
                 let subStart = cursorBlock
-                var subEnd = min(range.1, subStart + maxBlocksPerFetch - 1)
+                let perFetchLimit: UInt64 = capSideReadBlocks ? min(maxBlocksPerFetch, 4) : maxBlocksPerFetch
+                var subEnd = min(range.1, subStart + perFetchLimit - 1)
                 var probe = subStart + 1
                 while probe <= subEnd {
                     if let cached = blockCache[probe] {
@@ -868,6 +1082,7 @@ actor CryptFileSession {
             let encSize = meta.encryptedSize
             let header32 = meta.header32
             let ptSize = meta.plaintextSize
+            let maskBox = diskBitmaskBox
             Task.detached(priority: .utility) {
                 await CiphertextBlockStore.shared.writeCiphertextBlocks(
                     fileKey: fk,
@@ -876,6 +1091,7 @@ actor CryptFileSession {
                     header32: header32,
                     plaintextSize: ptSize
                 )
+                maskBox.markPresent(Array(blocksToPersist.keys))
             }
         }
         return decryptedBlocks
@@ -943,9 +1159,13 @@ actor CryptFileSession {
     }
 
     func invalidate() {
-        // Do NOT invalidate the shared pooled HTTP/2 session; just release cached blocks and cancel prefetch.
+        // Do NOT invalidate the shared pooled HTTP/2 session; close streaming pipeline, flush disk writes, and scrub RAM.
         tailPrefetchTask?.cancel()
         tailPrefetchTask = nil
+        primaryStream?.close()
+        primaryStream = nil
+        ciphertextBatcher?.flush(persistMetaImmediately: true)
+        ciphertextBatcher = nil
         for key in Array(blockCache.keys) {
             if var block = blockCache.removeValue(forKey: key) {
                 RcloneCryptEngine.zeroData(&block)
@@ -1021,7 +1241,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
     private var sessionOrder: [String] = []
     private var activeConnections: [UUID: ActiveConnectionEntry] = [:]
     private let maxSessions = 12
-    private let chunkBatchBytes: Int64 = 1024 * 1024 // Stream in 1 MiB decrypted slices
+    private let chunkBatchBytes: Int64 = 2 * 1024 * 1024 // Stream in 2 MiB decrypted slices
 
     private init() {}
 
@@ -1127,7 +1347,7 @@ final class CryptLocalProxyServer: @unchecked Sendable {
             let end = min(meta.plaintextSize - 1, Int64(max(1, maxBytes) - 1))
             let data: Data
             if end >= 0 {
-                data = try await session.readDecryptedRange(start: 0, endInclusive: end)
+                data = try await session.readDecryptedRange(start: 0, endInclusive: end, isPrimary: false)
             } else {
                 data = Data()
             }
@@ -1625,11 +1845,16 @@ final class CryptLocalProxyServer: @unchecked Sendable {
                 return
             }
 
+            let usePrimaryStream = contentLength > 2
             var cursor = start
             while cursor <= end {
                 try Task.checkCancellation()
                 let batchEnd = min(end, cursor + chunkBatchBytes - 1)
-                let decrypted = try await session.readDecryptedRange(start: cursor, endInclusive: batchEnd)
+                let decrypted = try await session.readDecryptedRange(
+                    start: cursor,
+                    endInclusive: batchEnd,
+                    isPrimary: usePrimaryStream
+                )
                 if !(await sendData(decrypted, on: connection)) {
                     connection.cancel()
                     return

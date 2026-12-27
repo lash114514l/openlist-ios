@@ -400,16 +400,31 @@ private final class AetherPlayerController: ObservableObject {
                     await session.invalidate()
                     return
                 }
+                let primaryStream = try await session.preparePrimaryStream()
+                guard gen == loadGeneration, !Task.isCancelled else {
+                    await session.invalidate()
+                    return
+                }
                 activeCryptSession = session
                 sourceLabel = "Crypt IOReader 直连"
-                let reader = CryptIOReader(session: session, plaintextSize: meta.plaintextSize)
+                let reader = CryptIOReader(
+                    session: session,
+                    plaintextSize: meta.plaintextSize,
+                    primaryStream: primaryStream,
+                    isPrimary: true
+                )
                 // Skip remote cleartext sidecar subtitle fetches for Crypt items; embedded tracks stay active.
+                // Disable background scrub preview decoding on Crypt streams to avoid competing Range fetches.
                 let opts = LoadOptions(
+                    boundsResumedHeadFetch: true,
                     prepareNativeSubtitles: true,
                     recognizesBitmapSubtitleText: true,
+                    generatesBackgroundScrubPreviews: false,
                     preferredAudioLanguages: ["zh", "chi", "zho", "en"],
                     preferredSubtitleLanguages: (appState?.autoLoadSubtitles ?? true) ? ["zh", "chi", "zho", "en"] : [],
-                    externalSubtitles: []
+                    externalSubtitles: [],
+                    vodSegmentDuration: 2.0,
+                    vodStartsPromptly: true
                 )
                 AppLogger.shared.info("Aether", "Start Crypt IOReader playback path=<crypt-redacted> ptSize=\(meta.plaintextSize)")
                 _ = try await engine.load(source: .custom(reader, formatHint: nil), startPosition: startPosition, options: opts)
@@ -474,33 +489,51 @@ private final class AetherPlayerController: ObservableObject {
         let siblings = candidateSiblings.filter { !$0.isFolder && $0.isSubtitle }
         relatedFiles = siblings
         if appState?.autoLoadSubtitles ?? true {
-            let matched = siblings.filter {
+            let matched = Array(siblings.filter {
                 let subBase = ($0.name as NSString).deletingPathExtension.lowercased()
                 return subBase == baseName || subBase.hasPrefix(baseName + ".")
-            }
-            for sub in matched.prefix(4) {
-                let subPath = PathUtils.join(directory: directoryPath, name: sub.wireName)
-                var subURL: URL?
-                if let subInfo = try? await api.getFile(path: subPath, password: folderPassword),
-                   !subInfo.rawURL.isEmpty {
-                    subURL = PathUtils.resolveMediaURL(subInfo.rawURL, serverBase: baseURL)
+            }.prefix(4))
+            if !matched.isEmpty {
+                let resolvedTracks = await withTaskGroup(of: (Int, ExternalSubtitleTrack?).self) { group in
+                    for (idx, sub) in matched.enumerated() {
+                        let subPath = PathUtils.join(directory: directoryPath, name: sub.wireName)
+                        let subName = sub.name
+                        let subSign = sub.sign
+                        let lang = Self.inferSubtitleLanguage(from: subName)
+                        group.addTask {
+                            let subAPI = OpenListAPI(baseURL: baseURL, token: token)
+                            var subURL: URL?
+                            if let subInfo = try? await subAPI.getFile(path: subPath, password: folderPassword),
+                               !subInfo.rawURL.isEmpty {
+                                subURL = PathUtils.resolveMediaURL(subInfo.rawURL, serverBase: baseURL)
+                            }
+                            if subURL == nil {
+                                subURL = PathUtils.directDownloadURL(base: baseURL, path: subPath, sign: subSign.isEmpty ? nil : subSign)
+                            }
+                            guard let subURL else { return (idx, nil) }
+                            var subHeaders: [String: String]? = nil
+                            if let token, !token.isEmpty, PathUtils.isSameOrigin(subURL, baseURL) {
+                                subHeaders = ["Authorization": token]
+                            }
+                            return (
+                                idx,
+                                ExternalSubtitleTrack(
+                                    url: subURL,
+                                    name: subName,
+                                    language: lang,
+                                    httpHeaders: subHeaders
+                                )
+                            )
+                        }
+                    }
+                    var ordered: [(Int, ExternalSubtitleTrack)] = []
+                    for await (idx, track) in group {
+                        if let track { ordered.append((idx, track)) }
+                    }
+                    return ordered.sorted { $0.0 < $1.0 }.map(\.1)
                 }
                 guard gen == loadGeneration, !Task.isCancelled else { return }
-                if subURL == nil {
-                    subURL = PathUtils.directDownloadURL(base: baseURL, path: subPath, sign: sub.sign.isEmpty ? nil : sub.sign)
-                }
-                if let subURL {
-                    var subHeaders: [String: String]? = nil
-                    if let token, !token.isEmpty, PathUtils.isSameOrigin(subURL, baseURL) {
-                        subHeaders = ["Authorization": token]
-                    }
-                    externalSubs.append(ExternalSubtitleTrack(
-                        url: subURL,
-                        name: sub.name,
-                        language: Self.inferSubtitleLanguage(from: sub.name),
-                        httpHeaders: subHeaders
-                    ))
-                }
+                externalSubs = resolvedTracks
             }
         }
 
@@ -526,14 +559,20 @@ private final class AetherPlayerController: ObservableObject {
         if let token, !token.isEmpty, PathUtils.isSameOrigin(url, baseURL) {
             headers["Authorization"] = token
         }
-        let opts = LoadOptions(
+        var opts = LoadOptions(
             httpHeaders: headers,
+            sourceTailPrefetchBytes: 512 * 1024,
+            boundsResumedHeadFetch: true,
             prepareNativeSubtitles: true,
             recognizesBitmapSubtitleText: true,
+            generatesBackgroundScrubPreviews: false,
             preferredAudioLanguages: ["zh", "chi", "zho", "en"],
             preferredSubtitleLanguages: (appState?.autoLoadSubtitles ?? true) ? ["zh", "chi", "zho", "en"] : [],
-            externalSubtitles: externalSubs
+            externalSubtitles: externalSubs,
+            vodSegmentDuration: 2.0,
+            vodStartsPromptly: true
         )
+        opts.sharesSourceBytes = true
         AppLogger.shared.info("Aether", "Start URL playback path=\(loggedPath) url=\(AppLogger.safeURLString(url))")
         do {
             _ = try await engine.load(url: url, startPosition: startPosition, options: opts)

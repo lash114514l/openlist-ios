@@ -3,10 +3,10 @@ import AetherEngine
 
 /// Direct `AetherEngine` `IOReader` over `CryptFileSession` (zero `127.0.0.1` HTTP loopback overhead).
 ///
-/// Shares the underlying `CryptFileSession` actor across primary and independent readers
-/// (`makeIndependentReader()`), unlocking embedded subtitle extraction and scrub previews on
-/// encrypted Google Drive files while keeping a single 16 MB decrypted block cache and automatic
-/// ephemeral Bearer token refresh.
+/// Primary playback readers (`isPrimary == true`) read synchronously from `ProgressiveCryptStream`
+/// on FFmpeg's dedicated I/O thread with zero `Task.detached` / Swift actor hops, while independent
+/// side readers (`makeIndependentReader()`, `isPrimary == false`) peek shared RAM first and isolate
+/// misses to bounded <= 256 KiB fetches so embedded subtitles never disrupt the primary TCP stream.
 final class CryptIOReader: IOReader, @unchecked Sendable {
     private static let avSeekSize: Int32 = 0x10000  // AVSEEK_SIZE (65536)
     private static let avSeekForce: Int32 = 0x20000 // AVSEEK_FORCE (131072)
@@ -32,6 +32,8 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
     }
 
     private let session: CryptFileSession
+    private let primaryStream: ProgressiveCryptStream?
+    private let isPrimary: Bool
     private let totalSize: Int64
     private let lock = NSLock()
     private var cursor: Int64 = 0
@@ -41,8 +43,15 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
     private var isClosed: Bool = false
     private var readGeneration: Int = 0
 
-    init(session: CryptFileSession, plaintextSize: Int64) {
+    init(
+        session: CryptFileSession,
+        plaintextSize: Int64,
+        primaryStream: ProgressiveCryptStream? = nil,
+        isPrimary: Bool = true
+    ) {
         self.session = session
+        self.primaryStream = isPrimary ? primaryStream : nil
+        self.isPrimary = isPrimary
         self.totalSize = max(0, plaintextSize)
     }
 
@@ -50,6 +59,10 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
 
     func read(_ buffer: UnsafeMutablePointer<UInt8>?, size: Int32) -> Int32 {
         guard let buffer, size > 0 else { return -1 }
+
+        // Capture interrupt epoch BEFORE taking `lock` so a concurrent `cancel()`/`close()`
+        // calling `primaryStream?.interruptWaiters()` cannot suffer a lost wakeup.
+        let capturedInterruptEpoch = primaryStream?.currentInterruptEpoch()
 
         lock.lock()
         if isClosed {
@@ -65,17 +78,68 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
         guard start < totalSize else { return 0 } // EOF
         let endInclusive = min(totalSize - 1, start + Int64(size) - 1)
 
+        // Zero-actor-hop fast path for primary sequential streaming playback.
+        if isPrimary, let stream = primaryStream {
+            do {
+                let data = try stream.readSync(
+                    offset: start,
+                    maxLength: Int(size),
+                    allowPartial: true,
+                    timeout: 45,
+                    interruptEpoch: capturedInterruptEpoch,
+                    shouldCancel: { [weak self] in
+                        guard let self else { return true }
+                        self.lock.lock()
+                        let cancelled = self.isClosed || self.activeReadCancelled || self.readGeneration != gen
+                        self.lock.unlock()
+                        return cancelled
+                    }
+                )
+                if data.isEmpty { return 0 }
+
+                let copyCount = min(Int(size), data.count)
+                data.withUnsafeBytes { raw in
+                    guard let src = raw.baseAddress else { return }
+                    memcpy(buffer, src, copyCount)
+                }
+
+                lock.lock()
+                let stillValid = !isClosed && !activeReadCancelled && readGeneration == gen
+                if stillValid {
+                    cursor = start + Int64(copyCount)
+                }
+                lock.unlock()
+                return stillValid ? Int32(copyCount) : -1
+            } catch is CancellationError {
+                return -1
+            } catch {
+                lock.lock()
+                let wasCancelled = isClosed || activeReadCancelled || readGeneration != gen
+                lock.unlock()
+                if !wasCancelled {
+                    AppLogger.shared.error("CryptIO", "primary read(\(start)..\(endInclusive)) failed: \(error.localizedDescription)")
+                }
+                return -1
+            }
+        }
+
+        // Fallback path for independent side readers (`isPrimary == false`) or 100% disk-cached offline files.
         final class ResultBox: @unchecked Sendable {
             var data: Data?
             var error: Error?
         }
         let box = ResultBox()
         let waiter = OnceSemaphore()
+        let primaryFlag = isPrimary
 
         let task = Task.detached(priority: .userInitiated) { [session] in
             defer { waiter.signalOnce() }
             do {
-                let chunk = try await session.readDecryptedRange(start: start, endInclusive: endInclusive)
+                let chunk = try await session.readDecryptedRange(
+                    start: start,
+                    endInclusive: endInclusive,
+                    isPrimary: primaryFlag
+                )
                 box.data = chunk
             } catch {
                 box.error = error
@@ -171,14 +235,15 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
         activeTask = nil
         activeWaiter = nil
         lock.unlock()
+        primaryStream?.interruptWaiters()
         task?.cancel()
         waiter?.signalOnce()
     }
 
     func close() {
-        // Intentionally do NOT invalidate `session`: AetherEngine reuses the reader on in-place
-        // rebuilds and calls `close()` per independent cursor. `AetherPlayerController` owns
-        // `session.invalidate()` on teardown / item switch.
+        // Intentionally do NOT invalidate `session` or close `primaryStream`: AetherEngine reuses
+        // the reader on in-place rebuilds and calls `close()` per independent cursor.
+        // `AetherPlayerController` owns `session.invalidate()` on teardown / item switch.
         lock.lock()
         isClosed = true
         readGeneration += 1
@@ -188,11 +253,17 @@ final class CryptIOReader: IOReader, @unchecked Sendable {
         activeTask = nil
         activeWaiter = nil
         lock.unlock()
+        primaryStream?.interruptWaiters()
         task?.cancel()
         waiter?.signalOnce()
     }
 
     func makeIndependentReader() -> IOReader? {
-        CryptIOReader(session: session, plaintextSize: totalSize)
+        CryptIOReader(
+            session: session,
+            plaintextSize: totalSize,
+            primaryStream: nil,
+            isPrimary: false
+        )
     }
 }

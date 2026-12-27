@@ -173,6 +173,7 @@ actor CiphertextBlockStore {
     private static let minCacheCapMB = 128
     private static let maxCacheCapMB = 2048
     private static let accessPersistThrottleSeconds: TimeInterval = 30.0
+    private static let streamingMetaPersistThrottleSeconds: TimeInterval = 5.0
 
     private static let ctExtension = ".ct"
     private static let metaExtension = ".meta.json"
@@ -181,6 +182,8 @@ actor CiphertextBlockStore {
     private let pinnedDir: URL
     private var metaCache: [String: CachedCiphertextMeta] = [:]
     private var lastPersistedAccessDate: [String: Date] = [:]
+    private var lastPersistedMetaDate: [String: Date] = [:]
+    private var dirtyMetaKeys: Set<String> = []
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -388,7 +391,8 @@ actor CiphertextBlockStore {
         blocks: [UInt64: Data],
         encryptedSize: Int64,
         header32: Data,
-        plaintextSize: Int64
+        plaintextSize: Int64,
+        persistMetaImmediately: Bool = true
     ) {
         guard isValidFileKey(fileKey),
               header32.count == RcloneCryptEngine.fileHeaderSize,
@@ -529,8 +533,27 @@ actor CiphertextBlockStore {
 
         if wroteHeader || wroteAnyBlock || needsResetCT || existing == nil {
             meta.lastAccessed = now
-            _ = persistMeta(meta)
+            metaCache[fileKey] = meta
+            let lastMetaWrite = lastPersistedMetaDate[fileKey] ?? .distantPast
+            let shouldPersistNow = persistMetaImmediately
+                || wroteHeader
+                || needsResetCT
+                || existing == nil
+                || meta.isComplete
+                || now.timeIntervalSince(lastMetaWrite) >= Self.streamingMetaPersistThrottleSeconds
+            if shouldPersistNow {
+                _ = persistMeta(meta)
+            } else {
+                dirtyMetaKeys.insert(fileKey)
+            }
         }
+    }
+
+    func flushMeta(for fileKey: String) {
+        guard isValidFileKey(fileKey), dirtyMetaKeys.contains(fileKey), let meta = metaCache[fileKey] else {
+            return
+        }
+        _ = persistMeta(meta)
     }
 
     func missingBlockRanges(fileKey: String, totalBlocks: UInt64) -> [(UInt64, UInt64)] {
@@ -547,6 +570,7 @@ actor CiphertextBlockStore {
 
     func promoteToPinned(fileKey: String) -> Bool {
         guard isValidFileKey(fileKey) else { return false }
+        flushMeta(for: fileKey)
         let fm = FileManager.default
         Self.ensureDirectory(pinnedDir)
 
@@ -945,6 +969,8 @@ actor CiphertextBlockStore {
             applyFileProtection(to: url)
             metaCache[meta.fileKey] = meta
             lastPersistedAccessDate[meta.fileKey] = meta.lastAccessed
+            lastPersistedMetaDate[meta.fileKey] = Date()
+            dirtyMetaKeys.remove(meta.fileKey)
             return true
         } catch {
             AppLogger.shared.warn(

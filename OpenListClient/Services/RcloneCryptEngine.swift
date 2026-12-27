@@ -353,6 +353,28 @@ final class RcloneCryptEngine: @unchecked Sendable {
         return sz >= 0 ? sz : nil
     }
 
+    func encryptBlock(headerNonce: Data, blockIndex: UInt64, plaintext: Data) -> Data? {
+        guard headerNonce.count == 24,
+              !plaintext.isEmpty,
+              plaintext.count <= Self.blockDataSize else {
+            return nil
+        }
+        var ct = Data(count: plaintext.count + Self.blockHeaderSize)
+        let rc = headerNonce.withUnsafeBytes { nonceRaw in
+            plaintext.withUnsafeBytes { ptRaw in
+                ct.withUnsafeMutableBytes { ctRaw in
+                    guard let nPtr = nonceRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let pPtr = ptRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let cPtr = ctRaw.bindMemory(to: UInt8.self).baseAddress else {
+                        return Int32(-1)
+                    }
+                    return rclone_crypt_encrypt_block(dataKey, nPtr, blockIndex, pPtr, plaintext.count, cPtr)
+                }
+            }
+        }
+        return rc == 0 ? ct : nil
+    }
+
     func decryptBlock(headerNonce: Data, blockIndex: UInt64, ciphertext: Data) -> Data? {
         guard headerNonce.count == 24,
               ciphertext.count > Self.blockHeaderSize,

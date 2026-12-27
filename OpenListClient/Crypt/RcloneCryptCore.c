@@ -1113,6 +1113,41 @@ int rclone_crypt_decrypt_block(
     return 0;
 }
 
+int rclone_crypt_encrypt_block(
+    const uint8_t data_key[32],
+    const uint8_t header_nonce[24],
+    uint64_t block_index,
+    const uint8_t *plaintext, size_t pt_len,
+    uint8_t *out_ct
+) {
+    if (!plaintext || !out_ct || pt_len == 0 || pt_len > RCLONE_BLOCK_DATA_SIZE) {
+        return -1;
+    }
+    uint8_t nonce[24];
+    nonce_add_u64(nonce, header_nonce, block_index);
+
+    uint8_t subkey[32];
+    hsalsa20_fix(subkey, nonce, data_key, SALSA_SIGMA);
+
+    uint8_t head_ks[64];
+    uint8_t head_zeros[64] = {0};
+    salsa20_xor(head_ks, head_zeros, 64, nonce + 16, subkey, 0);
+
+    uint8_t *ct_body = out_ct + RCLONE_BLOCK_HEADER_SIZE;
+    size_t first = pt_len < 32 ? pt_len : 32;
+    for (size_t i = 0; i < first; i++) {
+        ct_body[i] = plaintext[i] ^ head_ks[32 + i];
+    }
+    if (pt_len > 32) {
+        salsa20_xor(ct_body + 32, plaintext + 32, pt_len - 32, nonce + 16, subkey, 1);
+    }
+    poly1305_mac(out_ct, ct_body, pt_len, head_ks);
+
+    secure_zero(subkey, sizeof(subkey));
+    secure_zero(head_ks, sizeof(head_ks));
+    return 0;
+}
+
 int64_t rclone_crypt_decrypted_size(int64_t encrypted_size) {
     if (encrypted_size < RCLONE_FILE_HEADER_SIZE) return -1;
     int64_t body = encrypted_size - RCLONE_FILE_HEADER_SIZE;

@@ -65,6 +65,18 @@ int rclone_crypt_decrypt_block(
     uint8_t *out_pt
 );
 
+/// Encrypts a single rclone Crypt data block using XSalsa20-Poly1305.
+/// `pt_len` must be between 1 and 65536 bytes.
+/// Writes `16 + pt_len` ciphertext bytes (16-byte Poly1305 tag + encrypted payload) to `out_ct`.
+/// Returns 0 on success, -1 on invalid length.
+int rclone_crypt_encrypt_block(
+    const uint8_t data_key[32],
+    const uint8_t header_nonce[24],
+    uint64_t block_index,
+    const uint8_t *plaintext, size_t pt_len,
+    uint8_t *out_ct
+);
+
 /// Computes the plaintext size given an encrypted rclone file size.
 /// Returns -1 if `encrypted_size` is invalid.
 int64_t rclone_crypt_decrypted_size(int64_t encrypted_size);
