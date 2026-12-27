@@ -634,7 +634,8 @@ final class ProgressiveCryptStreamTests: XCTestCase {
         }
 
         _ = try await cryptSession.ensureMetadata()
-        let primaryStream = try XCTUnwrap(try await cryptSession.preparePrimaryStream())
+        let preparedStream = try await cryptSession.preparePrimaryStream()
+        let primaryStream = try XCTUnwrap(preparedStream)
 
         // Read primary blocks 0..7 (first 512 KiB)
         let head = try await cryptSession.readDecryptedRange(start: 0, endInclusive: 512 * 1024 - 1, isPrimary: true)
